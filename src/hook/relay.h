@@ -73,6 +73,9 @@ struct Cfg {
     // client-freeze detector (freeze.h): thresholds in ms, 0 disables that signal
     int    freezePoseMs = 2000;   // pose static this long while the seated vehicle moves on the server
     int    freezeDefMs  = 3000;   // a pushed vehicle definition unacknowledged (no 0x29) this long
+    // msgType 18 relay (relay18.h, docs/progress/type18-relay.md section 段階4). Independent of `relay` (0x81).
+    int    relay18      = 0;      // 1 = add 5-tick samples of far vehicles to each peer's type-8 frame (experimental)
+    int    relay18LagAuto = 1;    // 1 = relay18 adds at the vehicle's finest native cadence when finer than lag (follows the game: 5 today, 2 if it sends every 2 ticks)
 };
 inline Cfg g_cfg;
 
@@ -109,6 +112,8 @@ inline const CfgField kCfgFields[] = {
     {"dumpWalkFailMax", true,  &Cfg::dumpWalkFailMax, nullptr, false, "max walk-fail frames per session"},
     {"freezePoseMs",    true,  &Cfg::freezePoseMs,    nullptr, false, "freeze detector: pose static this long while its vehicle moves (ms, 0 = off)"},
     {"freezeDefMs",     true,  &Cfg::freezeDefMs,     nullptr, false, "freeze detector: pushed vehicle definition unacked this long (ms, 0 = off)"},
+    {"relay18",         true,  &Cfg::relay18,         nullptr, false, "1 = msgType 18 relay: add 5-tick samples of far vehicles to each peer's type-8 frame (experimental)"},
+    {"relay18LagAuto",  true,  &Cfg::relay18LagAuto,  nullptr, false, "1 = relay18 follows the finest native cadence of each vehicle when finer than lag (lag = upper bound)"},
 };
 constexpr int kCfgFieldCount = (int)(sizeof(kCfgFields) / sizeof(kCfgFields[0]));
 
