@@ -155,6 +155,7 @@ static void learn_name(uint64_t sid, stats::Peer& ps, const std::string& nm, con
     ps.name = nm;
 }
 static uint32_t g_worldTick = 0;                     // highest type=8 world tick sent to anyone
+static uint64_t g_worldTickMs = 0;   // GetTickCount64 when g_worldTick last advanced (status serverTickMs)
 struct ChatLine { std::string text; uint32_t tick; };  // tick = g_worldTick when the line arrived
 static std::map<uint64_t, ChatLine> g_chatPending;   // sid -> its last chat line, awaiting the 0x01 echo
 static const uint32_t kChatEchoTicks = 2;
@@ -347,7 +348,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     if (type8) {
         ps.type8++;
         if (tick > ps.lastTick) ps.lastTick = tick;
-        if (tick > g_worldTick) g_worldTick = tick;
+        if (tick > g_worldTick) { g_worldTick = tick; g_worldTickMs = GetTickCount64(); }
         rec::Walk w = selftest(body, blen);
         full = w.full;
         if (full) ps.walkFull++; else { ps.walkPartial++; tiles::on_gap(sid, GetTickCount64()); dump_walkfail(0, n, sid, ch, flags, w, data, cub); }
@@ -742,6 +743,7 @@ static void write_status(json::JsonW& w) {
     w.kvb("relay", g_relay).kvb("capturing", g_capturing && g_cap != nullptr);
     w.kv("captureFile", g_capPath).kv("captureBytes", g_capBytes).kv("logFile", g_logPath).kv("walkFailFile", g_wfPath);
     w.kv("ipcPort", ipc::g_port).kv("ipcClients", (int)ipc::g_clients).kv("ipcRequests", (int)ipc::g_requests);
+    w.kv("serverTick", g_worldTick).kv("serverTickMs", g_worldTickMs);
     w.kv("peerCount", (int)stats::g_peers.size()).kv("vehicleCount", (int)vehs::g_veh.size());
     w.key("walk").obj()
         .kv("type8", g_stType8).kv("full", g_stFull).kv("partial", g_stPartial)

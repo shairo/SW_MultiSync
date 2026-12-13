@@ -23,6 +23,7 @@
 ### 設定画面
 - GUI の「設定」タブの説明を日本語にし、「初期値」の列と「初期値に戻す」ボタンを足しました。`swctl config get` も初期値を出します。
 - IPC `config.get` の `fields[]` に `default`（初期値）を足しました。
+- IPC `status` に `serverTick` / `serverTickMs`（サーバーのワールド tick と、それが進んだ時刻）を足しました。
 - [ipc-protocol.md](ipc-protocol.md) を、コマンドごとに要求と返事の例を載せた日本語のリファレンスに書き直しました。
 
 ### 記録の読み取り

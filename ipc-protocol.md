@@ -67,7 +67,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
    "hooked":true,"hookError":"","host":"server64","sendResults":{"1":{"calls":460,"bytes":19089}},
    "relay":false,"capturing":false,"captureFile":"","captureBytes":0,
    "logFile":"C:\\...\\captures\\session_20261213_183839.log","walkFailFile":"",
-   "ipcPort":28215,"ipcClients":1,"ipcRequests":3,"peerCount":1,"vehicleCount":0,
+   "ipcPort":28215,"ipcClients":1,"ipcRequests":3,"serverTick":959341,"serverTickMs":99054359,"peerCount":1,"vehicleCount":0,
    "walk":{"type8":460,"full":460,"partial":0,"dumped":0},
    "inject":{"sends":0,"appended":0,"rewritten":0,"bytes":0},
    "relayStats":{"on":false,"activePairs":0, ...},
@@ -87,6 +87,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 | `sendResults` | Steam の送信結果コード（EResult）ごとの `{calls, bytes}`。`"1"` が成功 |
 | `relay` | 同期改善が ON か |
 | `peerCount` `vehicleCount` | プレイヤー数、車両数 |
+| `serverTick` `serverTickMs` | サーバーのワールド tick（だれかへの毎 tick の送信から読んだいちばん新しい値）と、それが進んだ時刻（`nowMs` と比べる）。DLL を入れてから一度も送信がなければどちらも 0 |
 
 **記録・ログ**
 
