@@ -3,7 +3,7 @@
 // Bump on every user-facing release; the zip name and the log header both derive from it.
 #pragma once
 #define SWHOOK_VERSION_MAJOR 0
-#define SWHOOK_VERSION_MINOR 2
-#define SWHOOK_VERSION_PATCH 5
-#define SWHOOK_VERSION      "0.2.5"
-#define SWHOOK_IPC_PROTOCOL 1        // bump when a command's request/response shape changes
+#define SWHOOK_VERSION_MINOR 3
+#define SWHOOK_VERSION_PATCH 0
+#define SWHOOK_VERSION      "0.3.0-dev"
+#define SWHOOK_IPC_PROTOCOL 2        // bump when a command's request/response shape changes

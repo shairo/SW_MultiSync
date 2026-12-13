@@ -1,4 +1,4 @@
-# swhook control-plane (IPC) protocol — v1
+# swhook control-plane (IPC) protocol — v2
 
 `swhook.dll` listens on **127.0.0.1:`ipcPort`** (default 28215, `swhook.ini`). Transport is plain TCP,
 **one JSON object per line** in each direction. Any language that can open a socket can drive the

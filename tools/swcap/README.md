@@ -69,7 +69,7 @@ dotnet run -c Release -- vehscan "$CAP" --id <veh> --peer <搭乗者steamid>
 のタイル跨ぎ処理（タイル (3,−2) には veh93 以外の車両なし）。詳細: `protocol/lifecycle.md`（定義ハンド
 シェイク）、`protocol/reference.md`（タイル集合はサーバー主導・全員同報・半径 2）。
 
-**次の手（実装したが 0.2.5 で削除）**: DLL 内の凍結検出器 `src/hook/freeze.h`（pose 静止×自機車両移動 / 定義未 ack）が
+**次の手（実装したが 0.3.0 で削除）**: DLL 内の凍結検出器 `src/hook/freeze.h`（pose 静止×自機車両移動 / 定義未 ack）が
 `captures/*.log` に `FREEZE?` 行 + キャプチャマーカーを打ち、`swctl peers` の freeze 列と IPC
 `peers[].freeze` に出る。緩和実験は `swctl nudge <peer> tp|tile`（0x5E テレポート / 0x45 再送を次 tick に
 追加）、遮断実験は `swctl hold <peer> [ms]`（送出を丸ごと棄却。保留→一括放流版は tick 待ち＋早送りになるだけと判明）。オフライン再生は
@@ -99,7 +99,7 @@ dotnet run -c Release -- vehscan "$CAP" --id <veh> --peer <搭乗者steamid>
 # 1 ピアのイベント列（非フラッド記録 + ch1 定義プッシュ）を t+ms で並べる（--all でフラッドも）
 dotnet run -c Release -- events "$CAP" --peer <steamid> [--from MS --to MS]
 # クライアント側（0x2F/0x1B/0x29/0x28）は Records.cs 未対応 → python（msgType=3 の固定長表 client.md）で見る
-# （検出器の再生 test_freeze は 0.2.5 で freeze.h と一緒に削除。必要なら git の履歴から）
+# （検出器の再生 test_freeze は 0.3.0 で freeze.h と一緒に削除。必要なら git の履歴から）
 ```
 
 ## コマンド早見

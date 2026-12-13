@@ -78,9 +78,9 @@ inline bool set_cfg(const char* k, double v) {
         if (!strcmp(k, "hotkeys")) return true;   // removed in 0.2: accepted and ignored for old ini files
         if (!strcmp(k, "lagRatio") || !strcmp(k, "lagMin")) return true;   // pre-I_src model: accepted and ignored
         if (!strcmp(k, "horizonMax")) return true;
-        if (!strcmp(k, "relay18")) return true;      // 0.2.5 test builds: one switch (`relay`) now; accepted and ignored
-        if (!strcmp(k, "relay18LagAuto")) return set_cfg("lagAuto", v);   // 0.2.5 test builds' name of lagAuto
-        // removed in 0.2.5 with the 0x81 relay and the freeze detector: accepted and ignored for old ini files
+        if (!strcmp(k, "relay18")) return true;      // 0.2.5-webmap test builds: one switch (`relay`) now; accepted and ignored
+        if (!strcmp(k, "relay18LagAuto")) return set_cfg("lagAuto", v);   // 0.2.5-webmap test builds' name of lagAuto
+        // removed in 0.3.0 with the 0x81 relay and the freeze detector: accepted and ignored for old ini files
         static const char* const kGone[] = { "intervalMin", "intervalMax", "lodDenser", "distLod", "stale", "gapOutlier",
                                              "freezePoseMs", "freezeDefMs" };
         for (const char* g : kGone) if (!strcmp(k, g)) return true;
