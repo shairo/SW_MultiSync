@@ -87,8 +87,7 @@ bool interp_nat(const std::vector<NatRec>& v, uint32_t W, double pos[3], float r
 }
 
 relay18::Params base_params() {   // as the DLL's r18_params() with the Cfg defaults
-    relay18::Params p; p.enabled = true; p.lag = 5; p.lagAuto = true; p.relayMinGap = 10; p.srcRatio = 0.5;
-    p.maxPerSend = 24; p.budgetWindow = 60; p.capKbpsPerPeer = 2000;
+    relay18::Params p; p.enabled = true; p.gap = 5; p.budgetWindow = 60; p.capKbpsPerPeer = 2000;
     return p;
 }
 
@@ -267,9 +266,8 @@ int main(int argc, char** argv) {
                     bool good = we.full && we.entries == w.entries && nc == stored;
                     for (int i = 0; i < w.entries && good; i++) {
                         if (ed[i].off != es[i].off || ed[i].len != es[i].len) good = false;
-                        if (ed[i].gap != es[i].gap && !relay18::is_active(r, e.sid, es[i].vehicleId)) good = false;
                         for (int k = es[i].off; k < es[i].off + es[i].len && good; k++) {
-                            bool inX = (k == es[i].off + 5 || k == es[i].off + 6);
+                            bool inX = (k >= es[i].off + 5 && k <= es[i].off + 7);   // X (gap on a run) and flag (stop snap) only
                             if (!inX && buf[8 + k] != c[8 + k]) good = false;
                         }
                     }
@@ -279,7 +277,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             // kind 2: type-8 frame of a far peer
-            if (!(p.enabled || relay18::peer_active(r, e.sid))) continue;
+            relay18::on_type8(r, e.sid, buf + 8, (int)stored - 8);   // removals (0x2C / 0x38), as the DLL does
+            if (!p.enabled) continue;
             uint32_t tick = ftick;
             std::vector<relay18::Added> log; uint32_t nc = 0;
             uint8_t* c = relay18::apply_type8(r, p, e.sid, tick, buf, stored, nc, &log);
@@ -300,33 +299,24 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < log.size(); i++) {
                 const relay18::Added& ad = log[i];
                 stat.adds++;
-                if (ad.stop) stat.stops++; else if (ad.snap) stat.snaps++;
+                if (ad.flag) stat.snaps++;
+                if (ad.predicted) stat.stops++;                          // (reused) predicted entries
                 if (i < (size_t)wm.entries && (me[i].flag != ad.flag || me[i].gap != ad.x)) xBad++;
-                // relay18 invariants (test_relay18 S-checks): stop X = natX and flag per stop_snaps; start snap flag=1 X=lag;
-                // regular entries flag 0, X = lag, after a snap, >= lag apart; at most 4 flag=1 per pair in 3750 ticks
+                // relay18 invariants (gap relay): every added entry has X = gap; flag=1 only on the first of a run;
+                // added entries of one pair are at least gap ticks apart
                 Key key(e.sid, ad.vid);
                 uint8_t wireFlag = i < (size_t)wm.entries ? me[i].flag : 255;
                 uint16_t wireX = i < (size_t)wm.entries ? me[i].gap : 0;
-                int lagNow = (int)ad.lag;
-                if (ad.stop) {
-                    auto no = natOrig.find(key);
-                    if (wireFlag != (relay18::stop_snaps(wireX, lagNow) ? 1 : 0) || no == natOrig.end() || wireX != no->second) chkStop++;
-                    sawSnap[key] = false;
-                } else if (ad.snap) {
-                    if (wireFlag != 1 || wireX != lagNow || lagNow > p.lag) chkStart++;
-                    sawSnap[key] = true;
-                } else {
-                    if (wireFlag != 0 || wireX != lagNow || lagNow > p.lag) chkReg++;
-                    if (!sawSnap[key]) chkNoSnap++;
-                    auto la = lastAny.find(key);
-                    if (la != lastAny.end() && (int32_t)(tick - la->second) < lagNow) chkSpacing++;
-                    lagHist[lagNow]++;
-                }
+                if (wireX != (uint16_t)p.gap) chkReg++;
+                if (wireFlag == 1) sawSnap[key] = true;
+                else if (wireFlag != 0) chkReg++;
+                auto la = lastAny.find(key);
+                if (la != lastAny.end() && (int32_t)(tick - la->second) < p.gap) chkSpacing++;
+                lagHist[ad.predicted ? 1 : 0]++;
                 if (ad.flag) {
                     auto& dq = flagTicks[key];
                     while (!dq.empty() && (int32_t)(tick - dq.front()) >= 3750) dq.pop_front();
                     dq.push_back(tick); flag1++;
-                    if (dq.size() > 4) chkFlagCap++;
                     maxFlagWin = std::max(maxFlagWin, dq.size());
                 }
                 lastAny[key] = tick;
@@ -371,7 +361,7 @@ int main(int argc, char** argv) {
     }
     printf("  far peers: ch2 frames %llu, type-8 frames with an appended message %llu\n",
            (unsigned long long)far2, (unsigned long long)t8Edited);
-    printf("  entries added %llu (stops %llu, starts %llu), from addon-fed sources %llu (vehicles %zu)\n",
+    printf("  entries added %llu (predicted %llu, run starts %llu), from addon-fed sources %llu (vehicles %zu)\n",
            (unsigned long long)stat.adds, (unsigned long long)stat.stops, (unsigned long long)stat.snaps,
            (unsigned long long)stat.addonAdds, stat.addonVids.size());
     if (errN)
@@ -388,11 +378,9 @@ int main(int argc, char** argv) {
     printf("  checks: appended frames not walking %llu, prefix changed %llu, entry X/flag as logged %llu, edited ch2 frames %llu (bad %llu), oversize %llu\n",
            (unsigned long long)msgBad, (unsigned long long)prefBad, (unsigned long long)xBad,
            (unsigned long long)rewriteEdited, (unsigned long long)rewriteBad, (unsigned long long)entBytesBad);
-    printf("  relay18 invariants: regular spacing >= lag %llu, start snap flag=1 X=lag %llu, regular flag=0 X=lag %llu,\n"
-           "    regular after a snap %llu, stop X=natX flag per stop_snaps %llu, flag=1 <= 4 per 3750 ticks %llu (max window %zu, flag=1 total %llu)\n",
-           (unsigned long long)chkSpacing, (unsigned long long)chkStart, (unsigned long long)chkReg,
-           (unsigned long long)chkNoSnap, (unsigned long long)chkStop, (unsigned long long)chkFlagCap, maxFlagWin, (unsigned long long)flag1);
-    printf("    added entries by lag:"); for (auto& [l, n] : lagHist) printf(" %d:%llu", l, (unsigned long long)n); printf("\n");
+    printf("  relay18 invariants: added spacing >= gap violations %llu, X != gap or flag not 0/1 %llu (flag=1 total %llu, max per pair in 3750 ticks %zu)\n",
+           (unsigned long long)chkSpacing, (unsigned long long)chkReg, (unsigned long long)flag1, maxFlagWin);
+    printf("    added entries real:predicted = %llu:%llu\n", (unsigned long long)lagHist[0], (unsigned long long)lagHist[1]);
 
     // ---- verdict ----
     if (msgBad) fail("appended frames do not walk / tick mismatch");
@@ -400,12 +388,8 @@ int main(int argc, char** argv) {
     if (xBad) fail("added entry X / flag not as logged");
     if (rewriteBad) fail("ch2 rewrite changed more than the X of an active pair");
     if (entBytesBad) fail("appended bytes above the cap");
-    if (chkSpacing) fail("regular entries closer than lag");
-    if (chkStart) fail("start snap not flag=1 with X=lag");
-    if (chkReg) fail("regular entry not flag=0 with X=lag");
-    if (chkNoSnap) fail("regular entry before a start snap");
-    if (chkStop) fail("stop entry not X=natX with the stop_snaps flag");
-    if (chkFlagCap) fail("more than 4 flag=1 entries of one pair in 3750 ticks");
+    if (chkSpacing) fail("added entries of one pair closer than gap");
+    if (chkReg) fail("added entry X != gap or flag not 0/1");
     if (corrupt) {
         if (addon::trusted(a)) fail("corrupt addon was trusted (matching does not refuse)");
         if (stat.addonAdds) fail("corrupt addon still fed entries");

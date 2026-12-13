@@ -217,7 +217,7 @@ WebMap アドオンの車両の姿勢を受け取ります（Bridge が送りま
 - `offsetKnown` / `offset`：今の K。
 - `bp` `al` `fk` `pk` は今は読み捨てて `status.addon.ignored` で数えるだけです。
 - 1行は 64 KB まで（おおむね 500 台分）。超えると接続を切られます。
-- 形式が違うと `{"ok":false,"error":"need tc and data"}`。
+- 形式が違うと `{"ok":false,"error":"need tc and data[[id,x,y,z,qx,qy,qz,qw],...]"}`。
 
 ## `addon.kinds`
 
@@ -226,7 +226,7 @@ WebMap アドオンの車両の姿勢を受け取ります（Bridge が送りま
 
 ```
 → {"cmd":"addon.kinds","Missile":[16,17],"Ship":[3],"Tank":[],"SubMarine":[],"AirCraft":[9]}
-← {"ok":true,"ids":4}
+← {"ok":true,"vehicles":4}
 ```
 
 種類ごとの ON / OFF は設定 `addonMissile` `addonShip` `addonTank` `addonSub` `addonAir` `addonOther` で決めます（既定はミサイルだけ ON）。
