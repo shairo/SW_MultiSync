@@ -17,8 +17,8 @@ static double rdD(const uint8_t* p){ double v; memcpy(&v,p,8); return v; }
 static int32_t tile_of(double c) { return (int32_t)floor((c + 500.0) / 1000.0); }
 
 int main(int argc, char** argv) {
-    for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--legacy")) rec::g_legacy = true;  // pre-2026-11 capture
-    if (argc < 2) { printf("usage: test_tiles <file.swcap> [--legacy]\n"); return 1; }
+    for (int i = 2; i < argc; i++) rec::era_flag(argv[i]);  // --legacy (pre-2026-11) / --pre1528 (2026-11 .. v1.15.27)
+    if (argc < 2) { printf("usage: test_tiles <file.swcap> [--legacy|--pre1528]\n"); return 1; }
     FILE* f = fopen(argv[1], "rb"); if (!f) { printf("cannot open\n"); return 1; }
     char hdr[7] = {0}; fread(hdr, 1, 6, f);
     if (hdr[0] != 'S' || hdr[5] != 0x02) { printf("not SWCAP v2\n"); return 1; }
@@ -55,8 +55,8 @@ int main(int argc, char** argv) {
             tiles::reset(sid, ms); resets++;
         } else if (dir == 1 && mt == 3) {
             rec::Walk w = rec::walk_client(body, blen);
-            if (w.first81 >= 0 && w.first81 + 56 <= blen) {
-                Pose& p = pose[sid]; p.x = rdD(body + w.first81 + 28); p.z = rdD(body + w.first81 + 44); p.have = true;
+            if (w.firstPose >= 0 && w.firstPose + 56 <= blen) {
+                Pose& p = pose[sid]; p.x = rdD(body + w.firstPose + 28); p.z = rdD(body + w.firstPose + 44); p.have = true;
             }
             for (int i = 0, off = 14; i < w.walked && off < blen; i++) {
                 int L = rec::decode_client_len(body, blen, off); if (L <= 0) break;

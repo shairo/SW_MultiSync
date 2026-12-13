@@ -1,9 +1,10 @@
 // rec.h — C++ port of the msgType=8 record-length rules (mirror of tools/swcap/Records.cs).
-// Used in-process to (a) GATE mutation — we only ever touch a message our walker fully decodes —
-// and (b) locate 0x81 vehicle-sync records for edit/inject. Keep in lockstep with Records.cs:
+// Used in-process to GATE edits (we only ever touch a message our walker fully decodes) and by the
+// passive readers (tiles, vehicles, chat); also walks msgType 18 (walk18). Keep in lockstep with Records.cs:
 // every length rule here must match, or the offline validator and the live hook disagree.
 #pragma once
 #include <cstdint>
+#include <cstring>
 
 namespace rec {
 
@@ -16,13 +17,32 @@ inline uint32_t U32(const uint8_t* b, int len, int o) {
 
 // Length of the record whose tag u32 is at `off` in body[0..len). Returns -1 if the rule is unknown
 // or the computed length would overrun (walk must stop). Mirrors Records.Decode.
-// Pre-2026-11-update captures: server tags >= 0x8B were one lower and 0x9D was 67 B. Offline tools set
-// this (--legacy) to replay old captures; the live hook never does. Drop once old captures are retired.
-inline bool g_legacy = false;
+// Server tag numbering. The `case` labels below use the 2026-11 numbering (game v1.15.2x), the one the
+// docs and Records.cs use; server_tag() maps a wire tag of the selected era to it.
+//   Current (game v1.15.28+, default, the live hook): 0x81 is gone and every tag above it moved down by one,
+//            so wire 0x81.. = 2026-11 0x82.. (wire 0x8A = 2026-11 0x8B). Verified for >= 0x8A only
+//            (session_20261213_142440_792); 0x82..0x89 have not been seen since.
+//   Pre1528 (--pre1528): captures from the 2026-11 update up to v1.15.27, the numbering of the case labels.
+//   Legacy  (--legacy):  captures from before the 2026-11 update: tags >= 0x8B one lower, 0x9E was 67 B.
+// Offline tools pick the era from the command line (era_flag); the live hook always runs Current.
+enum class Era { Current, Pre1528, Legacy };
+inline Era g_era = Era::Current;
+
+inline uint32_t server_tag(uint32_t wire) {
+    if (g_era == Era::Current && wire >= 0x81 && wire <= 0xFF) return wire + 1;
+    if (g_era == Era::Legacy  && wire >= 0x8B && wire <= 0xFF) return wire + 1;
+    return wire;
+}
+
+// Command-line switch for the offline tools: true if `a` was an era flag (and applied).
+inline bool era_flag(const char* a) {
+    if (!std::strcmp(a, "--legacy"))  { g_era = Era::Legacy;  return true; }
+    if (!std::strcmp(a, "--pre1528")) { g_era = Era::Pre1528; return true; }
+    return false;
+}
 
 inline int decode_len(const uint8_t* b, int len, int off) {
-    uint32_t tag = U32(b, len, off);
-    if (g_legacy && tag >= 0x8B && tag <= 0xFF) tag++;   // old numbering -> current
+    uint32_t tag = server_tag(U32(b, len, off));          // wire -> 2026-11 numbering
     int L = -1;
     switch (tag) {
         // --- fixed-length (see protocol/*.md for meaning) ---
@@ -56,6 +76,10 @@ inline int decode_len(const uint8_t* b, int len, int off) {
         case 0x55: L = 31; break;
         case 0x62: L = 12; break;   // load/purchase companion (u32 20000, u32 5)
         case 0x67: L = 25; break;   // character vitals (hp)
+        case 0x68: L = 52; break;   // fish spawn (fish_type, f64 xyz, heading, scale) — protocol/sync.md "wildlife fish"
+        case 0x69: L = 8;  break;   // fish remove (uid)
+        case 0x6A: L = 38; break;   // fish state (uid, f32[3], target_heading, u16 0, jump_timer, out_of_water_timer)
+        case 0x84: L = 52; break;   // fish pose (uid, tick, f64 xyz, f32 quat)
         case 0x88: L = 37; break;   // game settings bool[33]
         case 0x0A: L = 5;  break;   // join sequence: tag + u8 0, between the 0x06 character dump and the 0x88 settings
         case 0x95: L = 8;  break;
@@ -88,7 +112,6 @@ inline int decode_len(const uint8_t* b, int len, int off) {
         case 0x60: L = 6;  break;   // tag + u16 peer_id (with client 0x16)
         case 0x9F: L = 12; break;   // reload broadcast: charId + u32 (100), mirror of client 0x62
         case 0x18: L = 7;  break;   // DROP KEY: tag + u16 peer_id + u8 down/up, mirror of client 0x08
-        case 0x84: L = 52; break;   // object pose: id + world tick + f64 xyz + f32 quat (sk7z-xyz 6deeafb)
         case 0x99: L = 12; break;   // tag + u32 + u32, mirror of client 0x5B
         case 0x8C: L = 8;  break;   // day length?
         case 0x59: L = 5;  break;   // settings bools
@@ -97,7 +120,7 @@ inline int decode_len(const uint8_t* b, int len, int off) {
         case 0x93: L = 44; break;   // launch: f64 pos + f32 velocity xyz + f32 speed
         case 0x76: L = 32; break;   // burst (chaff) at f64 pos + f32 (360)
         case 0x31: L = 20; break;   // voxel event (veh, x, y, z)
-        case 0x9E: L = g_legacy ? 67 : 87; break;   // 67 -> 87 in the 2026-11 update (+vehId, u32, u32, f32, f32)
+        case 0x9E: L = g_era == Era::Legacy ? 67 : 87; break;   // 67 -> 87 in the 2026-11 update (+vehId, u32, u32, f32, f32)
         case 0xAA: L = 32; break;
         case 0x74: L = 40; break;
         case 0x75: L = 36; break;
@@ -185,7 +208,7 @@ struct Walk {
     int  consumed;
     int  recordCount;      // declared count (body+16)
     int  walked;           // records actually decoded
-    int  first81;          // body offset of the first 0x81, or -1
+    int  firstPose;        // walk_client only: body offset of the first 0x2F (player pose), or -1
 };
 
 // Walk a msgType=8 message body (const1 at body[0]; records at body[20]).
@@ -197,10 +220,8 @@ inline Walk walk(const uint8_t* body, int len) {
     int off = 20;
     for (int i = 0; i < count; i++) {
         if (off >= len) break;
-        uint32_t tag = U32(body, len, off);
         int L = decode_len(body, len, off);
         if (L <= 0) { w.consumed = off; w.walked = i; return w; }
-        if (tag == 0x81 && w.first81 < 0) w.first81 = off;
         off += L; w.walked = i + 1;
     }
     w.consumed = off;
@@ -270,7 +291,7 @@ inline int decode_client_len(const uint8_t* b, int len, int off) {
     return L;
 }
 
-// Walk a msgType=3 client body; first81 is reused for the offset of the first 0x2F (player pose).
+// Walk a msgType=3 client body; firstPose = offset of the first 0x2F (player pose).
 inline Walk walk_client(const uint8_t* body, int len) {
     Walk w{ false, 14, 0, 0, -1 };
     if (len < 14) { w.consumed = 0; return w; }
@@ -281,11 +302,51 @@ inline Walk walk_client(const uint8_t* body, int len) {
         if (off >= len) break;
         int L = decode_client_len(body, len, off);
         if (L <= 0) { w.consumed = off; w.walked = i; return w; }
-        if (body[off] == 0x2F && w.first81 < 0) w.first81 = off;
+        if (body[off] == 0x2F && w.firstPose < 0) w.firstPose = off;
         off += L; w.walked = i + 1;
     }
     w.consumed = off;
     w.full = (off == len && w.walked == count);
+    return w;
+}
+
+// ---- msgType 18 transform_stream (game >= v1.15.28), mirror of tools/swcap/Type18.cs ----
+// Standalone frame on Send ch2. Body (after the 8-byte transport header):
+//   u32 1 | u32 18 | u32 tick | u32 blobLen | blob = u32 tick, entries..., u8 0
+// entry = u8 1 | u32 vehicleId | u16 gap(X) | u8 flag | u16 bodyCount | u16 heavyIdx | bodies
+// bodies: the heavy body FIRST (f32[4] rot + f64[3] pos, 40 B), then the others in index order with the heavy
+// index skipped (f32[4] rot + f32[3] pos, 28 B each) (as the v1.15.32 client reads it).
+struct Entry18 { uint32_t vehicleId; uint16_t gap; uint8_t flag; uint16_t bodyCount; uint16_t heavy; int off; int len; };
+struct Walk18 { bool full; int entries; int consumed; };
+constexpr int kT18Header = 16, kT18EntryHeader = 12;
+inline int t18_entry_len(int bodyCount) { return kT18EntryHeader + 40 + 28 * (bodyCount - 1); }
+// Offset of body `index` inside the entry: heavy first, then the others in index order (see above).
+inline int t18_body_off(const Entry18& e, int index) {
+    int o = e.off + kT18EntryHeader;
+    if (index == (int)e.heavy) return o;
+    return o + 40 + 28 * (index - (index > (int)e.heavy ? 1 : 0));
+}
+// Walks a complete msgType 18 body. `out`/`maxOut` optional: receives the entries (up to maxOut).
+inline Walk18 walk18(const uint8_t* b, int len, Entry18* out = nullptr, int maxOut = 0) {
+    Walk18 w{ false, 0, 0 };
+    if (len < kT18Header + 5) return w;
+    if (U32(b, len, 0) != 1 || U32(b, len, 4) != 18) return w;
+    uint32_t tick = U32(b, len, 8), blobLen = U32(b, len, 12);
+    if ((int64_t)kT18Header + (int64_t)blobLen != len) return w;
+    if (U32(b, len, kT18Header) != tick) return w;
+    int o = kT18Header + 4;
+    while (o < len) {
+        if (b[o] == 0) { w.consumed = o; w.full = (o + 1 == len); return w; }
+        if (b[o] != 1 || o + kT18EntryHeader > len) { w.consumed = o; return w; }
+        uint32_t bc = U16(b, len, o + 8), heavy = U16(b, len, o + 10);
+        if (bc < 1 || heavy >= bc) { w.consumed = o; return w; }
+        int L = t18_entry_len((int)bc);
+        if (L > len - o) { w.consumed = o; return w; }
+        if (out && w.entries < maxOut)
+            out[w.entries] = Entry18{ U32(b, len, o + 1), (uint16_t)U16(b, len, o + 5), b[o + 7], (uint16_t)bc, (uint16_t)heavy, o, L };
+        w.entries++; o += L;
+    }
+    w.consumed = o;   // no terminator
     return w;
 }
 

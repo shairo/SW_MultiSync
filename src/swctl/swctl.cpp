@@ -5,7 +5,7 @@
 #include "../common/ipc_client.h"   // winsock2 must precede windows.h (injector.h)
 #include "../inject/injector.h"
 #include "../common/version.h"
-#include "../hook/relay.h"          // header-only: reads swhook.ini for the default ipcPort
+#include "../hook/config.h"         // header-only: reads swhook.ini for the default ipcPort
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +25,7 @@ static void usage() {
            "                             --pid picks one of several servers (see --port for its DLL)\n"
            "  status                     hook / relay / capture state, walk rate, totals\n"
            "  peers                      per-player table\n"
-           "  vehicles                   vehicle table (id, pos, I_src, feeds)\n"
+           "  vehicles                   vehicle table (id, pos, I_src, feeds; * = relayed to that peer)\n"
            "  watch [sec]                live status + peers with rates (Ctrl+C to quit)\n"
            "  relay on|off               enable / disable the sync relay\n"
            "  capture start|stop|mark    .swcap capture control\n"
@@ -97,8 +97,8 @@ static std::map<std::string, PeerSample> g_prev; static double g_prevMs = 0;
 static void print_peers(const std::string& r, bool rates) {
     const char* o = r.c_str();
     double now = N(o, "nowMs"); double dt = (g_prevMs && now > g_prevMs) ? (now - g_prevMs) / 1000.0 : 0;
-    printf("%-18s %-5s %9s %9s %9s %7s %7s %5s %6s %-8s %6s %4s %-26s %-8s %-20s %s\n", "steamId", "conn", rates ? "send/s" : "sent",
-           rates ? "extra/s" : "extra", rates ? "recv/s" : "recv", "walk%", "rwalk%", "vehs", "type8", "behind", "lag", "tps", "pos (x y z)", "last", "freeze", "name");
+    printf("%-18s %-5s %9s %9s %9s %7s %7s %5s %6s %-8s %6s %4s %-26s %-8s %s\n", "steamId", "conn", rates ? "send/s" : "sent",
+           rates ? "extra/s" : "extra", rates ? "recv/s" : "recv", "walk%", "rwalk%", "vehs", "type8", "behind", "lag", "tps", "pos (x y z)", "last", "name");
     json::for_each_elem(json::find_value(o, "peers"), [&](const char* p) {
         std::string id = ID(p, "steamId");
         bool conn = false; json::get_bool(p, "connected", conn);
@@ -108,7 +108,6 @@ static void print_peers(const std::string& r, bool rates) {
         if (rates) { PeerSample& ps = g_prev[id]; vs = dt ? (sb - ps.sendBytes) / dt : 0; vi = dt ? (ib - ps.injBytes) / dt : 0; vr = dt ? (rb - ps.recvBytes) / dt : 0; ps = {sb, ib, rb}; }
         double t3 = N(p, "type3"), rwf = N(p, "rwalkFull"), pos[3] = {0,0,0}; char posS[40];
         if (json::arr_nums(json::find_value(p, "pos"), pos, 3) == 3) snprintf(posS, sizeof posS, "%.0f %.0f %.0f", pos[0], pos[1], pos[2]); else strcpy(posS, "-");
-        // freeze detector verdict (freeze.h): "-" healthy, else reason + how long; "ok (N past)" after recovery
         // client sync report (0x34 heartbeat): behind = client-reported "+N f", lag = server tick - client tick
         char behind[16] = "-", lag[16] = "-", tps[8] = "-";
         const char* sy = json::find_value(p, "sync");
@@ -117,17 +116,11 @@ static void print_peers(const std::string& r, bool rates) {
             snprintf(lag, sizeof lag, "%.0f", N(sy, "tickLag"));
             snprintf(tps, sizeof tps, "%.0f", N(sy, "clientTps"));
         }
-        char frz[48] = "-", ago[24];
+        char ago[24];
         snprintf(ago, sizeof ago, "%.0fs ago", (now - N(p, "lastSeenMs")) / 1000);
-        const char* fz = json::find_value(p, "freeze");
-        if (fz) {
-            double since = N(fz, "frozenSinceMs"), ev = N(fz, "events");
-            if (since > 0) snprintf(frz, sizeof frz, "FROZEN %s %.0fs", S(fz, "reason").c_str(), (now - since) / 1000);
-            else if (ev > 0) snprintf(frz, sizeof frz, "ok (%.0f past)", ev);
-        }
-        printf("%-18s %-5s %9s %9s %9s %6.1f%% %6.1f%% %5.0f %6.0f %-8s %6s %4s %-26s %-8s %-20s %s\n", id.c_str(), conn ? "yes" : "no",
+        printf("%-18s %-5s %9s %9s %9s %6.1f%% %6.1f%% %5.0f %6.0f %-8s %6s %4s %-26s %-8s %s\n", id.c_str(), conn ? "yes" : "no",
                fmt_bytes(vs).c_str(), fmt_bytes(vi).c_str(), fmt_bytes(vr).c_str(),
-               t8 ? 100.0 * wf / t8 : 0, t3 ? 100.0 * rwf / t3 : 0, N(p, "vehicles"), t8, behind, lag, tps, posS, ago, frz,
+               t8 ? 100.0 * wf / t8 : 0, t3 ? 100.0 * rwf / t3 : 0, N(p, "vehicles"), t8, behind, lag, tps, posS, ago,
                S(p, "name").empty() ? "-" : S(p, "name").c_str());
     });
     g_prevMs = now;
@@ -146,7 +139,8 @@ static void print_vehicles(const std::string& r) {
         char grpS[16]; double g; if (json::get_num(v, "group", g)) snprintf(grpS, sizeof grpS, "%.0f", g); else strcpy(grpS, "?");
         printf("%-6.0f %-6s %-8.0f %-30s %-6s", N(v, "id"), grpS, N(v, "tick"), posS, srcS);
         json::for_each_elem(json::find_value(v, "feeds"), [&](const char* f) {
-            printf(" %s:%.0f", ID(f, "steamId").c_str(), N(f, "gap"));
+            bool rl = false; json::get_bool(f, "relayed", rl);
+            printf(" %s:%.0f%s", ID(f, "steamId").c_str(), N(f, "gap"), rl ? "*" : "");
         });
         printf("\n");
     });
@@ -165,18 +159,22 @@ static void print_config(const std::string& r, const char* onlyKey) {
 
 static int cmd_inject(int argc, char** argv) {
     bool wait = false; std::string dll; DWORD pid = 0;
+    // --client (undocumented, developer debugging only): the game itself hosting a listen server. Injecting into
+    // the game client carries a VAC risk, so it is kept out of the usage text, the GUI and the end-user README.
+    const char* exe = "server64.exe";
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--wait") || !strcmp(argv[i], "-w")) wait = true;
         else if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = (DWORD)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--client")) exe = "stormworks64.exe";
         else dll = u8path::from_acp(argv[i]);
     }
     if (dll.empty()) dll = injector::default_dll_path();
     if (!injector::is_admin()) fprintf(stderr, "warning: not running as administrator; OpenProcess will likely fail\n");
-    if (!pid) {   // no --pid: the first server64.exe found (several may be running)
-        pid = injector::find_pid("server64.exe");
-        if (!pid && wait) { printf("waiting for server64.exe..."); fflush(stdout);
-            while (!(pid = injector::find_pid("server64.exe"))) Sleep(1000); printf(" pid %lu\n", pid); }
-        if (!pid) { fprintf(stderr, "server64.exe is not running\n"); return 1; }
+    if (!pid) {   // no --pid: the first matching process found (several may be running)
+        pid = injector::find_pid(exe);
+        if (!pid && wait) { printf("waiting for %s...", exe); fflush(stdout);
+            while (!(pid = injector::find_pid(exe))) Sleep(1000); printf(" pid %lu\n", pid); }
+        if (!pid) { fprintf(stderr, "%s is not running\n", exe); return 1; }
     }
     std::string err;
     injector::Result res = injector::inject(pid, dll, err);
@@ -191,8 +189,8 @@ static int cmd_inject(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);   // player names (peers[].name) are UTF-8
-    relay::load_config_file(injector::exe_dir() + "swhook.ini");   // absent/unreadable: keep 28215
-    g_port = relay::g_cfg.ipcPort;
+    config::load_config_file(injector::exe_dir() + "swhook.ini");   // absent/unreadable: keep 28215
+    g_port = config::g_cfg.ipcPort;
     int i = 1;
     for (; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) g_port = atoi(argv[++i]);
@@ -226,10 +224,10 @@ int main(int argc, char** argv) {
             Sleep(sec * 1000);
         }
     }
-    if (cmd == "relay" || cmd == "mutate") {
+    if (cmd == "relay") {
         std::string v = arg(0); bool on = v == "on" || v == "1" || v == "true";
         if (!on && !(v == "off" || v == "0" || v == "false")) { usage(); return 1; }
-        r = run(cmd == "relay" ? "relay.set" : "mutate.set", std::string("\"enabled\":") + (on ? "true" : "false"));
+        r = run("relay.set", std::string("\"enabled\":") + (on ? "true" : "false"));
         if (r.empty() || !ok_of(r)) return 1;
         bool rl = false; json::get_bool(r.c_str(), "relay", rl);
         if (!g_json) printf("relay %s\n", rl ? "ON" : "OFF");

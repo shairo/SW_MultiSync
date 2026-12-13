@@ -29,14 +29,24 @@ public static class Records
 
     // Decode the record whose tag is at `off`. Never reads past b.Length; if the computed length
     // would overrun, returns Status=Overrun (rule known but data short/misaligned).
-    // Pre-2026-11-update captures (--legacy): server tags >= 0x8B were one lower and 0x9D was 67 B. Tags are
-    // reported in the CURRENT numbering either way. Drop once old captures are retired.
-    public static bool Legacy;
+    // Server tag numbering (mirror of rec::server_tag). The case labels use the 2026-11 numbering (game v1.15.2x);
+    // Decode maps the wire tag of the selected era to it, and tags are REPORTED in that numbering.
+    //   Current (v1.15.28+, default): 0x81 is gone and every tag above it moved down by one (wire 0x8A = 0x8B here).
+    //            Verified for >= 0x8A only (session_20261213_142440_792); 0x82..0x89 not seen since.
+    //   Pre1528 (--pre1528): 2026-11 update .. v1.15.27, the numbering of the case labels.
+    //   Legacy  (--legacy):  before the 2026-11 update: tags >= 0x8B one lower, 0x9E was 67 B.
+    public enum TagEra { Current, Pre1528, Legacy }
+    public static TagEra Era = TagEra.Current;
+    public static bool Legacy => Era == TagEra.Legacy;
+
+    public static uint ServerTag(uint wire) =>
+        Era == TagEra.Current && wire >= 0x81 && wire <= 0xFF ? wire + 1 :
+        Era == TagEra.Legacy  && wire >= 0x8B && wire <= 0xFF ? wire + 1 : wire;
 
     public static RecordInfo Decode(byte[] b, int off)
     {
         var r = new RecordInfo { Start = off, Tag = U32(b, off), Length = -1, Status = RecStatus.Unknown };
-        if (Legacy && r.Tag >= 0x8B && r.Tag <= 0xFF) r.Tag++;
+        r.Tag = ServerTag(r.Tag);
         int end;
         switch (r.Tag)
         {
@@ -162,6 +172,22 @@ public static class Records
             case 0x67: // CHARACTER VITALS broadcast: tag + u32 charId + u8 1 + f32 hp + u32 (36000) + f32 100 + f32 (5/15). Mirror of client 0x39. VERIFIED (session_20260917_002237)
                 r.Length = 25; r.Status = off + 25 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
                 r.Note = $"char={U32(b, off + 4)} hp={BinaryPrimitives.ReadSingleLittleEndian(b.AsSpan(off + 9)):F1}"; break;
+            // 0x68/0x69/0x6A/0x84: wildlife FISH (scene.xml <wildlife><fish><f fish_type uid ...>), first seen in
+            // session_20261108_045606_169 (uids 789..834 near the player, y ~ -5). Lengths pinned as last record
+            // (lens/solve); meaning matched against the save, see protocol/sync.md.
+            case 0x68: // FISH SPAWN: tag + u32 fish_type + u32 0 + f64 x,y,z + f32[3] heading (x,0,z) + f32 scale = 52. uid not carried (next 0x84)
+                r.Length = 52; r.Status = off + 52 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
+                if (r.Status == RecStatus.Ok) r.Note = $"fish_type={U32(b, off + 4)} pos=({F64(b, off + 12):F0},{F64(b, off + 20):F0},{F64(b, off + 28):F0}) scale={F32(b, off + 48):F2}"; break;
+            case 0x69: // FISH REMOVE: tag + u32 uid = 8
+                r.Length = 8; r.Status = off + 8 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
+                if (r.Status == RecStatus.Ok) r.Note = $"uid={U32(b, off + 4)}"; break;
+            case 0x6A: // FISH STATE: tag + u32 uid + f32[3] (0) + f32[3] target_heading (x,0,z) + u16 0 + u16 jump_timer (180) + u16 out_of_water_timer (2000) = 38
+                r.Length = 38; r.Status = off + 38 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
+                if (r.Status == RecStatus.Ok) r.Note = $"uid={U32(b, off + 4)} heading=({F32(b, off + 20):F2},{F32(b, off + 24):F2},{F32(b, off + 28):F2})"; break;
+            case 0x84: // FISH POSE: tag + u32 uid + u32 world tick (= message tick) + f64 x,y,z + f32 quat = 52; distance LOD like 0x81.
+                       // Also confirmed 168/168 (tick match, |q| = 1) on session_20261107_231116_959 (all at the origin, q = (0,0,0,1)).
+                r.Length = 52; r.Status = off + 52 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
+                if (r.Status == RecStatus.Ok) r.Note = $"uid={U32(b, off + 4)} tick={U32(b, off + 8)} pos=({F64(b, off + 12):F0},{F64(b, off + 20):F0},{F64(b, off + 28):F0})"; break;
             case 0x88: // GAME SETTINGS bool array broadcast: tag + 33 x u8. Mirror of client 0x48 (sent on every settings-menu toggle). VERIFIED (session_20260917_005633)
                 r.Length = 37; r.Status = off + 37 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
                 r.Note = "bools=" + string.Concat(Enumerable.Range(0, 33).Select(i => off + 4 + i < b.Length ? (char)('0' + b[off + 4 + i]) : '?')); break;
@@ -214,11 +240,6 @@ public static class Records
             case 0x60: // tag + u16 peer_id (6 B), sent with client 0x16 (bare).
                 r.Length = 6; r.Status = off + 6 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
                 r.Note = $"peer={U16(b, off + 4)}"; break;
-            case 0x84: // OBJECT POSE: tag + u32 id + u32 world tick (= message tick) + f64 x,y,z + f32 quat = 52, runs.
-                       // Layout from sk7z-xyz 6deeafb (session_20261108_045606_169); confirmed here 168/168 (tick match,
-                       // |q| = 1) on session_20261107_231116_959, where every sample was at the origin with q = (0,0,0,1).
-                r.Length = 52; r.Status = off + 52 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
-                if (r.Status == RecStatus.Ok) r.Note = $"id={U32(b, off + 4)} tick={U32(b, off + 8)} pos=({F64(b, off + 12):F0},{F64(b, off + 20):F0},{F64(b, off + 28):F0})"; break;
             case 0x99: // tag + u32 + u32 (12 B); mirror of client 0x5B (same payload, e.g. 196,134).
                 r.Length = 12; r.Status = off + 12 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
                 r.Note = $"u32=({U32(b, off + 4)},{U32(b, off + 8)})"; break;
