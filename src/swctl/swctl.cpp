@@ -153,7 +153,9 @@ static void print_config(const std::string& r, const char* onlyKey) {
         std::string name = S(f, "name");
         if (onlyKey && name != onlyKey) return;
         bool so = false; json::get_bool(f, "startupOnly", so);
-        printf("%-16s = %-8g %s%s\n", name.c_str(), N(cfg, name.c_str()), S(f, "help").c_str(), so ? "  [startup-only]" : "");
+        double def; bool hasDef = json::get_num(f, "default", def);
+        char d[32] = ""; if (hasDef) snprintf(d, sizeof d, "(def %g)", def);
+        printf("%-16s = %-8g %-11s %s%s\n", name.c_str(), N(cfg, name.c_str()), d, S(f, "help").c_str(), so ? "  [startup-only]" : "");
     });
 }
 

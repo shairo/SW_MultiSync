@@ -66,7 +66,7 @@ enum {
     // status tab
     ID_RELAY_BTN, ID_RELAY_NOTE, ID_TRAFFIC_TXT, ID_WALK_TXT, ID_PEERS_LV, ID_VEH_LV, ID_PEERS_LBL, ID_VEH_LBL, ID_VEH_CHK,
     // settings tab
-    ID_CFG_LV, ID_CFG_NAME, ID_CFG_EDIT, ID_CFG_APPLY, ID_CFG_HELP, ID_CFG_SAVE, ID_CFG_RELOAD, ID_CFG_NOTE,
+    ID_CFG_LV, ID_CFG_NAME, ID_CFG_EDIT, ID_CFG_APPLY, ID_CFG_HELP, ID_CFG_SAVE, ID_CFG_RELOAD, ID_CFG_NOTE, ID_CFG_DEFAULT,
     // startup tab (edits swhook.ini directly; no DLL needed)
     ID_ST_NOTE, ID_ST_DLL, ID_ST_PORT_LBL, ID_ST_PORT, ID_ST_RELAY, ID_ST_SAVE, ID_ST_INI,
     // log tab
@@ -166,8 +166,8 @@ static void refresh_config() {
     std::vector<std::vector<std::wstring>> rows;
     for (const config::CfgField& f : config::kCfgFields) {
         if (f.startupOnly || is_log_key(f.name)) continue;      // startup tab / log tab
-        char v[64]; config::fmt_cfg(f, v, sizeof v);
-        rows.push_back({ W(f.name), W(v), W(f.help) });
+        char v[64], d[64]; config::fmt_cfg(f, v, sizeof v); config::fmt_default(f, d, sizeof d);
+        rows.push_back({ W(f.name), W(v), W(d), W(f.helpJa) });
     }
     lv_fill(H(ID_CFG_LV), rows);
     CheckDlgButton(g_wnd, ID_LOGPKT_CHK, config::g_cfg.log ? BST_CHECKED : BST_UNCHECKED);
@@ -474,10 +474,11 @@ static void build_ui() {
     mk(L"STATIC", L"項目をクリックして値を編集し「適用」。適用した値は稼働中すぐ効きます。「iniに保存」で次回以降にも引き継がれます。",
        0, X, Y, WID, 18, ID_CFG_NOTE, 1);
     HWND cl = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 24, WID, 380, ID_CFG_LV, 1, WS_EX_CLIENTEDGE);
-    lv_cols(cl, { {L"項目", 150}, {L"値", 80}, {L"説明", 620} });
+    lv_cols(cl, { {L"項目", 150}, {L"値", 70}, {L"初期値", 70}, {L"説明", 560} });
     mk(L"STATIC", L"（項目を選択）", 0, X, Y + 416, 150, 22, ID_CFG_NAME, 1);
     mk(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, X + 156, Y + 413, 120, 24, ID_CFG_EDIT, 1, WS_EX_CLIENTEDGE);
     mk(L"BUTTON", L"適用", WS_TABSTOP | BS_PUSHBUTTON, X + 284, Y + 412, 80, 26, ID_CFG_APPLY, 1);
+    mk(L"BUTTON", L"初期値に戻す", WS_TABSTOP | BS_PUSHBUTTON, X + 372, Y + 412, 110, 26, ID_CFG_DEFAULT, 1);
     mk(L"STATIC", L"", 0, X, Y + 444, WID, 18, ID_CFG_HELP, 1);
     mk(L"BUTTON", L"iniに保存", WS_TABSTOP | BS_PUSHBUTTON, X + WID - 240, Y + 412, 110, 26, ID_CFG_SAVE, 1);
     mk(L"BUTTON", L"iniを再読込", WS_TABSTOP | BS_PUSHBUTTON, X + WID - 120, Y + 412, 110, 26, ID_CFG_RELOAD, 1);
@@ -544,6 +545,11 @@ static void on_command(int id) {
         if (name[0] == L'（' || !val[0]) return;
         char n8[64]; WideCharToMultiByte(CP_UTF8, 0, name, -1, n8, 64, nullptr, nullptr);
         cfg_set(n8, _wtof(val)); break; }
+    case ID_CFG_DEFAULT: {   // put the default in the edit box; 「適用」 then sets it
+        wchar_t name[64]; GetWindowTextW(H(ID_CFG_NAME), name, 64);
+        char n8[64]; WideCharToMultiByte(CP_UTF8, 0, name, -1, n8, 64, nullptr, nullptr);
+        if (const config::CfgField* f = config::find_field(n8)) { char d[64]; config::fmt_default(*f, d, sizeof d); SetWindowTextW(H(ID_CFG_EDIT), W(d).c_str()); }
+        break; }
     case ID_CFG_SAVE: { std::string r = ipc("config.save");
         MessageBoxW(g_wnd, ipc_ok(r) ? (L"保存しました:\n" + W(Sx(r.c_str(), "path"))).c_str() : L"保存に失敗しました。", L"SWMultiSync", ipc_ok(r) ? MB_ICONINFORMATION : MB_ICONWARNING); break; }
     case ID_CFG_RELOAD: ipc("config.reload"); refresh_config(); break;
@@ -585,9 +591,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (n->idFrom == ID_CFG_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) {
             int i = ListView_GetNextItem(n->hwndFrom, -1, LVNI_SELECTED);
             if (i >= 0) {
-                wchar_t name[64], val[64], help[512];
-                lv_get(n->hwndFrom, i, 0, name, 64); lv_get(n->hwndFrom, i, 1, val, 64); lv_get(n->hwndFrom, i, 2, help, 512);
-                SetWindowTextW(H(ID_CFG_NAME), name); SetWindowTextW(H(ID_CFG_EDIT), val); SetWindowTextW(H(ID_CFG_HELP), help);
+                wchar_t name[64], val[64], def[64], help[512];
+                lv_get(n->hwndFrom, i, 0, name, 64); lv_get(n->hwndFrom, i, 1, val, 64); lv_get(n->hwndFrom, i, 2, def, 64); lv_get(n->hwndFrom, i, 3, help, 512);
+                SetWindowTextW(H(ID_CFG_NAME), name); SetWindowTextW(H(ID_CFG_EDIT), val);
+                SetWindowTextW(H(ID_CFG_HELP), (std::wstring(help) + L"（初期値 " + def + L"）").c_str());
             }
         }
         return 0; }

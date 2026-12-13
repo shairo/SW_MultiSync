@@ -1,101 +1,317 @@
-# swhook control-plane (IPC) protocol — v2
+# swhook 制御コマンド（IPC）リファレンス — プロトコル v2
 
-`swhook.dll` listens on **127.0.0.1:`ipcPort`** (default 28215, `swhook.ini`). Transport is plain TCP,
-**one JSON object per line** in each direction. Any language that can open a socket can drive the
-tool; the bundled GUI / `swctl` use exactly this and nothing else.
+`swhook.dll` が受け付けるコマンドと、それぞれが返す内容の一覧です。同梱の GUI（SWMultiSync.exe）と
+`swctl.exe` も、ここにあるコマンドだけで動いています。ほかのツールから操作するときも同じものを使います。
+
+## つなぎ方
+
+- **接続先**：`127.0.0.1:ipcPort`（初期値 28215、`swhook.ini` の `ipcPort`）。外部からはつなげません。
+- **形式**：ふつうの TCP で、**1行に JSON オブジェクトを1つ**送り、1行の JSON が返ります（HTTP ではありません）。
+- **要求**：`cmd` とコマンドごとの項目を持つ平らなオブジェクトです。`id`（文字列）を付けると、そのまま返事にも付くので、返事を待たずに続けて送れます。
+- **返事**：必ず `ok`（真偽値）があります。失敗したときは `error`（文字列）に理由が入ります。
+- 接続はつなぎっぱなしで使えます。空行は無視します。64 KB を超える行が来ると切断します。
+- `GET ` / `POST ` で始まる接続には HTTP の `501` を返します（将来の HTTP 対応のための予約）。
+- **数値**：カウンターは DLL を読み込んでからの**累計**です。秒あたりの値は、`nowMs`（ミリ秒の時刻）と一緒に2回取って差を取って求めてください。
+- **プロトコル番号**：`ping` の `protocol` です。要求や返事の形が変わると上がります（0.3.0 で 2）。
+
+```
+→ {"cmd":"ping"}
+← {"ok":true,"version":"0.3.0-dev","protocol":2,"pid":21236,"hooked":true}
+```
+
+## コマンド一覧
+
+| コマンド | 内容 |
+|---|---|
+| [`ping` / `version`](#ping--version) | DLL が動いているか、そのバージョン |
+| [`status`](#status) | 全体の状態と累計、設定 |
+| [`stats.get`](#statsget) | `status` + プレイヤー一覧 |
+| [`peers.get`](#peersget) | プレイヤー（接続先）の一覧 |
+| [`vehicles.get`](#vehiclesget) | 車両の一覧 |
+| [`relay.set`](#relayset) | 同期改善の ON / OFF |
+| [`capture.start` / `capture.stop` / `capture.mark`](#capturestart--capturestop--capturemark) | 通信の記録（.swcap） |
+| [`config.get`](#configget) | 設定の値と、項目の説明・初期値 |
+| [`config.set`](#configset) | 設定を1つ変える（すぐ効く） |
+| [`config.reload` / `config.save`](#configreload--configsave) | swhook.ini を読み直す / 書き出す |
+| [`say`](#say) | ゲームのチャットに1行出す |
+| [`unload`](#unload) | DLL を外す（開発用） |
+| [`debug.*`](#開発者向けの実験コマンド) | 開発者向けの実験。通常は使わない |
+
+存在しないコマンドには `{"ok":false,"error":"unknown cmd: <cmd>"}` を返します。
+
+---
+
+## `ping` / `version`
+
+DLL が応答するか、どのバージョンかを確かめます。2つは同じものです。
+
+```
+→ {"cmd":"ping"}
+← {"ok":true,"version":"0.3.0-dev","protocol":2,"pid":21236,"hooked":true}
+```
+
+| 項目 | 内容 |
+|---|---|
+| `version` | DLL のバージョン |
+| `protocol` | IPC のプロトコル番号 |
+| `pid` | DLL が入っているプロセス（server64.exe）の ID |
+| `hooked` | 送信の横取りが入っているか。`false` なら何もしていません |
+
+## `status`
+
+全体の状態です。GUI の「状態」タブはこれを1秒ごとに取っています。
 
 ```
 → {"cmd":"status"}
-← {"ok":true,"version":"0.2.0",...}
+← {"ok":true,"version":"0.3.0-dev","protocol":2,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
+   "hooked":true,"hookError":"","host":"server64","sendResults":{"1":{"calls":460,"bytes":19089}},
+   "relay":false,"capturing":false,"captureFile":"","captureBytes":0,
+   "logFile":"C:\\...\\captures\\session_20261213_183839.log","walkFailFile":"",
+   "ipcPort":28215,"ipcClients":1,"ipcRequests":3,"peerCount":1,"vehicleCount":0,
+   "walk":{"type8":460,"full":460,"partial":0,"dumped":0},
+   "inject":{"sends":0,"appended":0,"rewritten":0,"bytes":0},
+   "relayStats":{"on":false,"activePairs":0, ...},
+   "seq":921,"marks":0,
+   "config":{"lag":5,"relayMinGap":10, ...}}
 ```
 
-- A request is a flat object with `cmd` plus command-specific fields. Optional `id` (string) is
-  echoed back unchanged so a client may pipeline requests.
-- Every response has `ok` (bool). On failure `error` (string) says why.
-- Numbers that are counters are **cumulative** since DLL load; `nowMs` (GetTickCount64) is included
-  so clients compute rates by differencing two samples.
-- Connection is persistent; blank lines are ignored; a line over 64 KB closes the socket.
-- A connection starting with `GET ` / `POST ` gets an HTTP `501` — reserved for a future HTTP shim
-  (Stormworks addon `server.httpGet`).
+**基本**
 
-## Commands
+| 項目 | 内容 |
+|---|---|
+| `version` `protocol` `pid` `hooked` | `ping` と同じ |
+| `uptimeMs` | DLL を入れてからの経過ミリ秒 |
+| `nowMs` | 今の時刻（GetTickCount64、ミリ秒）。差を取るときの基準 |
+| `hookError` | 横取りに失敗したときの理由。正常なら `""` |
+| `host` | `server64`（専用サーバー）。開発用に `client`（ゲーム本体でホスト）もあります |
+| `sendResults` | Steam の送信結果コード（EResult）ごとの `{calls, bytes}`。`"1"` が成功 |
+| `relay` | 同期改善が ON か |
+| `peerCount` `vehicleCount` | プレイヤー数、車両数 |
 
-| cmd | request fields | response (besides `ok`) |
+**記録・ログ**
+
+| 項目 | 内容 |
+|---|---|
+| `capturing` `captureFile` `captureBytes` | .swcap を記録中か、そのファイル、書いたバイト数 |
+| `logFile` | このセッションの .log |
+| `walkFailFile` | 読み取れなかった送信の記録先（`dumpWalkFail=1` のとき） |
+| `seq` | 横取りした送受信の通し番号 |
+| `marks` | `capture.mark` で打った印の数 |
+| `ipcPort` `ipcClients` `ipcRequests` | 制御ポート、今つながっているツールの数、受けた要求の累計 |
+
+**`walk{type8 full partial dumped}`** — ゲームの毎 tick の送信（type-8）を最後まで読み取れた割合です。
+`full / type8` が読み取り率で、100% でないと同期改善は安全のためその送信に手を出しません。
+`dumped` は読み取れずに記録した数です。
+
+**`inject{sends appended rewritten bytes}`** — 同期改善で足したものの累計です。
+`sends` は足した送信の数、`appended` は足した車両の位置の数、`rewritten` はゲーム自身の位置の X（表示の遅らせ幅）を書き換えた数、`bytes` は増えたバイト数です。
+
+**`relayStats{…}`** — 同期改善の内訳（開発・調査向け）。`on` はスイッチ、`activePairs` は今中継している（受け手, 車両）の組の数です。残りは累計です。
+
+| 項目 | 内容 |
+|---|---|
+| `pairsStarted` `pairsStopped` | 中継を始めた / やめた組の数 |
+| `snapsStart` `snapsStop` | 表示の遅れを一度に切り替えた（flag=1）回数 |
+| `entriesAdded` `bytesAdded` `msgs` | 足した位置の数、バイト数、足したメッセージ数（1送信に1つまで） |
+| `ch2Rewrites` `ch2Frames` | ゲーム自身の位置の X を `lag` に書き換えた数と、その送信の数 |
+| `nativeEntries` `sameTickNative` | ゲーム自身の位置の数、足したのと同じ tick に来た数 |
+| `refusedAppends` | 足すのをやめた送信（何も変えていない） |
+| `budgetSkips` | 1人あたりの通信量の上限で見送った数 |
+| `paused` | 元データが古すぎる・速すぎるなどで位置を作れなかった数 |
+| `rollbacks` | Steam が送信を断り、中継の状態を戻した数 |
+| `idleResets` | 車両が止まり、履歴を作り直した数 |
+| `deferredSameTick` | 同じ tick にゲーム自身の位置が出ていたので1 tick 遅らせた数 |
+| `stopNoTemplate` `stopUnsent` | 一度も送らずにやめた組など |
+| `stopOff` `stopNatX` `stopStale` `stopIsrc` | やめた理由ごとの数：OFF にした / 近くなった（X が `relayMinGap` 未満）/ 元データが 125 tick より古い / 元の間隔が粗い |
+
+**`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
+
+## `stats.get`
+
+`status` の内容に、`peers.get` の `peers[]` を足したものです。1回で両方ほしいときに使います。
+
+## `peers.get`
+
+DLL が見ているプレイヤー（Steam の接続先）の一覧です。
+
+```
+→ {"cmd":"peers.get"}
+← {"ok":true,"nowMs":99054375,"peers":[{"steamId":76561197994178477,"name":"","connected":true,
+   "firstSeenMs":99047000,"lastSeenMs":99054359,"lastTick":959341,
+   "sendCount":460,"sendBytes":19089,"sendFail":0,"sendFailBytes":0,"lastFailRc":0,
+   "recvCount":461,"recvBytes":16004,"injSends":0,"injBytes":0,"injRecords":0,
+   "type8":460,"walkFull":460,"walkPartial":0,"vehicles":0,"type3":461,"rwalkFull":461,"rwalkPartial":0,
+   "sync":{"clientTick":959308,"clientTps":62,"framesBehind":4,"tickLag":5,"hbMs":99053921},
+   "pos":[4097,9.45174,-5919.74],"posMs":99054343}]}
+```
+
+| 項目 | 内容 |
+|---|---|
+| `steamId` | SteamID64 |
+| `name` | ゲーム内のプレイヤー名。参加時の要求から取ります。DLL を入れる前に参加した人は、最初のチャットで分かるまで `""` |
+| `connected` | 接続中か。切断の合図（ch15）か、5 秒間通信がないと `false`。10 分以上通信がないと一覧から消えます |
+| `firstSeenMs` `lastSeenMs` | 最初と最後に通信した時刻（`nowMs` と比べる） |
+| `lastTick` | 最後に送ったワールド tick |
+| `sendCount` `sendBytes` | ゲーム自身がこの人に送った数とバイト数 |
+| `sendFail` `sendFailBytes` `lastFailRc` | Steam が送信を断った数、そのバイト数、最後の結果コード |
+| `recvCount` `recvBytes` | この人から受けた数とバイト数 |
+| `injSends` `injBytes` `injRecords` | 同期改善で足した送信の数、バイト数、位置の数 |
+| `type8` `walkFull` `walkPartial` | この人への毎 tick の送信の数と、読み取れた / 途中までだった数 |
+| `type3` `rwalkFull` `rwalkPartial` | この人からの送信（msgType 3）の数と、読み取れた / 途中までだった数 |
+| `vehicles` | この人に位置が届いている車両の数 |
+| `pos[3]` `posMs` | プレイヤーの最後の位置（x, y, z）とその時刻。まだ分からなければ項目がありません |
+| `sync{…}` | クライアントが約1秒ごとに報告する同期の状態。最初の報告までは項目がありません |
+
+`sync` の中身：`clientTick`（クライアントが計算し終えた tick。参加直後の読み込み中は 0）、`clientTps`、
+`framesBehind`（ゲーム内のプレイヤー一覧の「+N f」と同じ）、`tickLag`（報告が届いた時点の `lastTick − clientTick`）、
+`hbMs`（報告の時刻。数秒以上古ければ当てにしない）。
+
+## `vehicles.get`
+
+サーバーがだれかに位置を送っている車両の一覧です。ゲームの車両位置の送信（msgType 18）から作っています。
+
+```
+→ {"cmd":"vehicles.get"}
+← {"ok":true,"nowMs":99054375,"vehicles":[{"id":16,"tick":12521,"pos":[4011.7,9.6,-5934.8],
+   "rot":[0,0.7,0,0.7],"bodies":8,"heavy":0,"srcGap":5,"group":16,
+   "feeds":[{"steamId":76561197994178477,"gap":5,"tick":12521,"relayed":false}]}]}
+```
+
+| 項目 | 内容 |
+|---|---|
+| `id` | 車両 ID |
+| `tick` | いちばん新しい位置のワールド tick |
+| `pos[3]` `rot[4]` | 車両の基準になるボディの位置（x, y, z）と向き（四元数 x, y, z, w） |
+| `bodies` `heavy` | ボディの数と、基準のボディの番号 |
+| `srcGap` | この車両がだれかに送られているいちばん細かい間隔（tick）。0 = どこでも止まっている |
+| `group` | スポーンのグループ ID（いくつかの車両を一度に出したとき共通）。DLL を入れてから出た車両だけ |
+| `feeds[]` | この車両の位置が届いている受け手 |
+
+`feeds[]` の中身：`steamId`、`gap`（その人への送信間隔＝距離の目安。16447 は停止中）、`tick`（その人への最後の位置の tick）、
+`relayed`（同期改善で中継中か）。すべての受け手から消えると、車両は一覧から消えます。
+
+## `relay.set`
+
+同期改善を ON / OFF します。すぐ効きます（ini には残りません。起動時の状態は `relay` の設定で決めます）。
+
+```
+→ {"cmd":"relay.set","enabled":true}
+← {"ok":true,"relay":true}
+```
+
+`enabled` がないと `{"ok":false,"error":"missing enabled"}`。
+
+## `capture.start` / `capture.stop` / `capture.mark`
+
+通信を .swcap ファイルに記録します（不具合の調査用）。ファイルは `captures` フォルダにできます。
+
+```
+→ {"cmd":"capture.start"}
+← {"ok":true,"captureFile":"C:\\...\\captures\\session_20261213_190102_123.swcap"}
+→ {"cmd":"capture.mark"}
+← {"ok":true,"mark":1}
+→ {"cmd":"capture.stop"}
+← {"ok":true}
+```
+
+- `capture.start`：新しいファイルで記録を始めます（記録中なら新しいファイルに切り替え）。
+- `capture.mark`：記録に印を打ちます。`mark` は何番目の印か。記録中でなければ `{"ok":false,"mark":0,"error":"not capturing"}`。
+- `capture.stop`：記録をやめます。
+
+## `config.get`
+
+設定の今の値と、各項目の説明・初期値です。
+
+```
+→ {"cmd":"config.get"}
+← {"ok":true,"config":{"lag":5,"relayMinGap":10,"srcRatio":0.5, ...},
+   "fields":[{"name":"lag","type":"int","startupOnly":false,"default":5,
+              "help":"relay cadence and X of the added entries (ticks)"}, ...]}
+```
+
+| 項目 | 内容 |
+|---|---|
+| `config{}` | 項目名 → 今の値 |
+| `fields[].name` | 項目名 |
+| `fields[].type` | `int` か `double` |
+| `fields[].startupOnly` | `true` の項目は DLL を入れたときにだけ使われます（下の注意） |
+| `fields[].default` | 初期値（ini に書いていないときの値） |
+| `fields[].help` | 説明（英語） |
+
+各項目の意味は [swhook.ini](swhook.ini) のコメントにもあります。
+
+## `config.set`
+
+設定を1つ変えます。すぐ効きますが、ini には残りません（残すには `config.save`）。
+
+```
+→ {"cmd":"config.set","key":"lag","value":4}
+← {"ok":true,"key":"lag","value":4,"startupOnly":false}
+```
+
+- `value` は数値です。範囲外の値は丸められ、返事の `value` に実際に入った値が返ります。
+- 知らない項目名には `{"ok":false,"error":"unknown key"}`。
+- **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
+  動いている間の同期改善と記録は `relay.set` / `capture.*` で切り替えます。ポートは入れ直しが必要です。
+
+## `config.reload` / `config.save`
+
+```
+→ {"cmd":"config.reload"}
+← {"ok":true,"keys":15,"config":{...}}
+→ {"cmd":"config.save"}
+← {"ok":true,"path":"C:\\...\\swhook.ini"}
+```
+
+- `config.reload`：swhook.ini を読み直してすぐ反映します。`keys` は読み込んだ項目の数。ファイルがなければ `"error":"swhook.ini not found"`。
+- `config.save`：今の値を swhook.ini に書きます。コメントや並びはそのまま残し、値だけ書き換えます。失敗すると `"error":"write failed"`。
+
+## `say`
+
+ゲームのチャットに、`[SW_MultiSync]` からの1行を出します。
+
+```
+→ {"cmd":"say","text":"relay ON"}
+← {"ok":true,"queued":1}
+```
+
+- `text`：1〜200 バイト（UTF-8）。外れると `"error":"text must be 1..200 bytes"`。
+- `peer`（SteamID64、省略可）：その人だけに送ります。省略すると接続中の全員です。
+- `queued`：送る予定に入れた人数。その人への次の毎 tick の送信に乗せます。0 人なら `ok` は `false`。1人あたり 8 行までためます。
+
+## `unload`
+
+DLL を外します（開発用：サーバーを止めずに DLL を作り直すため）。返事のあと約1秒で外れ、カウンターや中継の状態はすべて消えます。
+
+```
+→ {"cmd":"unload"}
+← {"ok":true,"hooked":true}
+```
+
+---
+
+## 開発者向けの実験コマンド
+
+クライアントが受け取る内容を変えるので、調査のための実験専用です。初期状態では何もしておらず、GUI からは使えません（「デバッグ」タブは `debugUi=1` のときだけ）。使うたびにログに残ります。
+
+| コマンド | 要求 | 返事（`ok` のほか） |
 |---|---|---|
-| `ping` / `version` | – | `version`, `protocol`, `pid`, `hooked` |
-| `status` | – | see *status fields* + `config{}` |
-| `stats.get` | – | *status fields* + `peers[]` |
-| `peers.get` | – | `nowMs`, `peers[]` |
-| `vehicles.get` | – | `nowMs`, `vehicles[]` |
-| `relay.set` | `enabled` bool | `relay` — the sync relay on / off |
-| `capture.start` | – | `captureFile` (rolls a new .swcap) |
-| `capture.stop` | – | – |
-| `capture.mark` | – | `mark` ordinal (error if not capturing) |
-| `config.get` | – | `config{}`, `fields[{name,type,startupOnly,help}]` |
-| `say` | `text` (1..200 B), optional `peer` | `queued` — chat line from "[SW_MultiSync]" to that peer or every connected peer, delivered on its next type-8 frame as an extra msgType 8 message holding only the chat record (logged; experiments announce their phases with it) |
-| `config.set` | `key`, `value` | `key`, `value` (after clamping), `startupOnly` |
-| `config.reload` | – | `keys` applied, `config{}` |
-| `config.save` | – | `path` (writes swhook.ini, comments preserved) |
-| `debug.hold` | `peer` (SteamID64), `ms` (0..60000, default 5000) | `peer`, `ms`, `extended` — DROP every send to that peer (the game is told it was sent) until `ms` elapse or `debug.release`; nothing is queued or replayed, so the client gets a real hole in its tick stream. (An earlier queue-and-flush variant only showed the client waiting for ticks and fast-forwarding.) Calling it again extends the deadline; the window ends lazily on the next send after it |
-| `debug.release` | `peer` | `peer`, `dropped` — end a hold now |
-| `debug.nudge` | `peer`, `kind` (`tp` \| `tile` \| `unload` \| `reload` \| `raw`), optional `x` `y` `z` / `tileX` `tileZ` / `hex` + `count` | `peer`, `kind`, `records`, `bytes`[, `pos[3]`] — append records to the peer's NEXT fully-decoded tick message (one-shot). `tp` = 0x5E fast-travel to x,y,z (default: the player's last pose) + bare 0x09; `tile` = 0x45 load handshake for the tile at x,z (default: the player's own tile); `unload` = 0x46 unload of that tile (the server does not know, so nothing reloads it — a client-side "tile gone" state on demand); `reload` = the 0x46 now and a 0x45 for the same tile 500 ms later (forced tile reload; see the 2026-09-22 experiment in `tools/swcap/README.md`); `raw` = your own records as hex, refused unless they walk with the server-side length rules as exactly `count` records. Freeze-mitigation probes, see `tools/swcap/README.md` |
-| `debug.t18` / `debug.t18.clear` | `peer`, `vehicle` (id), `kind` (`dup` \| `pos` \| `gap` \| `flag` \| `dense` \| `dense8`), `value`, optional `count` (default 1, max 30 frames; `dense`: max 3000), `ms` (window, default 30000) | `peer`, `vehicle`, `kind`, `value`, `count`, `ms` — arm a one-vehicle edit of the msgType 18 (transform_stream, ch2) stream to that peer. `dup` appends a byte-identical copy of the vehicle's entry; `pos` adds `value` metres to every body's height; `gap` sets the entry's u16 X; `flag` sets its u8 flag; `dense` appends, to every frame to that peer without the vehicle, an entry predicted for the frame tick (linear from the last two native samples, quaternions extrapolated and normalised) with X = `value` (1..720), and sets X = `value` on the vehicle's native entries — no entry until two samples are known, none when the newest sample is older than 2× its X or the vehicle moved > 8 m/tick (teleport); `dense8` is the same but the predicted entry rides on the peer's every-tick type-8 frame (ch0) as a second message `u32 18 | u32 tick | u32 blobLen | blob` (frame messageCount 1 → 2), so no ch2 frame to the peer is needed. Optional `pace` (dense/dense8, ticks between added entries, default = `value`) decouples the cadence from X; optional `snap` (dense8, 1..3) sends the next added entries with flag=1 so the client drops its queued samples and takes X as its render delay at once (one visible snap); optional `src` (SteamID) learns the vehicle from the frames to that peer instead of the target's own (dedicated server: the driver's 5-tick stream); re-arming the same vehicle with the same dense kind and src keeps the learned samples (used to ramp X back up before stopping). Edits a copy and sends it only if it still walks as a whole (else the original goes out); every use is logged. Experiments only (docs/progress/type18-relay.md), never on by default, never in the GUI. `.clear` disarms |
-| `unload` | – | `hooked` — restores the vtable, drains in-flight calls, closes IPC/files and unmaps the DLL (~1 s later). Development aid: `swctl unload && build && swctl inject` iterates without a server restart. All counters/caches reset. |
+| `debug.hold` | `peer`（SteamID64）、`ms`（0〜60000、初期値 5000） | `peer`、`ms`、`extended` — その人への送信を `ms` の間**すべて捨てます**（ゲームには送ったことにする）。ためて後で送ることはしないので、クライアントには本当に穴があきます。もう一度呼ぶと期限を延ばします |
+| `debug.release` | `peer` | `peer`、`dropped` — `debug.hold` をすぐ終えます |
+| `debug.nudge` | `peer`、`kind`（`tp` \| `tile` \| `unload` \| `reload` \| `raw`）、省略可 `x` `y` `z` / `tileX` `tileZ` / `hex` + `count` | `peer`、`kind`、`records`、`bytes`[、`pos[3]`] — その人への次の毎 tick の送信に、記録を1回だけ足します。`tp` = 0x5E で x,y,z へ移動（省略時はその人の最後の位置）+ 0x09。`tile` = x,z のタイルの読み込み（0x45、省略時はその人のタイル）。`unload` = そのタイルの破棄（0x46）。`reload` = 0x46 のあと 500 ms で 0x45。`raw` = 自分で作った記録（16進）。サーバー側の長さの規則でちょうど `count` 個に読めなければ断ります |
+| `debug.t18` / `debug.t18.clear` | `peer`、`vehicle`、`kind`（`dup` \| `pos` \| `gap` \| `flag` \| `dense` \| `dense8`）、`value`、省略可 `count`（初期値 1、最大 30。`dense` は 3000）、`ms`（期間、初期値 30000）、`pace`、`snap`、`src` | `peer`、`vehicle`、`kind`、`value`、`count`、`ms` — その人への車両の位置の送信（msgType 18）を、1台だけ書き換えます。`dup` = 同じ位置をもう1つ足す、`pos` = 高さに `value` m 足す、`gap` = X を `value` に、`flag` = flag を `value` に、`dense` = 予測した位置を X=`value` で毎回足す、`dense8` = それを毎 tick の送信（ch0）に乗せる。`pace` は足す間隔、`snap` は最初の数個を flag=1 にする、`src` は元データにする人の SteamID。書き換えた結果が読み取れなければ元のまま送ります。詳しくは `docs/progress/type18-relay.md`。`.clear` で解除 |
 
-`startupOnly` keys (`relay`, `capture`, `ipcPort`) change the stored value only; the running
-behaviour of those is controlled live via `relay.set` / `capture.*`, and the port needs a restart.
+---
 
-### status fields
-`version protocol pid uptimeMs nowMs hooked hookError relay capturing captureFile
-captureBytes logFile walkFailFile ipcPort ipcClients ipcRequests peerCount vehicleCount seq marks`
-`host` — `server64` (dedicated server) or `client` (the game `stormworks64.exe` hosting a listen
-server), decided at startup from the host exe. All commands behave the same in both.
-`walk{type8 full partial dumped}` — record-walker understanding gate
-(`full/type8` = walk rate). `inject{sends appended rewritten bytes}` — relay totals: frames with added
-entries, entries added, native ch2 entries whose X was rewritten (= `relayStats.ch2Rewrites`), bytes added.
-`relayStats{on activePairs pairsStarted pairsStopped snapsStart snapsStop entriesAdded bytesAdded msgs ch2Rewrites ch2Frames refusedAppends budgetSkips paused stopNoTemplate stopUnsent rollbacks idleResets deferredSameTick sameTickNative nativeEntries stopOff stopNatX stopStale stopIsrc}` — msgType 18 relay (switched with `relay` / `relay.set`; `src/hook/relay18.h`, design in `目的と設計.md` §3.4). `on` = the switch (`relay`); `activePairs` = (recipient, vehicle) pairs now being fed; the rest are cumulative since injection: `pairsStarted/Stopped` (start / stop decisions committed), `snapsStart/Stop` (flag=1 entries), `entriesAdded` / `bytesAdded` / `msgs` (one msgType 18 message per type-8 frame at most; also counted in `inject` and `peers[].inj*`), `ch2Rewrites` (native X set to `lag`) / `ch2Frames`, `refusedAppends` (frame refused; nothing committed), `budgetSkips` (per-recipient cap hit), `paused` (a due entry could not be built: source too old or too fast), `stopNoTemplate`, `stopUnsent` (pair stopped before any entry went out: no stop entry), `rollbacks` (Steam refused a frame with added entries; the pairs were put back so the snap / stop goes out again), `idleResets` (a source vehicle went idle; its history restarted at the idle pose), `deferredSameTick` (a start snap / stop held one tick because a native entry already went to the recipient at that tick; the client would drop it), `sameTickNative` (a native entry for the pair came at the same tick as an added one), `nativeEntries`, `stopOff / stopNatX / stopStale / stopIsrc` (stop decisions by reason: switched off, natX below `relayMinGap`, newest source sample older than 125 ticks, I_src too high).
-
-### peers[] entry
-`steamId name connected firstSeenMs lastSeenMs lastTick sendCount sendBytes recvCount recvBytes
-injSends injBytes injRecords type8 walkFull walkPartial vehicles
-type3 rwalkFull rwalkPartial [sync{…}] [pos[3] posMs]`
-`name` is the in-game player name (UTF-8) from the client's join request (RECV msgType=1, see
-`protocol/transport.md`); for players who joined before the DLL was injected it is filled from their
-first chat line (the server's 0x01 echo carries the sender name, `protocol/ui-chat.md`); `""` until then.
-`type3`/`rwalkFull`/`rwalkPartial` are the client→server (msgType=3) counterparts of the walk KPI;
-`pos` is the player's last world position from client 0x2F (absent until one is seen), `posMs` its
-GetTickCount64 stamp (compare with `nowMs`).
-`sync{clientTick clientTps framesBehind tickLag hbMs}` — the client's own sync report from its ~1 Hz
-0x34 heartbeat (`protocol/client.md`; the server relays the same clientTps / framesBehind in its 0x05
-player-list row, which is what the in-game player list shows as TPS / "+N f"). `clientTick` is the last
-world tick the client simulated (0 while it is still loading after a join); `tickLag` = `lastTick` −
-`clientTick` when the heartbeat arrived; `hbMs` its GetTickCount64 stamp — treat the block as stale if
-it is more than a couple of seconds old. Absent until the first heartbeat.
-`sendBytes` = what the game itself sent this peer (native); `injBytes` = extra bytes we added on
-top. `connected` is false after the ch15 close byte or 5 s without any traffic to that peer; peers silent
-for over 10 minutes are dropped from the list (and from the DLL's table). Counters are per DLL lifetime.
-
-### vehicles[] entry
-`id tick pos[3] rot[4] bodies heavy srcGap [group] feeds[{steamId,gap,tick,relayed}]`
-Built from the ch2 msgType 18 entries the server sends to any peer (`src/hook/vehicles.h`). `tick` is the
-frame tick of the newest entry; `pos` / `rot` are the heavy body's (the one with absolute f64 coordinates;
-quaternion x, y, z, w); `bodies` the body count and `heavy` the heavy body's index.
-`group` is the spawn group id (a multi-body spawn shares one; equals the first vehicle's id), present
-only for vehicles whose 0x2B placement was seen while hooked.
-`srcGap` is I_src: the smallest X (≤ 720) any peer got for this vehicle within 125 ticks of its newest
-entry (0 = idle everywhere). Compare `tick` with the world tick to see how old that is.
-`feeds` lists which recipients have this vehicle: `gap` = X of their last native entry (the server's
-cadence to them, a distance proxy; 16447 = idle), `tick` its frame tick, `relayed` = the relay is feeding
-the vehicle to that peer. A vehicle leaves the list once every peer got its 0x2C (remove) or left.
-
-## Example (Python)
+## 例（Python）
 
 ```python
 import socket, json
-s = socket.create_connection(("127.0.0.1", 28215)); f = s.makefile("rw")
+s = socket.create_connection(("127.0.0.1", 28215)); f = s.makefile("rw", encoding="utf-8")
 def call(**req):
     f.write(json.dumps(req) + "\n"); f.flush(); return json.loads(f.readline())
 print(call(cmd="status")["walk"])
 call(cmd="relay.set", enabled=True)
-for v in call(cmd="vehicles.get")["vehicles"]: print(v["id"], v["pos"])
+for v in call(cmd="vehicles.get")["vehicles"]:
+    print(v["id"], v["pos"], [fd["steamId"] for fd in v["feeds"]])
 ```

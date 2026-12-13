@@ -885,7 +885,7 @@ static std::string ipc_handle(const std::string& line) {
         w.kvb("ok", true); write_config(w);
         w.key("fields").arr();
         for (const config::CfgField& f : config::kCfgFields)
-            w.obj().kv("name", f.name).kv("type", f.isInt ? "int" : "double").kvb("startupOnly", f.startupOnly).kv("help", f.help).end();
+            w.obj().kv("name", f.name).kv("type", f.isInt ? "int" : "double").kvb("startupOnly", f.startupOnly).kv("default", config::default_cfg(f)).kv("help", f.help).end();
         w.end();
     } else if (cmd == "config.set") {
         std::string key; double val;

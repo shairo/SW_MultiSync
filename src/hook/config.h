@@ -41,24 +41,25 @@ struct CfgField {
     int    Cfg::*ip;
     double Cfg::*dp;
     bool   startupOnly;   // applied only at DLL init (reload/set changes the value but not behaviour until restart)
-    const char* help;
+    const char* help;     // English: ini comments, IPC config.get, swctl
+    const char* helpJa;   // Japanese: the GUI settings tab
 };
 inline const CfgField kCfgFields[] = {
-    {"lag",             true,  &Cfg::lag,             nullptr, false, "relay cadence and X of the added entries (ticks)"},
-    {"relayMinGap",     true,  &Cfg::relayMinGap,     nullptr, false, "relay a vehicle only while its native X to the recipient is at least this (start: 2x)"},
-    {"srcRatio",        false, nullptr, &Cfg::srcRatio,         false, "relay only when source gap <= native gap x this"},
-    {"maxPerSend",      true,  &Cfg::maxPerSend,      nullptr, false, "max entries added per frame (<=24)"},
-    {"budgetWindow",    true,  &Cfg::budgetWindow,    nullptr, false, "bandwidth window (ticks)"},
-    {"capKbpsPerPeer",  true,  &Cfg::capKbpsPerPeer,  nullptr, false, "per-peer relay bandwidth cap (kbit/s)"},
-    {"relay",           true,  &Cfg::relay,           nullptr, true,  "1 = relay ON at startup"},
-    {"capture",         true,  &Cfg::capture,         nullptr, true,  "1 = start .swcap capture at startup"},
-    {"ipcPort",         true,  &Cfg::ipcPort,         nullptr, true,  "control-plane TCP port (127.0.0.1)"},
-    {"autoInject",      true,  &Cfg::autoInject,      nullptr, true,  "GUI: 1 = inject automatically when server64.exe starts"},
-    {"debugUi",         true,  &Cfg::debugUi,         nullptr, true,  "GUI: 1 = show the developer debug tab (experiments; not for normal use)"},
-    {"log",             true,  &Cfg::log,             nullptr, false, "1 = write the session .log file"},
-    {"dumpWalkFail",    true,  &Cfg::dumpWalkFail,    nullptr, false, "1 = record undecodable type=8 frames to walkfail_*.swcap"},
-    {"dumpWalkFailMax", true,  &Cfg::dumpWalkFailMax, nullptr, false, "max walk-fail frames per session"},
-    {"lagAuto",         true,  &Cfg::lagAuto,         nullptr, false, "1 = per vehicle, relay at its finest native cadence when finer than lag (lag = upper bound)"},
+    {"lag",             true,  &Cfg::lag,             nullptr, false, "relay cadence and X of the added entries (ticks)", "中継で足す間隔と、その車両を何 tick 遅らせて表示させるか。小さいほど滑らかになるが通信量が増える"},
+    {"relayMinGap",     true,  &Cfg::relayMinGap,     nullptr, false, "relay a vehicle only while its native X to the recipient is at least this (start: 2x)", "ゲーム自身の送信間隔がこの tick 以上ある遠くの車両だけ中継する（開始はこの2倍から）。近い車両はゲームに任せる"},
+    {"srcRatio",        false, nullptr, &Cfg::srcRatio,         false, "relay only when source gap <= native gap x this", "元の送信間隔が、受け手の間隔のこの倍率以下のときだけ中継する（細かくならないなら足さない）"},
+    {"maxPerSend",      true,  &Cfg::maxPerSend,      nullptr, false, "max entries added per frame (<=24)", "1回の送信に足す車両の上限（24 まで）"},
+    {"budgetWindow",    true,  &Cfg::budgetWindow,    nullptr, false, "bandwidth window (ticks)", "通信量の上限を数える区間（tick。60 ≒ 1 秒）"},
+    {"capKbpsPerPeer",  true,  &Cfg::capKbpsPerPeer,  nullptr, false, "per-peer relay bandwidth cap (kbit/s)", "1人あたりの中継で増やす通信量の上限（kbit/s）。安全弁"},
+    {"relay",           true,  &Cfg::relay,           nullptr, true,  "1 = relay ON at startup", "1 = 注入した時点で同期改善を ON にする"},
+    {"capture",         true,  &Cfg::capture,         nullptr, true,  "1 = start .swcap capture at startup", "1 = 注入した時点で .swcap の記録を始める"},
+    {"ipcPort",         true,  &Cfg::ipcPort,         nullptr, true,  "control-plane TCP port (127.0.0.1)", "GUI や swctl がつなぐ制御ポート（127.0.0.1）"},
+    {"autoInject",      true,  &Cfg::autoInject,      nullptr, true,  "GUI: 1 = inject automatically when server64.exe starts", "GUI: 1 = server64.exe が起動したら自動で注入する"},
+    {"debugUi",         true,  &Cfg::debugUi,         nullptr, true,  "GUI: 1 = show the developer debug tab (experiments; not for normal use)", "GUI: 1 = 開発者向けの「デバッグ」タブを表示する（実験用。通常は 0）"},
+    {"log",             true,  &Cfg::log,             nullptr, false, "1 = write the session .log file", "1 = セッションの .log を書く"},
+    {"dumpWalkFail",    true,  &Cfg::dumpWalkFail,    nullptr, false, "1 = record undecodable type=8 frames to walkfail_*.swcap", "1 = 読み取れなかった type=8 の送信を walkfail_*.swcap に記録する"},
+    {"dumpWalkFailMax", true,  &Cfg::dumpWalkFailMax, nullptr, false, "max walk-fail frames per session", "1セッションで記録する読み取り失敗の上限"},
+    {"lagAuto",         true,  &Cfg::lagAuto,         nullptr, false, "1 = per vehicle, relay at its finest native cadence when finer than lag (lag = upper bound)", "1 = 車両ごとに、ゲームが送るいちばん細かい間隔が lag より細かければそれに合わせる（lag は上限）"},
 };
 constexpr int kCfgFieldCount = (int)(sizeof(kCfgFields) / sizeof(kCfgFields[0]));
 
@@ -116,10 +117,13 @@ inline int load_config_file(const std::string& path) {   // UTF-8 path
 }
 
 // Format a config value the way the ini expects it (ints plain, doubles via %g).
-inline void fmt_cfg(const CfgField& f, char* out, size_t n) {
-    if (f.isInt) snprintf(out, n, "%d", g_cfg.*f.ip);
-    else         snprintf(out, n, "%g", g_cfg.*f.dp);
+inline void fmt_cfg(const CfgField& f, char* out, size_t n, const Cfg& c = g_cfg) {
+    if (f.isInt) snprintf(out, n, "%d", c.*f.ip);
+    else         snprintf(out, n, "%g", c.*f.dp);
 }
+// The built-in default of a key (the Cfg member initializer), formatted like fmt_cfg.
+inline void fmt_default(const CfgField& f, char* out, size_t n) { static const Cfg d; fmt_cfg(f, out, n, d); }
+inline double default_cfg(const CfgField& f) { static const Cfg d; return f.isInt ? (double)(d.*f.ip) : d.*f.dp; }
 
 // Write g_cfg back to `path`, preserving the file's comments and layout: every existing "key = value"
 // line whose key we know gets its value rewritten in place (trailing comment kept); keys absent from
