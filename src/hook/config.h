@@ -31,7 +31,7 @@ struct Cfg {
     int    log          = 1;   // 1 = write the session .log (event lines: startup, config, relay stats, hook status)
     int    dumpWalkFail = 0;   // 1 = record every type=8 frame the walker could not fully decode (walkfail_*.swcap)
     int    dumpWalkFailMax = 200; // cap on walk-fail frames per session (disk safety)
-    int    relay18LagAuto = 1; // 1 = relay18 adds at the vehicle's finest native cadence when finer than lag (follows the game: 5 today, 2 if it sends every 2 ticks)
+    int    lagAuto     = 1;    // 1 = per vehicle, relay at its finest native cadence when finer than lag (follows the game: 5 today, 2 if it sends every 2 ticks)
 };
 inline Cfg g_cfg;
 
@@ -58,7 +58,7 @@ inline const CfgField kCfgFields[] = {
     {"log",             true,  &Cfg::log,             nullptr, false, "1 = write the session .log file"},
     {"dumpWalkFail",    true,  &Cfg::dumpWalkFail,    nullptr, false, "1 = record undecodable type=8 frames to walkfail_*.swcap"},
     {"dumpWalkFailMax", true,  &Cfg::dumpWalkFailMax, nullptr, false, "max walk-fail frames per session"},
-    {"relay18LagAuto",  true,  &Cfg::relay18LagAuto,  nullptr, false, "1 = relay18 follows the finest native cadence of each vehicle when finer than lag (lag = upper bound)"},
+    {"lagAuto",         true,  &Cfg::lagAuto,         nullptr, false, "1 = per vehicle, relay at its finest native cadence when finer than lag (lag = upper bound)"},
 };
 constexpr int kCfgFieldCount = (int)(sizeof(kCfgFields) / sizeof(kCfgFields[0]));
 
@@ -78,7 +78,8 @@ inline bool set_cfg(const char* k, double v) {
         if (!strcmp(k, "hotkeys")) return true;   // removed in 0.2: accepted and ignored for old ini files
         if (!strcmp(k, "lagRatio") || !strcmp(k, "lagMin")) return true;   // pre-I_src model: accepted and ignored
         if (!strcmp(k, "horizonMax")) return true;
-        if (!strcmp(k, "relay18")) return true;      // 0.2.5 test builds: relay18 now follows `relay`; accepted and ignored
+        if (!strcmp(k, "relay18")) return true;      // 0.2.5 test builds: one switch (`relay`) now; accepted and ignored
+        if (!strcmp(k, "relay18LagAuto")) return set_cfg("lagAuto", v);   // 0.2.5 test builds' name of lagAuto
         // removed in 0.2.5 with the 0x81 relay and the freeze detector: accepted and ignored for old ini files
         static const char* const kGone[] = { "intervalMin", "intervalMax", "lodDenser", "distLod", "stale", "gapOutlier",
                                              "freezePoseMs", "freezeDefMs" };

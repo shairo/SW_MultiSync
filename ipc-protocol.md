@@ -27,7 +27,7 @@ tool; the bundled GUI / `swctl` use exactly this and nothing else.
 | `stats.get` | – | *status fields* + `peers[]` |
 | `peers.get` | – | `nowMs`, `peers[]` |
 | `vehicles.get` | – | `nowMs`, `vehicles[]` |
-| `relay.set` | `enabled` bool | `relay` — the sync relay (relay18) on / off |
+| `relay.set` | `enabled` bool | `relay` — the sync relay on / off |
 | `capture.start` | – | `captureFile` (rolls a new .swcap) |
 | `capture.stop` | – | – |
 | `capture.mark` | – | `mark` ordinal (error if not capturing) |
@@ -52,8 +52,8 @@ captureBytes logFile walkFailFile ipcPort ipcClients ipcRequests peerCount vehic
 server), decided at startup from the host exe. All commands behave the same in both.
 `walk{type8 full partial dumped}` — record-walker understanding gate
 (`full/type8` = walk rate). `inject{sends appended rewritten bytes}` — relay totals: frames with added
-entries, entries added, native ch2 entries whose X was rewritten (= `relay18.ch2Rewrites`), bytes added.
-`relay18{on activePairs pairsStarted pairsStopped snapsStart snapsStop entriesAdded bytesAdded msgs ch2Rewrites ch2Frames refusedAppends budgetSkips paused stopNoTemplate stopUnsent rollbacks idleResets deferredSameTick sameTickNative nativeEntries stopOff stopNatX stopStale stopIsrc}` — msgType 18 relay (switched with `relay` / `relay.set`; `src/hook/relay18.h`, design in `目的と設計.md` §3.4). `on` = the switch (`relay`); `activePairs` = (recipient, vehicle) pairs now being fed; the rest are cumulative since injection: `pairsStarted/Stopped` (start / stop decisions committed), `snapsStart/Stop` (flag=1 entries), `entriesAdded` / `bytesAdded` / `msgs` (one msgType 18 message per type-8 frame at most; also counted in `inject` and `peers[].inj*`), `ch2Rewrites` (native X set to `lag`) / `ch2Frames`, `refusedAppends` (frame refused; nothing committed), `budgetSkips` (per-recipient cap hit), `paused` (a due entry could not be built: source too old or too fast), `stopNoTemplate`, `stopUnsent` (pair stopped before any entry went out: no stop entry), `rollbacks` (Steam refused a frame with added entries; the pairs were put back so the snap / stop goes out again), `idleResets` (a source vehicle went idle; its history restarted at the idle pose), `deferredSameTick` (a start snap / stop held one tick because a native entry already went to the recipient at that tick; the client would drop it), `sameTickNative` (a native entry for the pair came at the same tick as an added one), `nativeEntries`, `stopOff / stopNatX / stopStale / stopIsrc` (stop decisions by reason: switched off, natX below `relayMinGap`, newest source sample older than 125 ticks, I_src too high).
+entries, entries added, native ch2 entries whose X was rewritten (= `relayStats.ch2Rewrites`), bytes added.
+`relayStats{on activePairs pairsStarted pairsStopped snapsStart snapsStop entriesAdded bytesAdded msgs ch2Rewrites ch2Frames refusedAppends budgetSkips paused stopNoTemplate stopUnsent rollbacks idleResets deferredSameTick sameTickNative nativeEntries stopOff stopNatX stopStale stopIsrc}` — msgType 18 relay (switched with `relay` / `relay.set`; `src/hook/relay18.h`, design in `目的と設計.md` §3.4). `on` = the switch (`relay`); `activePairs` = (recipient, vehicle) pairs now being fed; the rest are cumulative since injection: `pairsStarted/Stopped` (start / stop decisions committed), `snapsStart/Stop` (flag=1 entries), `entriesAdded` / `bytesAdded` / `msgs` (one msgType 18 message per type-8 frame at most; also counted in `inject` and `peers[].inj*`), `ch2Rewrites` (native X set to `lag`) / `ch2Frames`, `refusedAppends` (frame refused; nothing committed), `budgetSkips` (per-recipient cap hit), `paused` (a due entry could not be built: source too old or too fast), `stopNoTemplate`, `stopUnsent` (pair stopped before any entry went out: no stop entry), `rollbacks` (Steam refused a frame with added entries; the pairs were put back so the snap / stop goes out again), `idleResets` (a source vehicle went idle; its history restarted at the idle pose), `deferredSameTick` (a start snap / stop held one tick because a native entry already went to the recipient at that tick; the client would drop it), `sameTickNative` (a native entry for the pair came at the same tick as an added one), `nativeEntries`, `stopOff / stopNatX / stopStale / stopIsrc` (stop decisions by reason: switched off, natX below `relayMinGap`, newest source sample older than 125 ticks, I_src too high).
 
 ### peers[] entry
 `steamId name connected firstSeenMs lastSeenMs lastTick sendCount sendBytes recvCount recvBytes
@@ -85,7 +85,7 @@ only for vehicles whose 0x2B placement was seen while hooked.
 `srcGap` is I_src: the smallest X (≤ 720) any peer got for this vehicle within 125 ticks of its newest
 entry (0 = idle everywhere). Compare `tick` with the world tick to see how old that is.
 `feeds` lists which recipients have this vehicle: `gap` = X of their last native entry (the server's
-cadence to them, a distance proxy; 16447 = idle), `tick` its frame tick, `relayed` = relay18 is feeding
+cadence to them, a distance proxy; 16447 = idle), `tick` its frame tick, `relayed` = the relay is feeding
 the vehicle to that peer. A vehicle leaves the list once every peer got its 0x2C (remove) or left.
 
 ## Example (Python)

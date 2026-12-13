@@ -250,7 +250,7 @@ static relay18::State g_r18;                                  // under g_cs; msg
 static relay18::Params r18_params() {
     relay18::Params p;
     p.enabled = g_relay;
-    p.lag = config::g_cfg.lag; p.lagAuto = config::g_cfg.relay18LagAuto != 0; p.relayMinGap = config::g_cfg.relayMinGap; p.srcRatio = config::g_cfg.srcRatio;
+    p.lag = config::g_cfg.lag; p.lagAuto = config::g_cfg.lagAuto != 0; p.relayMinGap = config::g_cfg.relayMinGap; p.srcRatio = config::g_cfg.srcRatio;
     p.maxPerSend = config::g_cfg.maxPerSend; p.budgetWindow = config::g_cfg.budgetWindow; p.capKbpsPerPeer = config::g_cfg.capKbpsPerPeer;
     return p;
 }
@@ -556,7 +556,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
             if (owned) free(owned);
             owned = s5; outp = s5; outcub = nc;
             if (g_r18.cnt.msgs % 500 == 1)
-                logf("== relay18: msgs=%llu entries=%llu bytes=%llu started=%llu stopped=%llu active=%d refused=%llu (peer %llu, tick %u) ==\n",
+                logf("== relay: msgs=%llu entries=%llu bytes=%llu started=%llu stopped=%llu active=%d refused=%llu (peer %llu, tick %u) ==\n",
                      (unsigned long long)g_r18.cnt.msgs, (unsigned long long)g_r18.cnt.entriesAdded, (unsigned long long)g_r18.cnt.bytesAdded,
                      (unsigned long long)g_r18.cnt.pairsStarted, (unsigned long long)g_r18.cnt.pairsStopped, relay18::active_pairs(g_r18),
                      (unsigned long long)g_r18.cnt.refusedAppends, (unsigned long long)sid, tick);
@@ -749,7 +749,7 @@ static void write_status(json::JsonW& w) {
     w.key("inject").obj()
         .kv("sends", g_injSends).kv("appended", g_injRecords)
         .kv("rewritten", g_r18.cnt.ch2Rewrites).kv("bytes", g_injBytes).end();
-    w.key("relay18").obj().kvb("on", g_relay).kv("activePairs", relay18::active_pairs(g_r18))
+    w.key("relayStats").obj().kvb("on", g_relay).kv("activePairs", relay18::active_pairs(g_r18))
         .kv("pairsStarted", g_r18.cnt.pairsStarted).kv("pairsStopped", g_r18.cnt.pairsStopped)
         .kv("snapsStart", g_r18.cnt.snapsStart).kv("snapsStop", g_r18.cnt.snapsStop)
         .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("bytesAdded", g_r18.cnt.bytesAdded).kv("msgs", g_r18.cnt.msgs)
