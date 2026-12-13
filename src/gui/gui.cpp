@@ -265,7 +265,7 @@ enum Chip { CH_OFF, CH_ON, CH_WAIT, CH_ERR };
 struct StateRow { const wchar_t* label; std::vector<std::pair<const wchar_t*, Chip>> states; };
 static const StateRow kRows[] = {
     { L"同期改善", { {L"無効", CH_ERR}, {L"有効", CH_ON} } },
-    { L"録画",     { {L"停止", CH_ON}, {L"録画中", CH_WAIT} } },
+    { L"キャプチャ", { {L"停止", CH_ON}, {L"キャプチャ中", CH_WAIT} } },
 };
 static const int kRowCount = 2, kChipBase = 2000;          // chip id = kChipBase + row*10 + state
 static std::map<int, Chip> g_chip;                          // chip id -> colour it is painted with
@@ -406,13 +406,13 @@ static void render_vehicles() {
 static void render_log() {
     EnableWindow(H(ID_CAP_COPY), !g_lastCap.empty());
     if (!g_dllUp) {
-        set(ID_CAP_TXT, g_lastCap.empty() ? L"録画: —（注入後に操作できます）" : L"録画: —（最後のファイル: " + g_lastCap + L"）");
+        set(ID_CAP_TXT, g_lastCap.empty() ? L"通信キャプチャ: —（注入後に操作できます）" : L"通信キャプチャ: —（最後のファイル: " + g_lastCap + L"）");
         set(ID_LOG_TXT, L""); EnableWindow(H(ID_CAP_START), false); EnableWindow(H(ID_CAP_STOP), false); EnableWindow(H(ID_CAP_MARK), false); return;
     }
     const char* o = g_status.c_str();
     if (g_capturing) { std::string cf = Sx(o, "captureFile"); if (!cf.empty()) g_lastCap = W(cf); }
-    set(ID_CAP_TXT, g_capturing ? L"録画中: " + g_lastCap + fmtw(L"  (%s)", bytesw(N(o, "captureBytes")).c_str())
-                  : g_lastCap.empty() ? L"録画: 停止中" : L"録画: 停止中（最後のファイル: " + g_lastCap + L"）");
+    set(ID_CAP_TXT, g_capturing ? L"通信キャプチャ中: " + g_lastCap + fmtw(L"  (%s)", bytesw(N(o, "captureBytes")).c_str())
+                  : g_lastCap.empty() ? L"通信キャプチャ: 停止中" : L"通信キャプチャ: 停止中（最後のファイル: " + g_lastCap + L"）");
     set(ID_LOG_TXT, L"ログ: " + W(Sx(o, "logFile")));
     EnableWindow(H(ID_CAP_START), true); EnableWindow(H(ID_CAP_STOP), g_capturing); EnableWindow(H(ID_CAP_MARK), g_capturing);
 }
@@ -474,7 +474,7 @@ static void set_debug_ui(bool on) {
 static void build_ui() {
     // header
     g_tab = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, 12, 10, 888, 610, ID_TAB);
-    const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・録画" };
+    const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・キャプチャ" };
     for (int i = 0; i < kTabs - 1; i++) { TCITEMW it{}; it.mask = TCIF_TEXT; it.pszText = (LPWSTR)names[i]; SendMessageW(g_tab, TCM_INSERTITEMW, i, (LPARAM)&it); }
     const int X = 24, Y = 42, WID = 864;   // page area
 
@@ -555,10 +555,10 @@ static void build_ui() {
     mk(L"STATIC", L"　　1セッションあたりの保存上限 (dumpWalkFailMax):", 0, X, Y + 52, 330, 22, ID_DUMPMAX_LBL, 3);
     mk(L"EDIT", L"", WS_TABSTOP | ES_NUMBER, X + 336, Y + 49, 80, 24, ID_DUMPMAX, 3, WS_EX_CLIENTEDGE);
     mk(L"BUTTON", L"適用", WS_TABSTOP | BS_PUSHBUTTON, X + 424, Y + 48, 70, 26, ID_DUMPMAX_APPLY, 3);
-    mk(L"BUTTON", L"注入した時点で録画 (.swcap) を開始する (capture) — 通常は OFF。調査依頼時のみ", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 92, WID, 22, ID_CAP_AUTO, 3);
+    mk(L"BUTTON", L"注入した時点で通信キャプチャ (.swcap) を開始する (capture) — 通常は OFF。調査依頼時のみ", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 92, WID, 22, ID_CAP_AUTO, 3);
     mk(L"STATIC", L"", 0, X, Y + 122, WID, 18, ID_CAP_TXT, 3);
-    mk(L"BUTTON", L"録画開始（新規ファイル）", WS_TABSTOP | BS_PUSHBUTTON, X, Y + 146, 180, 26, ID_CAP_START, 3);
-    mk(L"BUTTON", L"録画停止", WS_TABSTOP | BS_PUSHBUTTON, X + 190, Y + 146, 100, 26, ID_CAP_STOP, 3);
+    mk(L"BUTTON", L"キャプチャ開始（新規ファイル）", WS_TABSTOP | BS_PUSHBUTTON, X, Y + 146, 180, 26, ID_CAP_START, 3);
+    mk(L"BUTTON", L"キャプチャ停止", WS_TABSTOP | BS_PUSHBUTTON, X + 190, Y + 146, 100, 26, ID_CAP_STOP, 3);
     mk(L"BUTTON", L"マーカーを打つ", WS_TABSTOP | BS_PUSHBUTTON, X + 300, Y + 146, 120, 26, ID_CAP_MARK, 3);
     mk(L"BUTTON", L"ファイル名をコピー", WS_TABSTOP | BS_PUSHBUTTON, X + 430, Y + 146, 150, 26, ID_CAP_COPY, 3);
     mk(L"STATIC", L"", 0, X, Y + 184, WID, 18, ID_LOG_TXT, 3);
