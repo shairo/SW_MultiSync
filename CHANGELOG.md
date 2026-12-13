@@ -13,7 +13,7 @@
 - 1人あたりの通信量の上限（`capKbpsPerPeer`）と、1回に足す数の上限があります。
 
 ### 削除
-- v1.15.27 までの 0x81 を書き換える同期改善（relay.h）を消しました。v1.15.28 で 0x81 がなくなり、動いていなかったためです。設定 `intervalMin` `intervalMax` `lodDenser` `distLod` `stale` `gapOutlier` もなくなりました（古い ini に残っていても無視します）。
+- v1.15.27 までの 0x81 を書き換える同期改善（relay.h）を消しました。v1.15.28 で 0x81 がなくなり、動いていなかったためです。設定 `intervalMin` `intervalMax` `lodDenser` `distLod` `stale` `gapOutlier` もなくなりました（古い ini に残っていても読み飛ばします）。
 - クライアントのフリーズ検出（freeze.h、GUI・`swctl peers` の凍結検知の列、設定 `freezePoseMs` `freezeDefMs`）を消しました。
 - IPC `mutate.set`（0x81 を動かす表示テスト）と `swctl mutate` を消しました。
 
