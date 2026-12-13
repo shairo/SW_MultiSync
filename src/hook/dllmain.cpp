@@ -915,11 +915,11 @@ static std::string ipc_handle(const std::string& line) {
     } else if (cmd == "addon.poses") {                          // WebMap addon batch (addon.h); the reply is the batch's own numbers
         int fed = 0;
         int n = addon::on_batch(g_addon, g_r18, r18_params(), config::g_cfg, line.c_str(), g_worldTick, fed);
-        if (n < 0) w.kvb("ok", false).kv("error", "need tc and data");
+        if (n < 0) w.kvb("ok", false).kv("error", "need tc and data[[id,x,y,z,qx,qy,qz,qw],...]");
         else w.kvb("ok", true).kv("records", n).kv("fed", fed).kvb("offsetKnown", g_addon.kKnown).kv("offset", (int64_t)g_addon.k);
     } else if (cmd == "addon.kinds") {                          // {"Missile":[ids],"Ship":[ids],...}: replaces the whole list
         int n = addon::on_kinds(g_addon, line.c_str());
-        w.kvb("ok", true).kv("ids", n);
+        w.kvb("ok", true).kv("vehicles", n);
     } else if (cmd == "debug.hold" || cmd == "debug.release") {
         uint64_t sid = 0; double ms = 5000;
         if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }
