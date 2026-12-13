@@ -30,6 +30,7 @@
 #include <vector>
 #include <map>
 #include <set>
+#include <deque>
 #include <algorithm>
 #include "../../src/hook/addon.h"
 
@@ -229,7 +230,16 @@ int main(int argc, char** argv) {
     double errSum = 0, errMax = 0; uint64_t errN = 0, errOver1 = 0; uint32_t errVid = 0, errTick = 0;
     uint64_t far2 = 0;                                            // ch2 frames of far peers
     size_t bi = 0;
-    auto flush = [&](uint32_t upto) { while (bi < batches.size() && batches[bi].arrival <= upto) deliver(batches[bi++]); };
+    // a batch arriving at tick T is delivered after the frames of tick T (live: the batch comes after the server sent T)
+    auto flush = [&](uint32_t upto) { while (bi < batches.size() && batches[bi].arrival < upto) deliver(batches[bi++]); };
+    // relay18's own invariants (as test_relay18), on the entries added to the far peers
+    using Key = std::pair<uint64_t, uint32_t>;
+    std::map<Key, uint32_t> natOrig, lastAny;                     // original native X per (recipient, vehicle); last added tick
+    std::map<Key, bool> sawSnap;
+    std::map<Key, std::deque<uint32_t>> flagTicks;
+    uint64_t chkSpacing = 0, chkStart = 0, chkReg = 0, chkNoSnap = 0, chkStop = 0, chkFlagCap = 0, flag1 = 0;
+    size_t maxFlagWin = 0;
+    std::map<int, uint64_t> lagHist;
     {
         FILE* f = fopen(argv[1], "rb");
         char hdr[7] = {0}; fread(hdr, 1, 6, f);
@@ -246,6 +256,8 @@ int main(int argc, char** argv) {
                 rec::Walk18 w = rec::walk18(buf + 8, (int)stored - 8, es.data(), relay18::kMaxFrameEnt);
                 if (!w.full || w.entries > relay18::kMaxFrameEnt) continue;
                 far2++;
+                for (int i = 0; i < w.entries; i++)                // the native X before any rewrite
+                    if (relay18::usable_sample(es[i])) natOrig[Key(e.sid, es[i].vehicleId)] = es[i].gap;
                 addon::on_t18(a, ftick, buf + 8, (int)stored - 8, es.data(), w.entries);
                 uint32_t nc = 0; uint8_t* c = relay18::on_ch2(r, p, e.sid, buf, stored, es.data(), w.entries, nc);
                 if (c) {
@@ -290,6 +302,34 @@ int main(int argc, char** argv) {
                 stat.adds++;
                 if (ad.stop) stat.stops++; else if (ad.snap) stat.snaps++;
                 if (i < (size_t)wm.entries && (me[i].flag != ad.flag || me[i].gap != ad.x)) xBad++;
+                // relay18 invariants (test_relay18 S-checks): stop X = natX and flag per stop_snaps; start snap flag=1 X=lag;
+                // regular entries flag 0, X = lag, after a snap, >= lag apart; at most 4 flag=1 per pair in 3750 ticks
+                Key key(e.sid, ad.vid);
+                uint8_t wireFlag = i < (size_t)wm.entries ? me[i].flag : 255;
+                uint16_t wireX = i < (size_t)wm.entries ? me[i].gap : 0;
+                int lagNow = (int)ad.lag;
+                if (ad.stop) {
+                    auto no = natOrig.find(key);
+                    if (wireFlag != (relay18::stop_snaps(wireX, lagNow) ? 1 : 0) || no == natOrig.end() || wireX != no->second) chkStop++;
+                    sawSnap[key] = false;
+                } else if (ad.snap) {
+                    if (wireFlag != 1 || wireX != lagNow || lagNow > p.lag) chkStart++;
+                    sawSnap[key] = true;
+                } else {
+                    if (wireFlag != 0 || wireX != lagNow || lagNow > p.lag) chkReg++;
+                    if (!sawSnap[key]) chkNoSnap++;
+                    auto la = lastAny.find(key);
+                    if (la != lastAny.end() && (int32_t)(tick - la->second) < lagNow) chkSpacing++;
+                    lagHist[lagNow]++;
+                }
+                if (ad.flag) {
+                    auto& dq = flagTicks[key];
+                    while (!dq.empty() && (int32_t)(tick - dq.front()) >= 3750) dq.pop_front();
+                    dq.push_back(tick); flag1++;
+                    if (dq.size() > 4) chkFlagCap++;
+                    maxFlagWin = std::max(maxFlagWin, dq.size());
+                }
+                lastAny[key] = tick;
                 auto sit = r.srcs.find(ad.vid);
                 bool fed = sit != r.srcs.end() && sit->second.addonFed(tick);
                 if (!fed || i >= (size_t)wm.entries) continue;
@@ -348,6 +388,11 @@ int main(int argc, char** argv) {
     printf("  checks: appended frames not walking %llu, prefix changed %llu, entry X/flag as logged %llu, edited ch2 frames %llu (bad %llu), oversize %llu\n",
            (unsigned long long)msgBad, (unsigned long long)prefBad, (unsigned long long)xBad,
            (unsigned long long)rewriteEdited, (unsigned long long)rewriteBad, (unsigned long long)entBytesBad);
+    printf("  relay18 invariants: regular spacing >= lag %llu, start snap flag=1 X=lag %llu, regular flag=0 X=lag %llu,\n"
+           "    regular after a snap %llu, stop X=natX flag per stop_snaps %llu, flag=1 <= 4 per 3750 ticks %llu (max window %zu, flag=1 total %llu)\n",
+           (unsigned long long)chkSpacing, (unsigned long long)chkStart, (unsigned long long)chkReg,
+           (unsigned long long)chkNoSnap, (unsigned long long)chkStop, (unsigned long long)chkFlagCap, maxFlagWin, (unsigned long long)flag1);
+    printf("    added entries by lag:"); for (auto& [l, n] : lagHist) printf(" %d:%llu", l, (unsigned long long)n); printf("\n");
 
     // ---- verdict ----
     if (msgBad) fail("appended frames do not walk / tick mismatch");
@@ -355,6 +400,12 @@ int main(int argc, char** argv) {
     if (xBad) fail("added entry X / flag not as logged");
     if (rewriteBad) fail("ch2 rewrite changed more than the X of an active pair");
     if (entBytesBad) fail("appended bytes above the cap");
+    if (chkSpacing) fail("regular entries closer than lag");
+    if (chkStart) fail("start snap not flag=1 with X=lag");
+    if (chkReg) fail("regular entry not flag=0 with X=lag");
+    if (chkNoSnap) fail("regular entry before a start snap");
+    if (chkStop) fail("stop entry not X=natX with the stop_snaps flag");
+    if (chkFlagCap) fail("more than 4 flag=1 entries of one pair in 3750 ticks");
     if (corrupt) {
         if (addon::trusted(a)) fail("corrupt addon was trusted (matching does not refuse)");
         if (stat.addonAdds) fail("corrupt addon still fed entries");
