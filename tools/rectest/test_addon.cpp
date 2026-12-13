@@ -14,7 +14,9 @@
 // measure of the extrapolation, not of the matching: the addon is built from those same poses, so matching agrees by
 // construction; see docs/progress/webmap-vpos.md section 6).
 //
-// Usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt]
+// Usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T]
+//   --off-at T : addonPoses is switched off for batches arriving at world tick >= T: from then on no added entry may come
+//                from a history that still holds addon poses (relay18 drop_addon), and some history must have been dropped
 //   --fl1     : every batch fl = 1 (no arrival estimate: K must come from the matching alone)
 //   --corrupt : the synthetic addon positions are moved 20 m in x: the matching must refuse (trusted stays false, nothing fed)
 // Build: cl /std:c++17 /O2 /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /Fe:build\test_addon.exe /Fo:build\ tools\rectest\test_addon.cpp
@@ -96,12 +98,13 @@ struct Batch { uint32_t tc; uint32_t arrival; bool fl; };
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt]\n"); return 1; }
-    uint32_t K = 12345; bool fl1 = false, corrupt = false;
+    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T]\n"); return 1; }
+    uint32_t K = 12345; bool fl1 = false, corrupt = false; uint32_t offAt = 0; bool offSeen = false; uint32_t offTick = 0; uint64_t afterOff = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--fl1")) fl1 = true;
         else if (!strcmp(argv[i], "--corrupt")) corrupt = true;
         else if (!strcmp(argv[i], "--K") && i + 1 < argc) { K = (uint32_t)strtoul(argv[++i], nullptr, 10); }
+        else if (!strcmp(argv[i], "--off-at") && i + 1 < argc) { offAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }
     }
 
     // ---- pass 1: usable entries sent per peer, and the near peer (most entries at X <= 5) ----
@@ -214,6 +217,7 @@ int main(int argc, char** argv) {
     auto deliver = [&](const Batch& b) {
         std::string line = build_line(b);
         int fed = 0;
+        if (offAt && b.arrival >= offAt && cfg.addonPoses) { cfg.addonPoses = 0; offSeen = true; offTick = b.arrival; }
         int n = addon::on_batch(a, r, p, cfg, line.c_str(), b.arrival, fed);
         batchesOut++;
         if (n < 0) badOut++; else recordsOut += (uint64_t)n;
@@ -321,6 +325,7 @@ int main(int argc, char** argv) {
                 }
                 lastAny[key] = tick;
                 auto sit = r.srcs.find(ad.vid);
+                if (offSeen && (int32_t)(tick - offTick) > 10 && sit != r.srcs.end() && sit->second.addonTick != 0) afterOff++;
                 bool fed = sit != r.srcs.end() && sit->second.addonFed(tick);
                 if (!fed || i >= (size_t)wm.entries) continue;
                 stat.addonAdds++; stat.addonVids.insert(ad.vid);
@@ -397,6 +402,13 @@ int main(int argc, char** argv) {
         if (!a.kKnown || a.k != (int64_t)K) fail("K not found / not equal to the injected K");
         if (!addon::trusted(a)) fail("addon not trusted");
         if (!stat.addonAdds) fail("no entry added from an addon-fed source");
+        if (offAt) {
+            printf("  --off-at %u: switched off at %u, entries from addon-holding histories after it %llu, histories dropped %llu\n",
+                   offAt, offTick, (unsigned long long)afterOff, (unsigned long long)r.cnt.addonDropped);
+            if (!offSeen) fail("--off-at tick never reached");
+            if (afterOff) fail("entries built from addon poses after addonPoses was switched off");
+            if (!r.cnt.addonDropped) fail("no addon history dropped after addonPoses was switched off");
+        }
     }
     if (g_fail) { printf("RESULT: FAIL (%d checks)\n", g_fail); return 2; }
     printf(corrupt ? "RESULT: ok (negative control: the corrupt addon is refused)\n" : "RESULT: ok\n");

@@ -73,6 +73,8 @@ struct Counters {
     uint64_t stopWhy[4] = { 0, 0, 0, 0 };   // stops by reason: 1 relay off, 2 nothing to send, 3 vehicle idle
     uint64_t addonSamples = 0;     // addon poses put into a history (observe_addon accepted)
     uint64_t addonNoTmpl = 0, addonIdle = 0, addonHeavy = 0, addonOld = 0;   // refused: no native template / idle / heavy body not 0 / not newer
+    uint64_t addonDropped = 0;     // addon-fed histories taken out (the addon's poses no longer used for the vehicle)
+    uint64_t addonGone = 0;        // addon-fed entries not added: the recipient got no native entry of the vehicle for > kMaxNativeGap
 };
 
 struct Src {                                                     // one vehicle, all peers' native samples
@@ -231,6 +233,16 @@ inline bool observe_addon(State& st, uint32_t vid, uint32_t tick, const double p
     return true;
 }
 
+// The addon's poses of `vid` are no longer to be used (switched off, kind off, vehicle failed the check, K / ordering
+// changed): its history is emptied, so nothing is predicted from them; the next native entry starts it again.
+inline void drop_addon(State& st, uint32_t vid) {
+    auto it = st.srcs.find(vid);
+    if (it == st.srcs.end() || it->second.addonTick == 0) return;
+    it->second.hist.n = 0; it->second.addonTick = 0;
+    st.cnt.addonDropped++;
+}
+inline void drop_all_addon(State& st) { for (auto& [vid, s] : st.srcs) if (s.addonTick != 0) { s.hist.n = 0; s.addonTick = 0; st.cnt.addonDropped++; } }
+
 // Drops idle pairs and sources once a minute, so the maps do not grow on a server with vehicle / player churn.
 inline void prune(State& st, uint32_t tick) {
     if (st.pruneInit && (int32_t)(tick - st.lastPrune) < kPruneTicks) return;
@@ -341,6 +353,9 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         if (pr.natX <= g && since <= pr.natX) continue;     // the server's own cadence already meets gap and is not late
         auto sit = st.srcs.find(vid);
         if (sit == st.srcs.end() || sit->second.idle || sit->second.hist.n == 0) continue;
+        // The addon keeps a vehicle's samples fresh after the server stopped sending it to this recipient (0x2C missed):
+        // no native entry for longer than the server's longest cadence means the recipient no longer has the vehicle.
+        if (sit->second.addonTick != 0 && (int32_t)(tick - pr.natTick) > kMaxNativeGap + kPredictAfter) { st.cnt.addonGone++; continue; }
         bool real = (int32_t)(sit->second.hist.s[1].tick - newest_of(pr)) > 0;
         if (!real && (since < kPredictAfter || !moving(sit->second.hist))) continue;   // a vehicle at rest stays put when frozen
         cands.push_back({ vid, since, !real });
