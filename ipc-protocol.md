@@ -154,7 +154,7 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 | `firstSeenMs` `lastSeenMs` | 最初と最後に通信した時刻（`nowMs` と比べる） |
 | `lastTick` | 最後に送ったワールド tick |
 | `sendCount` `sendBytes` | ゲーム自身がこの人に送り、Steam が受け付けた数とバイト数 |
-| `sendFail` `sendFailBytes` `lastFailRc` | Steam が送信を断った数、そのバイト数、最後の結果コード。参加時の地図データ（512 KB ずつ）は送信速度の上限で断られ（25）、ゲームがすぐ送り直すので、1回の参加で数千回・2 GB ほどになりますが、実際に送ったのは約 2.5 MB です |
+| `sendFail` `sendFailBytes` `lastFailRc` | Steam が送信を断った数、そのバイト数、最後の結果コード。送信待ちがいっぱいで断られると（25）ゲームが同じデータをすぐ送り直すので、これは実際の通信量ではありません |
 | `recvCount` `recvBytes` | この人から受けた数とバイト数 |
 | `injSends` `injBytes` `injRecords` | 同期改善で足した送信の数、バイト数、位置の数 |
 | `type8` `walkFull` `walkPartial` | この人への毎 tick の送信の数と、読み取れた / 途中までだった数 |

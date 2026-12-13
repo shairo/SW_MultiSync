@@ -71,8 +71,7 @@ The analyzer now refuses to guess: `Message.Reassemble` emits only genuine singl
 `Complete`; every other frame passes through as `Bulk=true` (raw bytes kept) so nothing is lost.
 Bulk decoding is asset download, not gameplay, and not on the path to editing game state.
 
-**Retry storm (confirmed 2026-12-13, v1.15.32).** A chunk is accepted only once Steam's send queue
-has room (send rate ~256 KB/s → ~2 s per 523,272 B chunk). Until then `SendMessageToUser` returns
-`k_EResultLimitExceeded` (25) and the game calls again with the same chunk every ~1.8 ms: ~1,100
-refused calls per chunk, ~4,300 calls / ~2.1 GB per join for ~2.5 MB actually sent. A `.swcap`
-records every call (it is written before the result is known), so count each chunk once.
+**Retries (confirmed 2026-12-13, v1.15.32).** While Steam's send queue is full, `SendMessageToUser`
+returns `k_EResultLimitExceeded` (25) and the game calls again with the same chunk right away, many
+times per chunk. Do not count every call as traffic. A `.swcap` records every call (it is written
+before the result is known), so count each chunk once.
