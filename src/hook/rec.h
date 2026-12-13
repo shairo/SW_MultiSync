@@ -92,7 +92,6 @@ inline int decode_len(const uint8_t* b, int len, int off) {
         case 0x60: L = 6;  break;   // tag + u16 peer_id (with client 0x16)
         case 0x9F: L = 12; break;   // reload broadcast: charId + u32 (100), mirror of client 0x62
         case 0x18: L = 7;  break;   // DROP KEY: tag + u16 peer_id + u8 down/up, mirror of client 0x08
-        case 0x84: L = 52; break;   // object pose: id + world tick + f64 xyz + f32 quat (sk7z-xyz 6deeafb)
         case 0x99: L = 12; break;   // tag + u32 + u32, mirror of client 0x5B
         case 0x8C: L = 8;  break;   // day length?
         case 0x59: L = 5;  break;   // settings bools

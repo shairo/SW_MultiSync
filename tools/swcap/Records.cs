@@ -174,7 +174,8 @@ public static class Records
             case 0x6A: // FISH STATE: tag + u32 uid + f32[3] (0) + f32[3] target_heading (x,0,z) + u16 0 + u16 jump_timer (180) + u16 out_of_water_timer (2000) = 38
                 r.Length = 38; r.Status = off + 38 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
                 if (r.Status == RecStatus.Ok) r.Note = $"uid={U32(b, off + 4)} heading=({F32(b, off + 20):F2},{F32(b, off + 24):F2},{F32(b, off + 28):F2})"; break;
-            case 0x84: // FISH POSE: tag + u32 uid + u32 world tick (= message tick) + f64 x,y,z + f32 quat = 52; distance LOD like 0x81
+            case 0x84: // FISH POSE: tag + u32 uid + u32 world tick (= message tick) + f64 x,y,z + f32 quat = 52; distance LOD like 0x81.
+                       // Also confirmed 168/168 (tick match, |q| = 1) on session_20261107_231116_959 (all at the origin, q = (0,0,0,1)).
                 r.Length = 52; r.Status = off + 52 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
                 if (r.Status == RecStatus.Ok) r.Note = $"uid={U32(b, off + 4)} tick={U32(b, off + 8)} pos=({F64(b, off + 12):F0},{F64(b, off + 20):F0},{F64(b, off + 28):F0})"; break;
             case 0x88: // GAME SETTINGS bool array broadcast: tag + 33 x u8. Mirror of client 0x48 (sent on every settings-menu toggle). VERIFIED (session_20260917_005633)
@@ -229,11 +230,6 @@ public static class Records
             case 0x60: // tag + u16 peer_id (6 B), sent with client 0x16 (bare).
                 r.Length = 6; r.Status = off + 6 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
                 r.Note = $"peer={U16(b, off + 4)}"; break;
-            case 0x84: // OBJECT POSE: tag + u32 id + u32 world tick (= message tick) + f64 x,y,z + f32 quat = 52, runs.
-                       // Layout from sk7z-xyz 6deeafb (session_20261108_045606_169); confirmed here 168/168 (tick match,
-                       // |q| = 1) on session_20261107_231116_959, where every sample was at the origin with q = (0,0,0,1).
-                r.Length = 52; r.Status = off + 52 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
-                if (r.Status == RecStatus.Ok) r.Note = $"id={U32(b, off + 4)} tick={U32(b, off + 8)} pos=({F64(b, off + 12):F0},{F64(b, off + 20):F0},{F64(b, off + 28):F0})"; break;
             case 0x99: // tag + u32 + u32 (12 B); mirror of client 0x5B (same payload, e.g. 196,134).
                 r.Length = 12; r.Status = off + 12 <= b.Length ? RecStatus.Ok : RecStatus.Overrun;
                 r.Note = $"u32=({U32(b, off + 4)},{U32(b, off + 8)})"; break;
