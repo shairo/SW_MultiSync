@@ -72,6 +72,7 @@ struct State {
     // ---- vehicles ----
     std::unordered_map<uint32_t, Veh> veh;
     std::unordered_set<uint32_t> matched;                          // vehicles that matched under the current K
+    std::unordered_set<uint32_t> matchedMoving;                    // ... of them, matched while moving >= kMinStep per tick (a K one tick off would miss)
     std::unordered_map<uint32_t, uint8_t> kindOf; bool kindsKnown = false;
     // ---- verification ----
     uint64_t matchOk = 0, matchBad = 0, matchBand = 0;
@@ -84,7 +85,8 @@ struct State {
     uint64_t arrSamples = 0, arrSkipped = 0, voteCount = 0, kindUpdates = 0, kindSkipped = 0;
 };
 
-inline bool trusted(const State& a) { return a.kKnown && a.matched.size() >= (size_t)kTrustVehicles; }
+// A vehicle at rest matches under any K, so trust also needs one match of a moving vehicle (it pins K to the tick).
+inline bool trusted(const State& a) { return a.kKnown && a.matched.size() >= (size_t)kTrustVehicles && !a.matchedMoving.empty(); }
 inline const char* source_name(const State& a) {
     switch (a.src) { case 1: return "arrival"; case 2: return "matched"; case 3: return "matched-override"; }
     return "none";
@@ -101,7 +103,7 @@ inline void choose_offset(State& a) {
     } else {
         a.k = 0; a.kKnown = false; a.src = 0;
     }
-    if (a.kKnown != wasKnown || a.k != was) a.matched.clear();   // trust is per offset: a new K starts over
+    if (a.kKnown != wasKnown || a.k != was) { a.matched.clear(); a.matchedMoving.clear(); }   // trust is per offset: a new K starts over
 }
 inline bool arrival_mode(const State& a, int64_t& mode, int& support) {
     mode = 0; support = 0;
@@ -138,7 +140,7 @@ inline void reset_offset(State& a) {
     a.kMatchKnown = false; a.kMatch = 0; a.nVotes = 0; a.voteHead = 0;
     a.kArrKnown = false; a.kArr = 0; a.nArr = 0; a.arrHead = 0;
     choose_offset(a);
-    a.veh.clear(); a.pending.clear(); a.matched.clear();
+    a.veh.clear(); a.pending.clear(); a.matched.clear(); a.matchedMoving.clear();
     a.nDiag = 0; a.diagHead = 0;
     a.resets++;
 }
@@ -146,7 +148,7 @@ inline void reset_offset(State& a) {
 // ---- the addon track ----
 // Addon samples of the vehicle sorted by tc; the interpolated position at tc (linear between the two samples that bracket it,
 // at most kTrackGap apart) and the quaternion of the nearer sample. False when no pair brackets tc.
-inline bool track_at(const Veh& h, int64_t tc, double pos[3], float q[4]) {
+inline bool track_at(const Veh& h, int64_t tc, double pos[3], float q[4], double* step = nullptr) {
     Sample s[kRing]; int n = h.n;
     for (int i = 0; i < n; i++) s[i] = h.s[i];
     std::sort(s, s + n, [](const Sample& x, const Sample& y) { return x.tc < y.tc; });
@@ -159,6 +161,7 @@ inline bool track_at(const Veh& h, int64_t tc, double pos[3], float q[4]) {
         for (int c = 0; c < 3; c++) pos[c] = x.pos[c] + (y.pos[c] - x.pos[c]) * f;
         const Sample& nr = (tc - (int64_t)x.tc <= (int64_t)y.tc - tc) ? x : y;
         for (int c = 0; c < 4; c++) q[c] = nr.q[c];
+        if (step) { double m = 0; for (int c = 0; c < 3; c++) { double v = (y.pos[c] - x.pos[c]) / (double)gap; m += v * v; } *step = std::sqrt(m); }
         return true;
     }
     return false;
@@ -207,7 +210,8 @@ inline void order_quat(const float q[4], int o, float out[4]) {
 // tc = T - K. False when no addon pair brackets T - K yet. Counts a match / mismatch / band and updates the vehicle's streak.
 inline bool verify(State& a, Veh& h, uint32_t V, uint32_t T, const double P[3], const float rot[4]) {
     double tp[3]; float aq[4];
-    if (!track_at(h, (int64_t)T - a.k, tp, aq)) return false;
+    double step = 0;
+    if (!track_at(h, (int64_t)T - a.k, tp, aq, &step)) return false;
     double dx = P[0] - tp[0], dy = P[1] - tp[1], dz = P[2] - tp[2];
     double d = std::sqrt(dx * dx + dy * dy + dz * dz);
     double rn = std::sqrt((double)rot[0] * rot[0] + (double)rot[1] * rot[1] + (double)rot[2] * rot[2] + (double)rot[3] * rot[3]);
@@ -227,6 +231,7 @@ inline bool verify(State& a, Veh& h, uint32_t V, uint32_t T, const double P[3], 
         int top = 0; for (int o = 1; o < kQuatOrders; o++) if (a.quatHits[o] > a.quatHits[top]) top = o;
         a.quatOrder = top;
         a.matched.insert(V); h.streak = 0; h.bad = false;
+        if (step >= kMinStep) a.matchedMoving.insert(V);
     } else if (d > kBadDist || bestDot < kBadDot) {
         a.matchBad++;
         if (++h.streak >= kBadStreak) h.bad = true;
@@ -390,7 +395,7 @@ inline void write_status(json::JsonW& w, const State& a, const relay18::Counters
         .kv("staleBatches", a.staleBatches).kv("epChanges", a.epChanges).kv("resets", a.resets)
         .kvb("offsetKnown", a.kKnown).kv("offset", (int64_t)a.k).kv("source", source_name(a))
         .kv("arrivalSamples", a.arrSamples).kv("votes", a.voteCount)
-        .kvb("trusted", trusted(a)).kv("vehMatched", (unsigned)a.matched.size())
+        .kvb("trusted", trusted(a)).kv("vehMatched", (unsigned)a.matched.size()).kv("vehMatchedMoving", (unsigned)a.matchedMoving.size())
         .kv("quatOrder", a.quatOrder)
         .key("quatHits").arr().num(a.quatHits[0]).num(a.quatHits[1]).num(a.quatHits[2]).num(a.quatHits[3]).end()
         .kv("matchOk", a.matchOk).kv("matchBad", a.matchBad).kv("matchBand", a.matchBand)
