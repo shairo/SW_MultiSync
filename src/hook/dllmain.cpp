@@ -252,7 +252,7 @@ static relay18::Params r18_params() {
     relay18::Params p;
     p.enabled = g_relay;
     p.lag = config::g_cfg.lag; p.lagAuto = config::g_cfg.lagAuto != 0; p.relayMinGap = config::g_cfg.relayMinGap; p.srcRatio = config::g_cfg.srcRatio;
-    p.maxPerSend = config::g_cfg.maxPerSend; p.budgetWindow = config::g_cfg.budgetWindow; p.capKbpsPerPeer = config::g_cfg.capKbpsPerPeer;
+    p.budgetWindow = config::g_cfg.budgetWindow; p.capKbpsPerPeer = config::g_cfg.capKbpsPerPeer;
     return p;
 }
 constexpr uint64_t kReloadGapMs = 500;                        // 0x46 → 0x45 spacing for the reload probe (a few ticks apart)

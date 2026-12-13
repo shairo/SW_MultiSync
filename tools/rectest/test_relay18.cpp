@@ -61,7 +61,7 @@ static std::vector<uint8_t> make_type8(uint32_t tick) {
 
 struct Ev { uint32_t tick, vid; uint16_t x; uint8_t flag; bool snap, stop; };
 static const uint64_t kB = 100, kA = 200, kC = 300;     // recipient, source, second source
-static Params base_params() { Params p; p.enabled = true; p.lag = 5; p.relayMinGap = 10; p.srcRatio = 0.5; p.maxPerSend = 24; p.budgetWindow = 60; p.capKbpsPerPeer = 2000; p.lagAuto = false; return p; }
+static Params base_params() { Params p; p.enabled = true; p.lag = 5; p.relayMinGap = 10; p.srcRatio = 0.5; p.budgetWindow = 60; p.capKbpsPerPeer = 2000; p.lagAuto = false; return p; }
 static double posx(uint32_t t) { return 0.5 * t; }
 
 // Delivers one ch2 frame to `sid`. Returns the rewritten copy (or empty) so callers can inspect it.
@@ -177,18 +177,17 @@ static std::vector<Ev> multi_run(State& st, const Params& p, int n, int bc, std:
     return all;
 }
 static void scenario_caps() {
-    printf("[S4] per-message caps: maxPerSend, 4096 B, bandwidth cap\n");
+    printf("[S4] per-message caps: 4096 B, bandwidth cap\n");
     {
-        State st; Params p = base_params(); p.maxPerSend = 24;
+        State st; Params p = base_params();
         std::vector<Ev> all = multi_run(st, p, 30, 2, [](int i) { return (uint16_t)(40 + i); }, 6);
         std::vector<Ev> at5; for (auto& x : all) if (x.tick == 5) at5.push_back(x);
-        check(at5.size() == 24, "tick 5 message carries exactly maxPerSend = 24 entries");
-        bool nearFirst = true; for (auto& x : at5) if (x.vid >= 1024) nearFirst = false;   // natX 40..63 = vid 1000..1023
-        check(nearFirst, "the 24 nearest (smallest natX) go first");
-        printf("  30 vehicles, 2 bodies: tick 5 carries %zu entries (maxPerSend 24)\n", at5.size());
+        // 2-body entry = 12 + 40 + 28 = 80 B; 17 + 30*80 = 2417 <= 4096: no count cap, all 30 go out
+        check(at5.size() == 30, "tick 5 message carries all 30 entries (no count cap)");
+        printf("  30 vehicles, 2 bodies: tick 5 carries %zu entries\n", at5.size());
     }
     {
-        State st; Params p = base_params(); p.maxPerSend = 24;
+        State st; Params p = base_params();
         std::vector<Ev> all = multi_run(st, p, 12, 12, [](int i) { return (uint16_t)(40 + i); }, 6);
         std::vector<Ev> at5; for (auto& x : all) if (x.tick == 5) at5.push_back(x);
         // 12-body entry = 12 + 40 + 28*11 = 360 B; 17 + 11*360 = 3977 <= 4096 < 17 + 12*360
@@ -445,7 +444,7 @@ int main(int argc, char** argv) {
     std::map<int, uint64_t> lagHist;
     State st;
     uint64_t frames = 0, ch2Full = 0, ch2Edited = 0, ch2XChanged = 0, t8 = 0, t8Edited = 0, addedEnt = 0, addedBytes = 0;
-    uint64_t chkBytesBad = 0, chkEntBad = 0, chkPrefixBad = 0, chkMsgBad = 0, chkXBad = 0, chkSpacingBad = 0, chkSnapBad = 0,
+    uint64_t chkBytesBad = 0, chkPrefixBad = 0, chkMsgBad = 0, chkXBad = 0, chkSpacingBad = 0, chkSnapBad = 0,
              chkRewriteBad = 0, chkFlagBad = 0, chkStopBad = 0, chkNoSnapBad = 0, chkStartWireBad = 0, nativeSameTick = 0, flagCapBad = 0;
     uint64_t maxFlagWin = 0; uint64_t lastBad = 0;
     std::map<std::pair<uint64_t, uint32_t>, uint32_t> natOrig;            // original native X per (recipient, vehicle)
@@ -532,7 +531,6 @@ int main(int argc, char** argv) {
             // (c) bytes and entry count
             uint32_t added = nc - stored;
             if (added > kMaxAppendBytes) chkBytesBad++;
-            if ((int)log.size() > p.maxPerSend) chkEntBad++;
             addedBytes += added;
             // (b) per entry: X, flag, spacing, start snap, stop X, flag=1 count
             for (size_t i = 0; i < log.size(); i++) {
@@ -612,7 +610,7 @@ int main(int argc, char** argv) {
     } else printf("  watch peer %llu vehicle %u: no entries added\n", (unsigned long long)wPeer, wVeh);
     struct Row { const char* name; uint64_t v; } rows[] = {
         { "entry spacing (regular, >= lag)", chkSpacingBad },
-        { "entry bytes <= 4096 per frame", chkBytesBad }, { "entries <= maxPerSend", chkEntBad },
+        { "entry bytes <= 4096 per frame", chkBytesBad },
         { "prefix unchanged (bodyLen/count only)", chkPrefixBad }, { "message walks, tick = frame tick", chkMsgBad },
         { "entry X / flag as logged", chkXBad }, { "start snap flag=1, X=lag", chkSnapBad },
         { "regular entry after a start snap", chkNoSnapBad }, { "stop flag=1, X=natX", chkStopBad },

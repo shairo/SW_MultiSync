@@ -34,7 +34,6 @@ constexpr int32_t  kSrcStopTicks   = 125;   // ... and stops when it gets older 
                                             // client holds the last sample: a vehicle at rest gets 40..200-tick holes in its 5-tick
                                             // stream (seen live), stopping on those flapped the pair
 constexpr int32_t  kSeenTicks      = 125;   // a source peer's X counts for I_src this long (2 s)
-constexpr int      kMaxEntHard     = 24;    // entries per appended message (upper bound of Cfg::maxPerSend)
 constexpr uint32_t kMaxAppendBytes = 4096;  // bytes added to one type-8 frame
 constexpr int      kMaxFrameEnt    = 512;   // entries of one ch2 frame we are willing to walk (more: frame left alone)
 constexpr int32_t  kPruneTicks     = 3750;  // idle pairs / sources are dropped after this (1 minute)
@@ -45,7 +44,6 @@ struct Params {
     bool lagAuto = true;           // follow the vehicle's finest native cadence I_src when it is below lag (a game that sends every 2 ticks -> 2)
     int  relayMinGap = 10;         // start needs natX >= 2 x this; stop when natX < this
     double srcRatio = 0.5;         // start needs I_src <= natX x this; stop when I_src > natX x this x 1.5
-    int  maxPerSend = 24;          // entries per appended message (1..24)
     int  budgetWindow = 60;        // per-recipient budget window (ticks)
     int  capKbpsPerPeer = 2000;    // per-recipient bandwidth cap (kbit/s)
 };
@@ -237,7 +235,6 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
     auto it = st.peers.find(sid);
     if (it == st.peers.end()) return nullptr;
     PeerState& ps = it->second;
-    const int maxN = p.maxPerSend < 1 ? 1 : (p.maxPerSend > kMaxEntHard ? kMaxEntHard : p.maxPerSend);
     prune(st, tick);
     // ---- decisions (idempotent: re-evaluated every tick, so they are not rolled back on a refused append) ----
     for (auto& kv : ps.pairs) {
@@ -305,7 +302,6 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
     std::vector<uint8_t> ents;
     uint32_t total = 17;                                  // id + tick + blobLen + blob tick + terminator
     for (const Cand& c : cands) {
-        if ((int)pend.size() >= maxN) break;
         Pair& pr = ps.pairs[c.vid];
         // A start snap / stop at the tick of a native entry that already went to this recipient would be dropped by
         // the client (a sample not newer than its newest). Keep it pending for the next tick.

@@ -11,14 +11,11 @@
 
 namespace config {
 
-constexpr int kMaxPerSend = 24;   // hard cap on Cfg::maxPerSend (buffer sizing in relay18.h)
-
 // Runtime-tunable knobs (loaded from swhook.ini; see set_cfg below).
 struct Cfg {
     int    lag         = 5;    // relay cadence and X of the added entries (ticks): the relayed vehicle renders this far behind
     int    relayMinGap = 10;   // relay a vehicle only while its native X to the recipient is at least this (start: 2x)
     double srcRatio    = 0.5;  // relay only when I_src <= native X x this
-    int    maxPerSend  = 24;   // entries added to one frame (clamped to kMaxPerSend)
     int    budgetWindow    = 60;   // per-recipient budget window (ticks ≈ 1s)
     int    capKbpsPerPeer  = 2000; // per-recipient relay bandwidth cap (kbit/s) — safety valve
     // startup behaviour (read once at init by the DLL; a later config.reload does not re-apply them)
@@ -48,7 +45,6 @@ inline const CfgField kCfgFields[] = {
     {"lag",             true,  &Cfg::lag,             nullptr, false, "relay cadence and X of the added entries (ticks)", "中継で足す間隔と、その車両を何 tick 遅らせて表示させるか。小さいほど滑らかになるが通信量が増える"},
     {"relayMinGap",     true,  &Cfg::relayMinGap,     nullptr, false, "relay a vehicle only while its native X to the recipient is at least this (start: 2x)", "ゲーム自身の送信間隔がこの tick 以上ある遠くの車両だけ中継する（開始はこの2倍から）。近い車両はゲームに任せる"},
     {"srcRatio",        false, nullptr, &Cfg::srcRatio,         false, "relay only when source gap <= native gap x this", "元の送信間隔が、受け手の間隔のこの倍率以下のときだけ中継する（細かくならないなら足さない）"},
-    {"maxPerSend",      true,  &Cfg::maxPerSend,      nullptr, false, "max entries added per frame (<=24)", "1回の送信に足す車両の上限（24 まで）"},
     {"budgetWindow",    true,  &Cfg::budgetWindow,    nullptr, false, "bandwidth window (ticks)", "通信量の上限を数える区間（tick。60 ≒ 1 秒）"},
     {"capKbpsPerPeer",  true,  &Cfg::capKbpsPerPeer,  nullptr, false, "per-peer relay bandwidth cap (kbit/s)", "1人あたりの中継で増やす通信量の上限（kbit/s）。安全弁"},
     {"relay",           true,  &Cfg::relay,           nullptr, true,  "1 = relay ON at startup", "1 = 注入した時点で同期改善を ON にする"},
@@ -80,8 +76,6 @@ inline bool set_cfg(const char* k, double v) {
     // clamps
     if (g_cfg.lag < 0) g_cfg.lag = 0;
     if (g_cfg.srcRatio < 0) g_cfg.srcRatio = 0; if (g_cfg.srcRatio > 1) g_cfg.srcRatio = 1;
-    if (g_cfg.maxPerSend > kMaxPerSend) g_cfg.maxPerSend = kMaxPerSend;
-    if (g_cfg.maxPerSend < 1) g_cfg.maxPerSend = 1;
     if (g_cfg.budgetWindow < 1) g_cfg.budgetWindow = 1;
     if (g_cfg.relay)   g_cfg.relay = 1;
     if (g_cfg.capture) g_cfg.capture = 1;
