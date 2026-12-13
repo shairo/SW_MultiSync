@@ -5,6 +5,15 @@ a `u32 tag`. This file is the **index + master tag table**; details live in cate
 [`protocol/`](protocol/). Length rules are implemented in **`tools/swcap/Records.cs`** (source of truth);
 the analysis playbook is **`tools/swcap/README.md`**.
 
+> **v1.15.28 (2026-12) — 0x81 removed, tags above it moved down by one.** Vehicle poses moved to msgType 18
+> (ch2, `tools/swcap/Type18.cs`, `rec::walk18`) and the **0x81** record is gone, so every server tag above it is one
+> lower on the wire than in the 2026-11 numbering: the 2026-11 **0x8B** (f32[3] vector) is now wire **0x8A**, and
+> tags **≥ 0x8B are back to the pre-2026-11 numbering** of the tables below. Shown on session_20261213_142440_792
+> (v1.15.32): 45.7 % walked with the 2026-11 rules, 100 % after the shift. **0x82..0x89 not seen since** — that they
+> moved too is inferred from 0x8A, not observed. `Records.cs` / `rec.h` keep the 2026-11 numbering in their `case`
+> labels and map the wire tag by era (`Records.ServerTag` / `rec::server_tag`): default = v1.15.28+, `--pre1528` =
+> 2026-11 update .. v1.15.27, `--legacy` = before the 2026-11 update. Tags printed by `swcap` are in the 2026-11 numbering.
+>
 > **2026-11 game update — server tag renumbering.** A new server tag was inserted at **0x8B**, so every
 > server→client tag **≥ 0x8B moved up by one** (old 0x8E popup → 0x8F, old 0xA8 look → 0xA9, …; 0x8A and below
 > unchanged; client→server tags unchanged). `Records.cs` / `rec.h` use the **new** numbering; the tables and

@@ -4,6 +4,7 @@
 // every length rule here must match, or the offline validator and the live hook disagree.
 #pragma once
 #include <cstdint>
+#include <cstring>
 
 namespace rec {
 
@@ -16,13 +17,32 @@ inline uint32_t U32(const uint8_t* b, int len, int o) {
 
 // Length of the record whose tag u32 is at `off` in body[0..len). Returns -1 if the rule is unknown
 // or the computed length would overrun (walk must stop). Mirrors Records.Decode.
-// Pre-2026-11-update captures: server tags >= 0x8B were one lower and 0x9D was 67 B. Offline tools set
-// this (--legacy) to replay old captures; the live hook never does. Drop once old captures are retired.
-inline bool g_legacy = false;
+// Server tag numbering. The `case` labels below use the 2026-11 numbering (game v1.15.2x), the one the
+// docs and Records.cs use; server_tag() maps a wire tag of the selected era to it.
+//   Current (game v1.15.28+, default, the live hook): 0x81 is gone and every tag above it moved down by one,
+//            so wire 0x81.. = 2026-11 0x82.. (wire 0x8A = 2026-11 0x8B). Verified for >= 0x8A only
+//            (session_20261213_142440_792); 0x82..0x89 have not been seen since.
+//   Pre1528 (--pre1528): captures from the 2026-11 update up to v1.15.27, the numbering of the case labels.
+//   Legacy  (--legacy):  captures from before the 2026-11 update: tags >= 0x8B one lower, 0x9E was 67 B.
+// Offline tools pick the era from the command line (era_flag); the live hook always runs Current.
+enum class Era { Current, Pre1528, Legacy };
+inline Era g_era = Era::Current;
+
+inline uint32_t server_tag(uint32_t wire) {
+    if (g_era == Era::Current && wire >= 0x81 && wire <= 0xFF) return wire + 1;
+    if (g_era == Era::Legacy  && wire >= 0x8B && wire <= 0xFF) return wire + 1;
+    return wire;
+}
+
+// Command-line switch for the offline tools: true if `a` was an era flag (and applied).
+inline bool era_flag(const char* a) {
+    if (!std::strcmp(a, "--legacy"))  { g_era = Era::Legacy;  return true; }
+    if (!std::strcmp(a, "--pre1528")) { g_era = Era::Pre1528; return true; }
+    return false;
+}
 
 inline int decode_len(const uint8_t* b, int len, int off) {
-    uint32_t tag = U32(b, len, off);
-    if (g_legacy && tag >= 0x8B && tag <= 0xFF) tag++;   // old numbering -> current
+    uint32_t tag = server_tag(U32(b, len, off));          // wire -> 2026-11 numbering
     int L = -1;
     switch (tag) {
         // --- fixed-length (see protocol/*.md for meaning) ---
@@ -100,7 +120,7 @@ inline int decode_len(const uint8_t* b, int len, int off) {
         case 0x93: L = 44; break;   // launch: f64 pos + f32 velocity xyz + f32 speed
         case 0x76: L = 32; break;   // burst (chaff) at f64 pos + f32 (360)
         case 0x31: L = 20; break;   // voxel event (veh, x, y, z)
-        case 0x9E: L = g_legacy ? 67 : 87; break;   // 67 -> 87 in the 2026-11 update (+vehId, u32, u32, f32, f32)
+        case 0x9E: L = g_era == Era::Legacy ? 67 : 87; break;   // 67 -> 87 in the 2026-11 update (+vehId, u32, u32, f32, f32)
         case 0xAA: L = 32; break;
         case 0x74: L = 40; break;
         case 0x75: L = 36; break;
@@ -200,7 +220,7 @@ inline Walk walk(const uint8_t* body, int len) {
     int off = 20;
     for (int i = 0; i < count; i++) {
         if (off >= len) break;
-        uint32_t tag = U32(body, len, off);
+        uint32_t tag = server_tag(U32(body, len, off));
         int L = decode_len(body, len, off);
         if (L <= 0) { w.consumed = off; w.walked = i; return w; }
         if (tag == 0x81 && w.first81 < 0) w.first81 = off;

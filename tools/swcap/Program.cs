@@ -1,7 +1,10 @@
 using SwCap;
 
-// --legacy (anywhere): pre-2026-11-update capture, see Records.Legacy.
-if (args.Contains("--legacy")) { Records.Legacy = true; args = args.Where(x => x != "--legacy").ToArray(); }
+// Tag era (anywhere): --legacy = before the 2026-11 update, --pre1528 = 2026-11 .. game v1.15.27; default = v1.15.28+.
+// See Records.Era.
+if (args.Contains("--legacy")) Records.Era = Records.TagEra.Legacy;
+else if (args.Contains("--pre1528")) Records.Era = Records.TagEra.Pre1528;
+args = args.Where(x => x != "--legacy" && x != "--pre1528").ToArray();
 if (args.Length < 2) { Usage(); return 1; }
 string cmd = args[0], path = args[1];
 string[] rest = args[2..];

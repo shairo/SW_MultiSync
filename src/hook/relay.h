@@ -284,7 +284,7 @@ inline void observe(uint64_t peer, const uint8_t* body, int blen, uint32_t tick)
     int count = (int)rec::U32(body, blen, 16), off = 20;
     for (int i = 0; i < count; i++) {
         if (off >= blen) break;
-        uint32_t tag = rec::U32(body, blen, off);
+        uint32_t tag = rec::server_tag(rec::U32(body, blen, off));
         int L = rec::decode_len(body, blen, off);
         if (L <= 0) break;
         if (tag == 0x2C || tag == 0x38) {
@@ -499,7 +499,7 @@ inline int build_inject(uint64_t peer, const uint8_t* orig, int cub, uint8_t* ou
     int rewrote = 0, count = (int)rec::U32(body, blen, 16), off = 20;
     for (int i = 0; i < count; i++) {
         if (off >= blen) break;
-        uint32_t tag = rec::U32(body, blen, off);
+        uint32_t tag = rec::server_tag(rec::U32(body, blen, off));
         int L = rec::decode_len(body, blen, off);
         if (L <= 0) break;
         if (tag == 0x81) {

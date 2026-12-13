@@ -29,14 +29,24 @@ public static class Records
 
     // Decode the record whose tag is at `off`. Never reads past b.Length; if the computed length
     // would overrun, returns Status=Overrun (rule known but data short/misaligned).
-    // Pre-2026-11-update captures (--legacy): server tags >= 0x8B were one lower and 0x9D was 67 B. Tags are
-    // reported in the CURRENT numbering either way. Drop once old captures are retired.
-    public static bool Legacy;
+    // Server tag numbering (mirror of rec::server_tag). The case labels use the 2026-11 numbering (game v1.15.2x);
+    // Decode maps the wire tag of the selected era to it, and tags are REPORTED in that numbering.
+    //   Current (v1.15.28+, default): 0x81 is gone and every tag above it moved down by one (wire 0x8A = 0x8B here).
+    //            Verified for >= 0x8A only (session_20261213_142440_792); 0x82..0x89 not seen since.
+    //   Pre1528 (--pre1528): 2026-11 update .. v1.15.27, the numbering of the case labels.
+    //   Legacy  (--legacy):  before the 2026-11 update: tags >= 0x8B one lower, 0x9E was 67 B.
+    public enum TagEra { Current, Pre1528, Legacy }
+    public static TagEra Era = TagEra.Current;
+    public static bool Legacy => Era == TagEra.Legacy;
+
+    public static uint ServerTag(uint wire) =>
+        Era == TagEra.Current && wire >= 0x81 && wire <= 0xFF ? wire + 1 :
+        Era == TagEra.Legacy  && wire >= 0x8B && wire <= 0xFF ? wire + 1 : wire;
 
     public static RecordInfo Decode(byte[] b, int off)
     {
         var r = new RecordInfo { Start = off, Tag = U32(b, off), Length = -1, Status = RecStatus.Unknown };
-        if (Legacy && r.Tag >= 0x8B && r.Tag <= 0xFF) r.Tag++;
+        r.Tag = ServerTag(r.Tag);
         int end;
         switch (r.Tag)
         {
