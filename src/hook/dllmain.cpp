@@ -340,7 +340,6 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     uint64_t n = ++g_seq, sid = peer_id(id);
     cap_event(0, n, sid, ch, flags, data, cub);
     stats::Peer& ps = stats::touch(sid, GetTickCount64());
-    ps.sendCount++; ps.sendBytes += cub;
     // ch15 1-byte control: 0x01 session open, 0x02 close. Close marks the peer disconnected; any later
     // traffic re-marks it (stats::touch), so a rejoin shows up naturally.
     if (ch == 15 && cub == 1 && b[0] == 0x02) { ps.connected = false; tiles::reset(sid, GetTickCount64()); relay18::reset_peer(g_r18, sid); vehs::reset_peer(sid); }
@@ -607,6 +606,9 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     if (rc != 1) {
         auto pit = stats::g_peers.find(sid);
         if (pit != stats::g_peers.end()) { pit->second.sendFail++; pit->second.sendFailBytes += cub; pit->second.lastFailRc = rc; }
+    } else {   // counted only once Steam took it: the game retries a refused frame (EResult 25) at once
+        auto pit = stats::g_peers.find(sid);
+        if (pit != stats::g_peers.end()) { pit->second.sendCount++; pit->second.sendBytes += cub; }
     }
     LeaveCriticalSection(&g_cs);
     return rc;

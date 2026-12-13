@@ -23,6 +23,7 @@
 ### 設定画面
 - GUI の「設定」タブの説明を日本語にし、「初期値」の列と「初期値に戻す」ボタンを足しました。`swctl config get` も初期値を出します。
 - IPC `config.get` の `fields[]` に `default`（初期値）を足しました。
+- GUI・`swctl peers` の送信量が、参加のたびに約 2 GB 増えていたのを直しました。参加時の地図データ（約 2.5 MB）は Steam の送信速度の上限で何度も断られ、ゲームがそのたびに送り直しますが、その断られた分まで数えていました。今は Steam が受け付けた分だけを数え、断られた分は `sendFail` として別に数えます。
 - IPC `status` に `serverTick` / `serverTickMs`（サーバーのワールド tick と、それが進んだ時刻）を足しました。
 - [ipc-protocol.md](ipc-protocol.md) を、コマンドごとに要求と返事の例を載せた日本語のリファレンスに書き直しました。
 

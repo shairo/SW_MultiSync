@@ -12,10 +12,11 @@ namespace stats {
 struct Peer {
     uint64_t firstSeenMs = 0, lastSeenMs = 0;
     bool     connected   = true;      // cleared on ch15 close (0x02), set again on any later traffic
-    // native = what the game itself handed to Steam for this recipient (before our edits)
+    // native = what the game itself handed to Steam for this recipient (before our edits), counted only
+    // when Steam accepted the call (k_EResultOK 1)
     uint64_t sendCount = 0, sendBytes = 0;
-    // of those, calls Steam refused (SendMessageToUser result != k_EResultOK 1). The game may hand the
-    // same frame again right away, so sendBytes overstates what really went out by sendFailBytes.
+    // calls Steam refused. The join-time map transfer (msgType 9, 512 KB chunks) hits the send-rate limit
+    // (EResult 25) and the game retries the same chunk every ~2 ms until it fits: ~1,100 refusals per chunk.
     uint64_t sendFail = 0, sendFailBytes = 0;
     int32_t  lastFailRc = 0;           // EResult of the latest refused call (0 = none yet)
     uint64_t recvCount = 0, recvBytes = 0;
