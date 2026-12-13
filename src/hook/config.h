@@ -26,6 +26,14 @@ struct Cfg {
     int    log          = 1;   // 1 = write the session .log (event lines: startup, config, relay stats, hook status)
     int    dumpWalkFail = 0;   // 1 = record every type=8 frame the walker could not fully decode (walkfail_*.swcap)
     int    dumpWalkFailMax = 200; // cap on walk-fail frames per session (disk safety)
+    // WebMap addon poses (addon.h): a source for the relay of far vehicles. Per vehicle kind (IPC addon.kinds).
+    int    addonPoses  = 1;    // 1 = feed the addon's poses (IPC addon.poses) to relay18 once they match the native stream
+    int    addonMissile = 1;   // kinds switched on for the addon source (the others stay native)
+    int    addonShip   = 0;
+    int    addonTank   = 0;
+    int    addonSub    = 0;
+    int    addonAir    = 0;
+    int    addonOther  = 0;
 };
 inline Cfg g_cfg;
 
@@ -50,6 +58,13 @@ inline const CfgField kCfgFields[] = {
     {"log",             true,  &Cfg::log,             nullptr, false, "1 = write the session .log file", "1 = セッションの .log を書く"},
     {"dumpWalkFail",    true,  &Cfg::dumpWalkFail,    nullptr, false, "1 = record undecodable type=8 frames to walkfail_*.swcap", "1 = 読み取れなかった type=8 の送信を walkfail_*.swcap に記録する"},
     {"dumpWalkFailMax", true,  &Cfg::dumpWalkFailMax, nullptr, false, "max walk-fail frames per session", "1セッションで記録する読み取り失敗の上限"},
+    {"addonPoses",      true,  &Cfg::addonPoses,      nullptr, false, "1 = feed the WebMap addon's poses (addon.poses) to the relay as a source for far vehicles, once they match the native stream", "1 = WebMap アドオンの車両の姿勢（addon.poses）を、遠い車両の中継の元データに使う（ゲームの送信と照合が取れてから）"},
+    {"addonMissile",    true,  &Cfg::addonMissile,    nullptr, false, "addon source on for missiles (addon.kinds)", "ミサイルの車両に、アドオンの姿勢を元データとして使う（addon.kinds の種類）"},
+    {"addonShip",       true,  &Cfg::addonShip,       nullptr, false, "addon source on for ships (addon.kinds)", "船の車両に、アドオンの姿勢を元データとして使う"},
+    {"addonTank",       true,  &Cfg::addonTank,       nullptr, false, "addon source on for tanks (addon.kinds)", "戦車の車両に、アドオンの姿勢を元データとして使う"},
+    {"addonSub",        true,  &Cfg::addonSub,        nullptr, false, "addon source on for submarines (addon.kinds)", "潜水艦の車両に、アドオンの姿勢を元データとして使う"},
+    {"addonAir",        true,  &Cfg::addonAir,        nullptr, false, "addon source on for aircraft (addon.kinds)", "航空機の車両に、アドオンの姿勢を元データとして使う"},
+    {"addonOther",      true,  &Cfg::addonOther,      nullptr, false, "addon source on for vehicles of no listed kind (addon.kinds)", "どの種類にも入らない車両に、アドオンの姿勢を元データとして使う"},
 };
 constexpr int kCfgFieldCount = (int)(sizeof(kCfgFields) / sizeof(kCfgFields[0]));
 
@@ -77,6 +92,13 @@ inline bool set_cfg(const char* k, double v) {
     if (g_cfg.log) g_cfg.log = 1;
     if (g_cfg.dumpWalkFail) g_cfg.dumpWalkFail = 1;
     if (g_cfg.dumpWalkFailMax < 0) g_cfg.dumpWalkFailMax = 0;
+    if (g_cfg.addonPoses) g_cfg.addonPoses = 1;
+    if (g_cfg.addonMissile) g_cfg.addonMissile = 1;
+    if (g_cfg.addonShip) g_cfg.addonShip = 1;
+    if (g_cfg.addonTank) g_cfg.addonTank = 1;
+    if (g_cfg.addonSub) g_cfg.addonSub = 1;
+    if (g_cfg.addonAir) g_cfg.addonAir = 1;
+    if (g_cfg.addonOther) g_cfg.addonOther = 1;
     return true;
 }
 

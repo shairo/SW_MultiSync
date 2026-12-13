@@ -45,6 +45,9 @@ constexpr uint32_t kMaxAppendBytes = 4096;  // bytes added to one type-8 frame
 constexpr int      kMaxFrameEnt    = 512;   // entries of one ch2 frame we are willing to walk (more: frame left alone)
 constexpr int32_t  kPruneTicks     = 3750;  // idle pairs / sources are dropped after this (1 minute)
 constexpr uint16_t kIdleX          = 16447; // X of the server's entries for a vehicle at rest (flag 1)
+// WebMap addon samples (addon.h) as the history of a source: a vehicle counts as addon-fed for kAddonFedTicks after its
+// last addon sample; then the native stream is the history again (docs/progress/webmap-vpos.md).
+constexpr int32_t  kAddonFedTicks  = 30;
 
 struct Params {
     bool enabled = false;          // `relay`
@@ -68,11 +71,15 @@ struct Counters {
     uint64_t removed = 0;          // pairs dropped on 0x2C / 0x38
     uint64_t nativeEntries = 0;
     uint64_t stopWhy[4] = { 0, 0, 0, 0 };   // stops by reason: 1 relay off, 2 nothing to send, 3 vehicle idle
+    uint64_t addonSamples = 0;     // addon poses put into a history (observe_addon accepted)
+    uint64_t addonNoTmpl = 0, addonIdle = 0, addonHeavy = 0, addonOld = 0;   // refused: no native template / idle / heavy body not 0 / not newer
 };
 
 struct Src {                                                     // one vehicle, all peers' native samples
-    T18Dense hist;                                               // newest two real samples (own = false)
+    T18Dense hist;                                               // newest two real samples (own = false); the addon's when addon-fed
     bool idle = false;                                           // the newest native entry was an idle one
+    uint32_t addonTick = 0;                                      // tick of the newest addon sample in hist (0 = none)
+    bool addonFed(uint32_t tick) const { return addonTick != 0 && (int32_t)(tick - addonTick) <= kAddonFedTicks; }
 };
 struct Pair {                                                    // one (recipient, vehicle)
     uint32_t vid = 0;
@@ -167,6 +174,14 @@ inline bool moving(const T18Dense& d) {
     return false;
 }
 
+// Copies a native entry over the template of an addon-fed source, except the heavy body (the addon's pose): the header
+// and the other bodies, which are relative to the heavy one. Same bodyCount / heavy / length (caller checks).
+inline void patch_template_nonheavy(std::vector<uint8_t>& tmpl, const uint8_t* body, const rec::Entry18& e) {
+    const size_t heavyAt = 12, heavyLen = 40;                    // heavy body first after the 12-byte header: rot f32 x4 + pos f64 x3
+    memcpy(tmpl.data(), body + e.off, heavyAt);
+    memcpy(tmpl.data() + heavyAt + heavyLen, body + e.off + heavyAt + heavyLen, tmpl.size() - heavyAt - heavyLen);
+}
+
 // Feeds the native entries of a ch2 msgType 18 frame to the vehicles' samples and the recipient's pairs. Passive.
 inline void observe(State& st, uint64_t sid, uint32_t tick, const uint8_t* body, const rec::Entry18* es, int n) {
     PeerState& ps = st.peers[sid];
@@ -178,12 +193,42 @@ inline void observe(State& st, uint64_t sid, uint32_t tick, const uint8_t* body,
         Src& s = st.srcs[e.vehicleId];
         if (!usable_sample(e)) {                    // at rest: the motion so far is not to be extrapolated any more
             if (!s.idle) st.cnt.idleResets++;
-            s.idle = true; s.hist.n = 0;
+            s.idle = true; s.hist.n = 0; s.addonTick = 0;
             continue;
         }
         s.idle = false;
-        if (s.hist.n == 0 || (int32_t)(tick - s.hist.s[1].tick) > 0) t18_dense_observe(s.hist, body, e, tick, false);
+        if (s.addonFed(tick)) {
+            // The history stays the addon's (a native sample a tick away from an addon one would make a false velocity);
+            // only the template's other bodies follow the native stream. A layout change goes back to the native stream.
+            if (s.hist.n > 0 && s.hist.bodyCount == e.bodyCount && s.hist.heavy == e.heavy && s.hist.tmpl.size() == (size_t)e.len)
+                patch_template_nonheavy(s.hist.tmpl, body, e);
+            else { s.hist.n = 0; s.addonTick = 0; t18_dense_observe(s.hist, body, e, tick, false); }
+        } else if (s.hist.n == 0 || (int32_t)(tick - s.hist.s[1].tick) > 0) t18_dense_observe(s.hist, body, e, tick, false);
     }
+}
+
+// One WebMap addon pose of vehicle `vid` at world tick `tick`: heavy body world position `pos`, quaternion `rot` (native
+// layout, already reordered by addon.h), `gap` = the addon's spacing for this vehicle. It becomes the newest real sample
+// (apply_type8 sends it to every recipient whose newest is older). Refused (counted) when the vehicle has no native
+// template, is idle, its heavy body is not body 0 (the addon's pose is body 0's), or it is not newer than the history.
+inline bool observe_addon(State& st, uint32_t vid, uint32_t tick, const double pos[3], const float rot[4], int gap) {
+    auto it = st.srcs.find(vid);
+    if (it == st.srcs.end() || it->second.hist.n == 0 || it->second.hist.tmpl.empty()) { st.cnt.addonNoTmpl++; return false; }
+    Src& s = it->second;
+    if (s.idle) { st.cnt.addonIdle++; return false; }
+    T18Dense& h = s.hist;
+    if (h.heavy != 0) { st.cnt.addonHeavy++; return false; }
+    if ((int32_t)(tick - h.s[1].tick) <= 0) { st.cnt.addonOld++; return false; }
+    T18Sample smp = h.s[1];                                      // the other bodies as the newest sample had them
+    smp.tick = tick; smp.gap = (uint16_t)(gap < 1 ? 1 : gap > 720 ? 720 : gap);
+    for (int c = 0; c < 4; c++) smp.bodies[h.heavy].rot[c] = rot[c];
+    for (int c = 0; c < 3; c++) smp.bodies[h.heavy].pos[c] = pos[c];
+    h.s[0] = h.s[1]; h.s[1] = smp; h.n = 2;                      // the first addon sample pairs with the newest native one
+    memcpy(h.tmpl.data() + 12, rot, 16);                         // template heavy body = the addon's pose
+    memcpy(h.tmpl.data() + 28, pos, 24);
+    s.addonTick = tick;
+    st.cnt.addonSamples++;
+    return true;
 }
 
 // Drops idle pairs and sources once a minute, so the maps do not grow on a server with vehicle / player churn.
