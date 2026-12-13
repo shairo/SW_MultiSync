@@ -231,7 +231,7 @@ inline bool verify(State& a, Veh& h, uint32_t V, uint32_t T, const double P[3], 
         int top = 0; for (int o = 1; o < kQuatOrders; o++) if (a.quatHits[o] > a.quatHits[top]) top = o;
         a.quatOrder = top;
         a.matched.insert(V); h.streak = 0; h.bad = false;
-        if (step >= kMinStep) a.matchedMoving.insert(V);
+        if (step >= 2 * kOkDist) a.matchedMoving.insert(V);   // a K one tick off would be >= 2 x kOkDist away
     } else if (d > kBadDist || bestDot < kBadDot) {
         a.matchBad++;
         if (++h.streak >= kBadStreak) h.bad = true;
