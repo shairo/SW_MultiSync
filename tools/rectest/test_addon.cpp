@@ -1,0 +1,369 @@
+// test_addon — the WebMap addon source (src/hook/addon.h) feeding relay18, replayed on a capture (offline, no game).
+//
+//   1. read the capture three times: count the usable (X in 1..720) msgType 18 entries sent per peer; collect the
+//      heavy-body poses of the NEAR peer (the one with the most entries at X <= 5); replay.
+//   2. synthesise the addon: for every vehicle of the near peer, a sample every 3 world ticks (tc = world - K), taken
+//      from the near peer's own poses (linear interpolation). Batches are delivered at tc + K + delay (delay 0 mostly, 1..3
+//      sometimes; fl = 1 when delayed; arrivals never reordered). Batches go to addon::on_batch as the IPC JSON line.
+//   3. replay the capture's sent frames in order. Before a frame, the batches that have arrived are delivered (nowTick =
+//      arrival). The NEAR peer's frames are shown to neither relay18 nor addon::on_t18 (nobody near). Far peers:
+//      addon::on_t18 + relay18::on_ch2 for ch2 msgType 18, relay18::apply_type8 for type-8.
+//
+// Checks: K found and equal to the injected K; trusted; entries added from addon-fed sources; walk / prefix / rewrite
+// violations of the edited frames (must be 0). Position error of the added entries against the near peer's poses (a
+// measure of the extrapolation, not of the matching: the addon is built from those same poses, so matching agrees by
+// construction; see docs/progress/webmap-vpos.md section 6).
+//
+// Usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt]
+//   --fl1     : every batch fl = 1 (no arrival estimate: K must come from the matching alone)
+//   --corrupt : the synthetic addon positions are moved 20 m in x: the matching must refuse (trusted stays false, nothing fed)
+// Build: cl /std:c++17 /O2 /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /Fe:build\test_addon.exe /Fo:build\ tools\rectest\test_addon.cpp
+// Exit code: 0 = all checks pass, 2 = a check fails (printed), 1 = usage / I/O error.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <cmath>
+#include <string>
+#include <vector>
+#include <map>
+#include <set>
+#include <algorithm>
+#include "../../src/hook/addon.h"
+
+namespace {
+
+int g_fail = 0;
+void fail(const char* what) { g_fail++; printf("  FAIL: %s\n", what); }
+
+struct Event { uint8_t dir = 0; uint64_t sid = 0; int32_t ch = 0; uint32_t orig = 0, stored = 0; std::vector<uint8_t> buf; };
+bool read_event(FILE* f, Event& e) {
+    uint64_t seq, tms; int32_t flags;
+    if (fread(&e.dir, 1, 1, f) != 1) return false;
+    if (fread(&seq, 8, 1, f) != 1 || fread(&tms, 8, 1, f) != 1 || fread(&e.sid, 8, 1, f) != 1 || fread(&e.ch, 4, 1, f) != 1 ||
+        fread(&flags, 4, 1, f) != 1 || fread(&e.orig, 4, 1, f) != 1 || fread(&e.stored, 4, 1, f) != 1) return false;
+    e.buf.resize(e.stored);
+    if (e.stored && fread(e.buf.data(), 1, e.stored, f) != e.stored) return false;
+    return true;
+}
+// Sent, complete, fully stored frame: the tick and the kind (1 = ch2 msgType 18, 2 = type-8). 0 = other.
+int frame_kind(const Event& e) {
+    if (e.dir != 0 || e.stored != e.orig || e.stored < 28) return 0;
+    const uint8_t* b = e.buf.data(); int s = (int)e.stored;
+    if (rec::U32(b, s, 0) != 0 || rec::U32(b, s, 4) != e.stored - 8) return 0;
+    if (e.ch == 2 && e.stored - 8 >= 24 && rec::U32(b, s, 12) == 18) return 1;
+    if (e.ch == 0 && e.stored - 8 >= 20 && rec::U32(b, s, 12) == 8) return 2;
+    return 0;
+}
+
+struct NatRec { uint32_t tick; double pos[3]; float rot[4]; };
+
+// Heavy-body pose of a native entry of `body` (the msgType 18 body after the 8-byte transport header).
+void heavy_pose(const uint8_t* body, const rec::Entry18& e, double pos[3], float rot[4]) {
+    int o = rec::t18_body_off(e, e.heavy);
+    memcpy(rot, body + o, 16); memcpy(pos, body + o + 16, 24);
+}
+
+// Linear interpolation of a vehicle's native poses at world tick W (quaternion: normalised lerp, sign-aligned).
+bool interp_nat(const std::vector<NatRec>& v, uint32_t W, double pos[3], float rot[4]) {
+    auto hi = std::lower_bound(v.begin(), v.end(), W, [](const NatRec& r, uint32_t t) { return r.tick < t; });
+    if (hi == v.end()) return false;
+    if (hi->tick == W) { memcpy(pos, hi->pos, 24); memcpy(rot, hi->rot, 16); return true; }
+    if (hi == v.begin()) return false;
+    const NatRec& lo = *(hi - 1);
+    uint32_t gap = hi->tick - lo.tick;
+    if (gap == 0 || gap > 10) return false;
+    double f = (double)(W - lo.tick) / gap;
+    for (int c = 0; c < 3; c++) pos[c] = lo.pos[c] + (hi->pos[c] - lo.pos[c]) * f;
+    double dot = 0; for (int c = 0; c < 4; c++) dot += lo.rot[c] * hi->rot[c];
+    double sg = dot < 0 ? -1.0 : 1.0, q[4], n2 = 0;
+    for (int c = 0; c < 4; c++) { q[c] = lo.rot[c] + (sg * hi->rot[c] - lo.rot[c]) * f; n2 += q[c] * q[c]; }
+    double n = std::sqrt(n2); if (n < 1e-9) return false;
+    for (int c = 0; c < 4; c++) rot[c] = (float)(q[c] / n);
+    return true;
+}
+
+relay18::Params base_params() {   // as the DLL's r18_params() with the Cfg defaults
+    relay18::Params p; p.enabled = true; p.lag = 5; p.lagAuto = true; p.relayMinGap = 10; p.srcRatio = 0.5;
+    p.maxPerSend = 24; p.budgetWindow = 60; p.capKbpsPerPeer = 2000;
+    return p;
+}
+
+struct Batch { uint32_t tc; uint32_t arrival; bool fl; };
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt]\n"); return 1; }
+    uint32_t K = 12345; bool fl1 = false, corrupt = false;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--fl1")) fl1 = true;
+        else if (!strcmp(argv[i], "--corrupt")) corrupt = true;
+        else if (!strcmp(argv[i], "--K") && i + 1 < argc) { K = (uint32_t)strtoul(argv[++i], nullptr, 10); }
+    }
+
+    // ---- pass 1: usable entries sent per peer, and the near peer (most entries at X <= 5) ----
+    std::map<uint64_t, uint64_t> near5, all;
+    uint64_t events = 0;
+    {
+        FILE* f = fopen(argv[1], "rb");
+        if (!f) { printf("cannot open %s\n", argv[1]); return 1; }
+        char hdr[7] = {0}; if (fread(hdr, 1, 6, f) != 6 || hdr[0] != 'S' || hdr[5] != 0x02) { printf("not SWCAP v2\n"); fclose(f); return 1; }
+        Event e;
+        std::vector<rec::Entry18> es(relay18::kMaxFrameEnt);
+        while (read_event(f, e)) {
+            events++;
+            if (frame_kind(e) != 1) continue;
+            rec::Walk18 w = rec::walk18(e.buf.data() + 8, (int)e.stored - 8, es.data(), relay18::kMaxFrameEnt);
+            if (!w.full || w.entries > relay18::kMaxFrameEnt) continue;
+            for (int i = 0; i < w.entries; i++) {
+                if (!relay18::usable_sample(es[i])) continue;
+                all[e.sid]++;
+                if (es[i].gap <= 5) near5[e.sid]++;
+            }
+        }
+        fclose(f);
+    }
+    uint64_t nearSid = 0, best = 0;
+    for (auto& kv : near5) if (kv.second > best) { best = kv.second; nearSid = kv.first; }
+    if (!nearSid) { printf("no peer receives a vehicle at X <= 5 in this capture\n"); return 1; }
+    printf("capture %s: events %llu\n", argv[1], (unsigned long long)events);
+    printf("  peers (usable entries, entries at X <= 5):");
+    for (auto& kv : all) printf(" %llu:(%llu,%llu)", (unsigned long long)kv.first, (unsigned long long)kv.second, (unsigned long long)near5[kv.first]);
+    printf("\n  near peer %llu (%llu entries at X <= 5): its frames are shown to neither relay18 nor addon::on_t18\n",
+           (unsigned long long)nearSid, (unsigned long long)best);
+
+    // ---- pass 2: the near peer's heavy poses, per vehicle ----
+    std::map<uint32_t, std::vector<NatRec>> nat;
+    uint32_t nearMin = UINT32_MAX, nearMax = 0;
+    {
+        FILE* f = fopen(argv[1], "rb");
+        char hdr[7] = {0}; fread(hdr, 1, 6, f);
+        Event e;
+        std::vector<rec::Entry18> es(relay18::kMaxFrameEnt);
+        while (read_event(f, e)) {
+            if (e.sid != nearSid || frame_kind(e) != 1) continue;
+            rec::Walk18 w = rec::walk18(e.buf.data() + 8, (int)e.stored - 8, es.data(), relay18::kMaxFrameEnt);
+            if (!w.full || w.entries > relay18::kMaxFrameEnt) continue;
+            uint32_t ft = rec::U32(e.buf.data(), (int)e.stored, 16);
+            for (int i = 0; i < w.entries; i++) {
+                if (!relay18::usable_sample(es[i])) continue;
+                NatRec r; r.tick = ft; heavy_pose(e.buf.data() + 8, es[i], r.pos, r.rot);
+                nat[es[i].vehicleId].push_back(r);
+                nearMin = std::min(nearMin, ft); nearMax = std::max(nearMax, ft);
+            }
+        }
+        fclose(f);
+    }
+    for (auto& kv : nat) {
+        auto& v = kv.second;
+        std::stable_sort(v.begin(), v.end(), [](const NatRec& a, const NatRec& b) { return a.tick < b.tick; });
+        v.erase(std::unique(v.begin(), v.end(), [](const NatRec& a, const NatRec& b) { return a.tick == b.tick; }), v.end());
+    }
+    printf("  near peer: %zu vehicles, world ticks %u..%u\n", nat.size(), nearMin, nearMax);
+    if (nat.empty() || nearMax < K + 30) { printf("not enough near-peer data for K = %u\n", K); return 1; }
+
+    // ---- the batch schedule: tc = world - K every 3 ticks; delivery delay mostly 0 ----
+    std::vector<Batch> batches;
+    {
+        uint64_t rng = 88172645463325252ULL;
+        auto rnd = [&]() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+        uint32_t wStart = std::max<uint32_t>(nearMin, K);
+        uint32_t tc0 = ((wStart - K) + 2) / 3 * 3;
+        uint32_t prevArr = 0;
+        int delayed = 0;
+        for (uint32_t tc = tc0; (uint64_t)tc + K <= nearMax; tc += 3) {
+            uint64_t r = rnd() % 100;
+            uint32_t delay = r < 70 ? 0u : (uint32_t)(1 + rnd() % 3);
+            if (delay) delayed++;
+            uint32_t arr = std::max<uint32_t>(prevArr, tc + K + delay);   // no reordering of the batches
+            prevArr = arr;
+            batches.push_back(Batch{ tc, arr, fl1 ? true : delay != 0 });
+        }
+        printf("  addon batches: %zu (every 3 ticks, %d delayed 1..3 ticks, fl = %s)\n", batches.size(), delayed,
+               fl1 ? "1 for all (--fl1)" : "1 when delayed");
+    }
+
+    // The IPC line of one batch, from the near peer's poses at world tick tc + K.
+    auto build_line = [&](const Batch& b) {
+        uint32_t W = b.tc + K;
+        std::string s = "{\"cmd\":\"addon.poses\",\"ep\":1,\"tc\":" + std::to_string(b.tc) + ",\"fl\":" + (b.fl ? "1" : "0") + ",\"data\":[";
+        bool first = true;
+        for (auto& kv : nat) {
+            double pos[3]; float rot[4];
+            if (!interp_nat(kv.second, W, pos, rot)) continue;
+            if (corrupt) pos[0] += 20.0;
+            char buf[320];
+            snprintf(buf, sizeof buf, "%s[%u,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g]", first ? "" : ",", kv.first,
+                     pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3]);
+            s += buf; first = false;
+        }
+        s += "]}";
+        return s;
+    };
+
+    // ---- relay18 + addon state ----
+    relay18::Params p = base_params();
+    relay18::State r;
+    addon::State a;
+    config::Cfg cfg;                                              // defaults: addonPoses 1, addonMissile 1, others 0
+    uint64_t batchesOut = 0, recordsOut = 0, fedOut = 0, badOut = 0;
+    bool knownSeen = false, trustSeen = false; uint32_t knownAt = 0, trustAt = 0; std::string knownSrc;
+    auto deliver = [&](const Batch& b) {
+        std::string line = build_line(b);
+        int fed = 0;
+        int n = addon::on_batch(a, r, p, cfg, line.c_str(), b.arrival, fed);
+        batchesOut++;
+        if (n < 0) badOut++; else recordsOut += (uint64_t)n;
+        fedOut += (uint64_t)fed;
+        if (a.kKnown && !knownSeen) { knownSeen = true; knownAt = b.arrival; knownSrc = addon::source_name(a); }
+        if (addon::trusted(a) && !trustSeen) { trustSeen = true; trustAt = b.arrival; }
+    };
+
+    // ---- pass 3: replay ----
+    struct Stat { uint64_t adds = 0, addonAdds = 0, stops = 0, snaps = 0; std::set<uint32_t> addonVids; };
+    Stat stat;
+    uint64_t t8Edited = 0, prefBad = 0, msgBad = 0, xBad = 0, rewriteBad = 0, rewriteEdited = 0, entBytesBad = 0;
+    double errSum = 0, errMax = 0; uint64_t errN = 0, errOver1 = 0; uint32_t errVid = 0, errTick = 0;
+    uint64_t far2 = 0;                                            // ch2 frames of far peers
+    size_t bi = 0;
+    auto flush = [&](uint32_t upto) { while (bi < batches.size() && batches[bi].arrival <= upto) deliver(batches[bi++]); };
+    {
+        FILE* f = fopen(argv[1], "rb");
+        char hdr[7] = {0}; fread(hdr, 1, 6, f);
+        Event e;
+        std::vector<rec::Entry18> es(relay18::kMaxFrameEnt);
+        while (read_event(f, e)) {
+            int kind = frame_kind(e);
+            if (!kind) continue;
+            uint32_t ftick = rec::U32(e.buf.data(), (int)e.stored, 16);
+            flush(ftick);                                          // the batches that arrived by now
+            if (e.sid == nearSid) continue;                        // nobody near: the near peer's frames are not shown
+            const uint8_t* buf = e.buf.data(); uint32_t stored = e.stored;
+            if (kind == 1) {
+                rec::Walk18 w = rec::walk18(buf + 8, (int)stored - 8, es.data(), relay18::kMaxFrameEnt);
+                if (!w.full || w.entries > relay18::kMaxFrameEnt) continue;
+                far2++;
+                addon::on_t18(a, ftick, buf + 8, (int)stored - 8, es.data(), w.entries);
+                uint32_t nc = 0; uint8_t* c = relay18::on_ch2(r, p, e.sid, buf, stored, es.data(), w.entries, nc);
+                if (c) {
+                    rewriteEdited++;
+                    std::vector<rec::Entry18> ed(relay18::kMaxFrameEnt);
+                    rec::Walk18 we = rec::walk18(c + 8, (int)nc - 8, ed.data(), relay18::kMaxFrameEnt);
+                    bool good = we.full && we.entries == w.entries && nc == stored;
+                    for (int i = 0; i < w.entries && good; i++) {
+                        if (ed[i].off != es[i].off || ed[i].len != es[i].len) good = false;
+                        if (ed[i].gap != es[i].gap && !relay18::is_active(r, e.sid, es[i].vehicleId)) good = false;
+                        for (int k = es[i].off; k < es[i].off + es[i].len && good; k++) {
+                            bool inX = (k == es[i].off + 5 || k == es[i].off + 6);
+                            if (!inX && buf[8 + k] != c[8 + k]) good = false;
+                        }
+                    }
+                    if (!good) rewriteBad++;
+                    free(c);
+                }
+                continue;
+            }
+            // kind 2: type-8 frame of a far peer
+            if (!(p.enabled || relay18::peer_active(r, e.sid))) continue;
+            uint32_t tick = ftick;
+            std::vector<relay18::Added> log; uint32_t nc = 0;
+            uint8_t* c = relay18::apply_type8(r, p, e.sid, tick, buf, stored, nc, &log);
+            if (!c) continue;
+            t8Edited++;
+            bool prefOk = nc > stored && rec::U32(c, (int)nc, 0) == 0 && rec::U32(c, (int)nc, 4) == nc - 8 &&
+                          rec::U32(c, (int)nc, 8) == rec::U32(buf, (int)stored, 8) + 1 &&
+                          memcmp(c + 12, buf + 12, stored - 12) == 0;
+            if (!prefOk) prefBad++;
+            std::vector<uint8_t> chk(4 + (nc - stored)); uint32_t one = 1; memcpy(chk.data(), &one, 4);
+            memcpy(chk.data() + 4, c + stored, nc - stored);
+            std::vector<rec::Entry18> me(64);
+            rec::Walk18 wm = rec::walk18(chk.data(), (int)chk.size(), me.data(), 64);
+            bool msgOk = wm.full && wm.entries == (int)log.size() && rec::U32(chk.data(), (int)chk.size(), 4) == 18 &&
+                         rec::U32(chk.data(), (int)chk.size(), 8) == tick && rec::U32(chk.data(), (int)chk.size(), 16) == tick;
+            if (!msgOk) msgBad++;
+            if ((nc - stored) > relay18::kMaxAppendBytes) entBytesBad++;
+            for (size_t i = 0; i < log.size(); i++) {
+                const relay18::Added& ad = log[i];
+                stat.adds++;
+                if (ad.stop) stat.stops++; else if (ad.snap) stat.snaps++;
+                if (i < (size_t)wm.entries && (me[i].flag != ad.flag || me[i].gap != ad.x)) xBad++;
+                auto sit = r.srcs.find(ad.vid);
+                bool fed = sit != r.srcs.end() && sit->second.addonFed(tick);
+                if (!fed || i >= (size_t)wm.entries) continue;
+                stat.addonAdds++; stat.addonVids.insert(ad.vid);
+                // position of the added entry (heavy body) against the near peer's own pose at the same world tick
+                int o = rec::t18_body_off(me[i], me[i].heavy);
+                double pp[3]; memcpy(pp, chk.data() + o + 16, 24);
+                double tp[3]; float tr[4];
+                auto nit = nat.find(ad.vid);
+                if (nit != nat.end() && interp_nat(nit->second, tick, tp, tr)) {
+                    double dx = pp[0] - tp[0], dy = pp[1] - tp[1], dz = pp[2] - tp[2];
+                    double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    errSum += d; errN++;
+                    if (d > errMax) { errMax = d; errVid = ad.vid; errTick = tick; }
+                    if (d > 1.0) errOver1++;
+                }
+            }
+            free(c);
+        }
+        fclose(f);
+    }
+    // everything that arrived after the last frame still counts for K / trust
+    flush(UINT32_MAX);
+
+    // ---- report ----
+    printf("  batches delivered %llu (records %llu, handed to relay18 %llu, malformed %llu)\n",
+           (unsigned long long)batchesOut, (unsigned long long)recordsOut, (unsigned long long)fedOut, (unsigned long long)badOut);
+    printf("  K: injected %u; offsetKnown %d, offset %lld (%s), source %s, first known at batch arrival %u (world %u)\n",
+           K, a.kKnown ? 1 : 0, (long long)a.k, (a.kKnown && a.k == (int64_t)K) ? "equal" : "DIFFERENT",
+           addon::source_name(a), knownSeen ? knownAt : 0, knownSeen ? knownAt : 0);
+    printf("  trusted: %s (vehicles matched %zu)\n", addon::trusted(a) ? "yes" : "no", a.matched.size());
+    if (trustSeen) printf("    trusted from batch arrival (world tick) %u\n", trustAt);
+    printf("  verification: ok %llu, bad %llu, band %llu; quatOrder %d, quatHits [%llu %llu %llu %llu]\n",
+           (unsigned long long)a.matchOk, (unsigned long long)a.matchBad, (unsigned long long)a.matchBand, a.quatOrder,
+           (unsigned long long)a.quatHits[0], (unsigned long long)a.quatHits[1], (unsigned long long)a.quatHits[2], (unsigned long long)a.quatHits[3]);
+    {
+        json::JsonW w; w.obj(); addon::write_status(w, a, r.cnt); w.end();
+        printf("  status.addon: %s\n", w.out.c_str());
+    }
+    printf("  far peers: ch2 frames %llu, type-8 frames with an appended message %llu\n",
+           (unsigned long long)far2, (unsigned long long)t8Edited);
+    printf("  entries added %llu (stops %llu, starts %llu), from addon-fed sources %llu (vehicles %zu)\n",
+           (unsigned long long)stat.adds, (unsigned long long)stat.stops, (unsigned long long)stat.snaps,
+           (unsigned long long)stat.addonAdds, stat.addonVids.size());
+    if (errN)
+        printf("  position error of addon-fed entries vs the near peer's poses at the same tick: mean %.3f m, max %.3f m at vehicle %u tick %u, above 1 m: %llu (n %llu)\n",
+               errSum / (double)errN, errMax, errVid, errTick, (unsigned long long)errOver1, (unsigned long long)errN);
+    else printf("  position error: no addon-fed entry to compare\n");
+    if (errN && errMax > 3.0 && nat.count(errVid)) {   // the worst entry against the near peer's own native samples around it
+        for (const NatRec& q : nat[errVid]) if (q.tick + 15 >= errTick && q.tick <= errTick + 15)
+            printf("    near native vehicle %u tick %u pos (%.2f %.2f %.2f)\n", errVid, q.tick, q.pos[0], q.pos[1], q.pos[2]);
+    }
+    printf("  relay18 pairs started %llu, stopped %llu, snaps %llu/%llu, refused appends %llu, rollbacks %llu\n",
+           (unsigned long long)r.cnt.pairsStarted, (unsigned long long)r.cnt.pairsStopped, (unsigned long long)r.cnt.snapsStart,
+           (unsigned long long)r.cnt.snapsStop, (unsigned long long)r.cnt.refusedAppends, (unsigned long long)r.cnt.rollbacks);
+    printf("  checks: appended frames not walking %llu, prefix changed %llu, entry X/flag as logged %llu, edited ch2 frames %llu (bad %llu), oversize %llu\n",
+           (unsigned long long)msgBad, (unsigned long long)prefBad, (unsigned long long)xBad,
+           (unsigned long long)rewriteEdited, (unsigned long long)rewriteBad, (unsigned long long)entBytesBad);
+
+    // ---- verdict ----
+    if (msgBad) fail("appended frames do not walk / tick mismatch");
+    if (prefBad) fail("appended frame prefix changed");
+    if (xBad) fail("added entry X / flag not as logged");
+    if (rewriteBad) fail("ch2 rewrite changed more than the X of an active pair");
+    if (entBytesBad) fail("appended bytes above the cap");
+    if (corrupt) {
+        if (addon::trusted(a)) fail("corrupt addon was trusted (matching does not refuse)");
+        if (stat.addonAdds) fail("corrupt addon still fed entries");
+    } else {
+        if (!a.kKnown || a.k != (int64_t)K) fail("K not found / not equal to the injected K");
+        if (!addon::trusted(a)) fail("addon not trusted");
+        if (!stat.addonAdds) fail("no entry added from an addon-fed source");
+    }
+    if (g_fail) { printf("RESULT: FAIL (%d checks)\n", g_fail); return 2; }
+    printf(corrupt ? "RESULT: ok (negative control: the corrupt addon is refused)\n" : "RESULT: ok\n");
+    return 0;
+}
