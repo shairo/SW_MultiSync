@@ -25,6 +25,7 @@
 #include "tiles.h"
 #include "t18dbg.h"
 #include "relay18.h"
+#include "addon.h"
 #include "ipc.h"
 
 // Base directory = the folder swhook.dll lives in (resolved at load from the DLL's own path), so the
@@ -246,6 +247,7 @@ static std::map<uint64_t, T18Dbg> g_t18dbg;                   // under g_cs
 static std::map<uint64_t, T18Dense> g_t18dense;               // under g_cs; dense samples of the armed vehicle, per peer
 static std::map<uint64_t, std::vector<std::string>> g_say;     // under g_cs; IPC `say`: chat lines waiting for an empty heartbeat
 static relay18::State g_r18;                                  // under g_cs; msgType 18 relay (config relay18)
+static addon::State g_addon;                                  // under g_cs; WebMap addon poses (IPC addon.poses) as a relay18 source
 // relay18 parameters from the live config (under g_cs). Switched with `relay` (the 0x81 relay does nothing on game
 // v1.15.28+, so one switch serves both). Off still observes the streams (cheap, no bytes change).
 static relay18::Params r18_params() {
@@ -421,6 +423,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
             bool dense = false;
             for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
             vehs::on_t18(sid, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);
+            addon::on_t18(g_addon, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);   // K / trust (addon.h)
             r18ch2 = relay18::on_ch2(g_r18, r18_params(), sid, b, cub, r18es, rw.entries, r18ch2cub, !dense);
         }
     }
@@ -764,6 +767,7 @@ static void write_status(json::JsonW& w) {
         .kv("noPrediction", g_r18.cnt.noPrediction).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
         .kv("idleResets", g_r18.cnt.idleResets).kv("removed", g_r18.cnt.removed).kv("nativeEntries", g_r18.cnt.nativeEntries)
         .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNoData", g_r18.cnt.stopWhy[2]).kv("stopIdle", g_r18.cnt.stopWhy[3]).end();
+    addon::write_status(w, g_addon, g_r18.cnt);
     w.kv("seq", g_seq).kv("marks", g_markCount);
 }
 static void write_peers(json::JsonW& w) {
@@ -908,6 +912,14 @@ static std::string ipc_handle(const std::string& line) {
         int n = load_relay_config();
         w.kvb("ok", n >= 0).kv("keys", n); write_config(w);
         if (n < 0) w.kv("error", "swhook.ini not found");
+    } else if (cmd == "addon.poses") {                          // WebMap addon batch (addon.h); the reply is the batch's own numbers
+        int fed = 0;
+        int n = addon::on_batch(g_addon, g_r18, r18_params(), config::g_cfg, line.c_str(), g_worldTick, fed);
+        if (n < 0) w.kvb("ok", false).kv("error", "need tc and data");
+        else w.kvb("ok", true).kv("records", n).kv("fed", fed).kvb("offsetKnown", g_addon.kKnown).kv("offset", (int64_t)g_addon.k);
+    } else if (cmd == "addon.kinds") {                          // {"Missile":[ids],"Ship":[ids],...}: replaces the whole list
+        int n = addon::on_kinds(g_addon, line.c_str());
+        w.kvb("ok", true).kv("ids", n);
     } else if (cmd == "debug.hold" || cmd == "debug.release") {
         uint64_t sid = 0; double ms = 5000;
         if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }

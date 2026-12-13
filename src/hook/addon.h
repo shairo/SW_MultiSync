@@ -1,0 +1,405 @@
+// addon.h — the WebMap addon's vehicle poses (IPC addon.poses) as a relay18 source for far vehicles (0.3.0_dev).
+//
+// The addon (script.lua) reads server.getVehiclePos for every vehicle every 3 ticks and sends [id, x, y, z, qx, qy, qz, qw]
+// with its own counter tc (and ep = the addon generation, fl = 0 when nothing was queued in Stormworks). The world tick is
+// tc + K. K comes from two estimators (arrival: the newest world tick minus tc, from fl == 0 batches; matched: a native
+// heavy-body pose of the msgType 18 stream against the addon track). Once K is known, the matching of native poses against
+// the track decides trust: 3 different vehicles that agree. Per vehicle, 3 disagreeing native poses in a row switch its
+// addon feed off. Design: docs/progress/webmap-vpos.md (sections 1 to 3).
+//
+// Holds no globals: the DLL keeps one State (under its g_cs), the test drives the same code. The relay18 State and Params
+// are passed in for the feed (observe_addon). Nothing here sends bytes.
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <cstdlib>
+#include <cstddef>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+#include <algorithm>
+#include "../common/json.h"
+#include "config.h"
+#include "rec.h"
+#include "relay18.h"
+
+namespace addon {
+
+constexpr int    kRing        = 24;     // addon samples kept per vehicle (≈ 72 ticks at 3)
+constexpr double kMatchDist   = 0.3;    // K vote: a native heavy pose matches the addon track within this (m)
+constexpr double kMinStep     = 0.5;    // K vote: only vehicles moving at least this per tick can tell ticks apart (m)
+constexpr int    kVoteRing    = 16;     // recent votes considered
+constexpr int    kVotesNeeded = 4;      // agreeing votes needed to adopt / change K
+constexpr int    kArrRing     = 64;     // fl == 0 arrivals kept
+constexpr int    kArrMin      = 8;      // arrivals needed before the arrival offset is used
+constexpr int    kPendingMax  = 64, kPendingTries = 4;   // native poses waiting for addon coverage
+constexpr int    kDiagRing    = 64;     // verification results kept for the diagnostics
+constexpr double kOkDist      = 0.5;    // verification: match when the poses are within this (m) ...
+constexpr double kOkDot       = 0.98;   // ... and some quaternion ordering has |dot| at least this
+constexpr double kBadDist     = 2.0;    // verification: mismatch when farther than this (m) ...
+constexpr double kBadDot      = 0.9;    // ... or every ordering has |dot| below this
+constexpr int    kTrustVehicles = 3;    // distinct vehicles that must match before the addon is trusted
+constexpr int    kBadStreak   = 3;      // consecutive mismatches that switch one vehicle's addon feed off
+constexpr int    kGapFirst    = 3;      // addon spacing of a vehicle's first sample (ticks)
+constexpr int    kGapMax      = 30;     // addon spacing clamp (ticks)
+constexpr int64_t kTrackGap   = 6;      // addon samples further apart than this do not bracket a track
+constexpr int    kQuatOrders  = 4;      // quaternion orderings tried (see order_quat)
+
+// Kinds (IPC addon.kinds, MapViewer vehicle_kinds). Vehicles in no list are Other.
+enum Kind : uint8_t { kKindOther = 0, kKindMissile, kKindShip, kKindTank, kKindSub, kKindAir, kKindCount };
+inline const char* const kKindNames[kKindCount] = { "Other", "Missile", "Ship", "Tank", "SubMarine", "AirCraft" };
+
+struct Sample { uint32_t tc; double pos[3]; float q[4]; };     // q as sent: qx, qy, qz, qw
+struct Veh {
+    Sample s[kRing]; int n = 0, head = 0;                         // ring: head = next write slot
+    bool hasLast = false; uint32_t lastTick = 0;                   // one evaluation per (vehicle, world tick)
+    int streak = 0; bool bad = false;                              // consecutive mismatches / addon feed switched off
+};
+struct Pend { uint32_t V, T; double pos[3]; float rot[4]; bool vote; int tries; };   // vote: K vote; else: verification
+struct Diag { double d; double dot[kQuatOrders]; };
+
+struct State {
+    // ---- offset ----
+    bool kKnown = false; int64_t k = 0; int src = 0;               // src: 0 none, 1 arrival, 2 matched, 3 matched over a disagreeing arrival
+    bool kMatchKnown = false; int64_t kMatch = 0;
+    bool kArrKnown = false; int64_t kArr = 0;
+    int64_t votes[kVoteRing] = {}; int nVotes = 0, voteHead = 0;
+    int64_t arr[kArrRing] = {}; int nArr = 0, arrHead = 0;
+    // ---- addon generation / batch order ----
+    bool anyEp = false; double lastEp = 0;
+    bool anyTc = false; uint32_t lastTc = 0;
+    // ---- vehicles ----
+    std::unordered_map<uint32_t, Veh> veh;
+    std::unordered_set<uint32_t> matched;                          // vehicles that matched under the current K
+    std::unordered_map<uint32_t, uint8_t> kindOf; bool kindsKnown = false;
+    // ---- verification ----
+    uint64_t matchOk = 0, matchBad = 0, matchBand = 0;
+    uint64_t quatHits[kQuatOrders] = {};                           // ordering that matched (argmax |dot|, on a match)
+    int quatOrder = 0;                                             // the ordering used for the feed (argmax quatHits, ties low)
+    Diag diag[kDiagRing] = {}; int nDiag = 0, diagHead = 0;
+    std::vector<Pend> pending;
+    // ---- counters ----
+    uint64_t batches = 0, samples = 0, fed = 0, bad = 0, ignored = 0, staleBatches = 0, epChanges = 0, resets = 0;
+    uint64_t arrSamples = 0, arrSkipped = 0, voteCount = 0, kindUpdates = 0, kindSkipped = 0;
+};
+
+inline bool trusted(const State& a) { return a.kKnown && a.matched.size() >= (size_t)kTrustVehicles; }
+inline const char* source_name(const State& a) {
+    switch (a.src) { case 1: return "arrival"; case 2: return "matched"; case 3: return "matched-override"; }
+    return "none";
+}
+
+// ---- offset ----
+inline void choose_offset(State& a) {
+    bool wasKnown = a.kKnown; int64_t was = a.k;
+    if (a.kMatchKnown) {
+        a.k = a.kMatch; a.kKnown = true;
+        a.src = (a.kArrKnown && a.kArr != a.kMatch) ? 3 : 2;
+    } else if (a.kArrKnown) {
+        a.k = a.kArr; a.kKnown = true; a.src = 1;
+    } else {
+        a.k = 0; a.kKnown = false; a.src = 0;
+    }
+    if (a.kKnown != wasKnown || a.k != was) a.matched.clear();   // trust is per offset: a new K starts over
+}
+inline bool arrival_mode(const State& a, int64_t& mode, int& support) {
+    mode = 0; support = 0;
+    for (int i = 0; i < a.nArr; i++) {
+        int c = 0; for (int j = 0; j < a.nArr; j++) if (a.arr[j] == a.arr[i]) c++;
+        if (c > support) { support = c; mode = a.arr[i]; }
+    }
+    return a.nArr > 0;
+}
+inline void add_arrival(State& a, int64_t k) {
+    a.arr[a.arrHead] = k; a.arrHead = (a.arrHead + 1) % kArrRing;
+    if (a.nArr < kArrRing) a.nArr++;
+    a.arrSamples++;
+    int64_t mode; int support;
+    arrival_mode(a, mode, support);
+    // a clear majority (80 %) of at least kArrMin fl == 0 arrivals
+    if (support >= kArrMin && support * 5 >= a.nArr * 4) { a.kArr = mode; a.kArrKnown = true; }
+    choose_offset(a);
+}
+inline void add_vote(State& a, int64_t k) {
+    a.votes[a.voteHead] = k; a.voteHead = (a.voteHead + 1) % kVoteRing;
+    if (a.nVotes < kVoteRing) a.nVotes++;
+    a.voteCount++;
+    // mode of the recent votes; adopt it when it has enough support
+    int64_t best = 0; int bestN = 0;
+    for (int i = 0; i < a.nVotes; i++) {
+        int c = 0; for (int j = 0; j < a.nVotes; j++) if (a.votes[j] == a.votes[i]) c++;
+        if (c > bestN) { bestN = c; best = a.votes[i]; }
+    }
+    if (bestN >= kVotesNeeded && bestN * 2 > a.nVotes) { a.kMatch = best; a.kMatchKnown = true; }
+    choose_offset(a);
+}
+inline void reset_offset(State& a) {
+    a.kMatchKnown = false; a.kMatch = 0; a.nVotes = 0; a.voteHead = 0;
+    a.kArrKnown = false; a.kArr = 0; a.nArr = 0; a.arrHead = 0;
+    choose_offset(a);
+    a.veh.clear(); a.pending.clear(); a.matched.clear();
+    a.nDiag = 0; a.diagHead = 0;
+    a.resets++;
+}
+
+// ---- the addon track ----
+// Addon samples of the vehicle sorted by tc; the interpolated position at tc (linear between the two samples that bracket it,
+// at most kTrackGap apart) and the quaternion of the nearer sample. False when no pair brackets tc.
+inline bool track_at(const Veh& h, int64_t tc, double pos[3], float q[4]) {
+    Sample s[kRing]; int n = h.n;
+    for (int i = 0; i < n; i++) s[i] = h.s[i];
+    std::sort(s, s + n, [](const Sample& x, const Sample& y) { return x.tc < y.tc; });
+    for (int i = 0; i + 1 < n; i++) {
+        const Sample& x = s[i]; const Sample& y = s[i + 1];
+        int64_t gap = (int64_t)y.tc - (int64_t)x.tc;
+        if (gap <= 0 || gap > kTrackGap) continue;
+        if (tc < (int64_t)x.tc || tc > (int64_t)y.tc) continue;
+        double f = (double)(tc - (int64_t)x.tc) / (double)gap;
+        for (int c = 0; c < 3; c++) pos[c] = x.pos[c] + (y.pos[c] - x.pos[c]) * f;
+        const Sample& nr = (tc - (int64_t)x.tc <= (int64_t)y.tc - tc) ? x : y;
+        for (int c = 0; c < 4; c++) q[c] = nr.q[c];
+        return true;
+    }
+    return false;
+}
+
+// K vote (old try_vote, the heavy pose instead of body 0). The addon samples are linearly interpolated to every integer tc
+// between two consecutive samples; the tc where the track passes through P gives K = T - tc. Accepted only when that is
+// unambiguous. Returns true if decided (voted, or can never match), false to retry after more addon samples arrive.
+inline bool try_vote(State& a, const Veh& h, uint32_t T, const double P[3]) {
+    Sample s[kRing]; int n = h.n;
+    for (int i = 0; i < n; i++) s[i] = h.s[i];
+    std::sort(s, s + n, [](const Sample& x, const Sample& y) { return x.tc < y.tc; });
+    double d1 = 1e300, d2 = 1e300, step1 = 0; int64_t t1 = 0;
+    for (int i = 0; i + 1 < n; i++) {
+        const Sample& x = s[i]; const Sample& y = s[i + 1];
+        uint32_t gap = y.tc - x.tc;
+        if (gap == 0 || gap > (uint32_t)kTrackGap) continue;
+        double vx = (y.pos[0] - x.pos[0]) / gap, vy = (y.pos[1] - x.pos[1]) / gap, vz = (y.pos[2] - x.pos[2]) / gap;
+        double step = std::sqrt(vx * vx + vy * vy + vz * vz);
+        for (uint32_t k = (i == 0 ? 0u : 1u); k <= gap; k++) {      // shared endpoints counted once
+            double dx = x.pos[0] + vx * k - P[0], dy = x.pos[1] + vy * k - P[1], dz = x.pos[2] + vz * k - P[2];
+            double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (d < d1) { d2 = d1; d1 = d; t1 = (int64_t)x.tc + k; step1 = step; }
+            else if (d < d2) d2 = d;
+        }
+    }
+    if (d1 > kMatchDist) return false;                           // not covered (yet)
+    if (step1 < kMinStep || d2 < 2 * kMatchDist) return true;     // too slow to tell ticks apart
+    add_vote(a, (int64_t)T - t1);
+    return true;
+}
+
+// The addon quaternion (qx, qy, qz, qw as sent) in the native layout for ordering o:
+//   0: as sent (x, y, z, w)      1: w first (w, x, y, z)
+//   2: as sent with xyz negated  3: w first with xyz negated
+inline void order_quat(const float q[4], int o, float out[4]) {
+    switch (o) {
+    case 1:  out[0] = q[3]; out[1] = q[0];  out[2] = q[1];  out[3] = q[2];  break;
+    case 2:  out[0] = -q[0]; out[1] = -q[1]; out[2] = -q[2]; out[3] = q[3]; break;
+    case 3:  out[0] = q[3]; out[1] = -q[0]; out[2] = -q[1]; out[3] = -q[2]; break;
+    default: out[0] = q[0]; out[1] = q[1];  out[2] = q[2];  out[3] = q[3];  break;
+    }
+}
+
+// Compares one native heavy pose (world tick T, position P, quaternion rot in the native layout) with the addon track at
+// tc = T - K. False when no addon pair brackets T - K yet. Counts a match / mismatch / band and updates the vehicle's streak.
+inline bool verify(State& a, Veh& h, uint32_t V, uint32_t T, const double P[3], const float rot[4]) {
+    double tp[3]; float aq[4];
+    if (!track_at(h, (int64_t)T - a.k, tp, aq)) return false;
+    double dx = P[0] - tp[0], dy = P[1] - tp[1], dz = P[2] - tp[2];
+    double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+    double rn = std::sqrt((double)rot[0] * rot[0] + (double)rot[1] * rot[1] + (double)rot[2] * rot[2] + (double)rot[3] * rot[3]);
+    Diag& g = a.diag[a.diagHead]; a.diagHead = (a.diagHead + 1) % kDiagRing;
+    if (a.nDiag < kDiagRing) a.nDiag++;
+    g.d = d;
+    int best = 0; double bestDot = -1;
+    for (int o = 0; o < kQuatOrders; o++) {
+        float Q[4]; order_quat(aq, o, Q);
+        double qn = std::sqrt((double)Q[0] * Q[0] + (double)Q[1] * Q[1] + (double)Q[2] * Q[2] + (double)Q[3] * Q[3]);
+        double dot = 0; for (int c = 0; c < 4; c++) dot += (double)rot[c] * Q[c];
+        g.dot[o] = (rn > 0 && qn > 0) ? std::fabs(dot) / (rn * qn) : 0;
+        if (g.dot[o] > bestDot) { bestDot = g.dot[o]; best = o; }   // ties keep the lower ordering
+    }
+    if (d <= kOkDist && bestDot >= kOkDot) {
+        a.matchOk++; a.quatHits[best]++;
+        int top = 0; for (int o = 1; o < kQuatOrders; o++) if (a.quatHits[o] > a.quatHits[top]) top = o;
+        a.quatOrder = top;
+        a.matched.insert(V); h.streak = 0; h.bad = false;
+    } else if (d > kBadDist || bestDot < kBadDot) {
+        a.matchBad++;
+        if (++h.streak >= kBadStreak) h.bad = true;
+    } else {
+        a.matchBand++;                                             // neither: the streak is left as it was
+    }
+    return true;
+}
+
+inline void push_pending(State& a, uint32_t V, uint32_t T, const double P[3], const float rot[4], bool vote) {
+    if ((int)a.pending.size() >= kPendingMax) a.pending.erase(a.pending.begin());
+    Pend p{ V, T, { P[0], P[1], P[2] }, { rot[0], rot[1], rot[2], rot[3] }, vote, 0 };
+    a.pending.push_back(p);
+}
+
+// After an addon batch: retry the waiting native poses (K votes and verifications).
+inline void retry_pending(State& a) {
+    for (size_t i = 0; i < a.pending.size();) {
+        Pend& p = a.pending[i];
+        auto it = a.veh.find(p.V);
+        bool done;
+        if (it == a.veh.end() || ++p.tries > kPendingTries) done = true;
+        else if (p.vote) done = it->second.n >= 2 && try_vote(a, it->second, p.T, p.pos);
+        else done = a.kKnown && verify(a, it->second, p.V, p.T, p.pos, p.rot);
+        if (done) a.pending.erase(a.pending.begin() + static_cast<std::ptrdiff_t>(i)); else i++;
+    }
+}
+
+// Every fully walked ch2 msgType 18 frame (any peer; `tick` = the frame's tick). Only the usable entries (X in 1..720,
+// not idle) of vehicles with addon samples are evaluated, once per (vehicle, tick): the same entry goes to every peer.
+inline void on_t18(State& a, uint32_t tick, const uint8_t* body, int blen, const rec::Entry18* es, int n) {
+    for (int i = 0; i < n; i++) {
+        const rec::Entry18& e = es[i];
+        if (!(e.gap >= 1 && e.gap <= 720)) continue;
+        auto it = a.veh.find(e.vehicleId);
+        if (it == a.veh.end() || it->second.n == 0) continue;
+        Veh& h = it->second;
+        if (h.hasLast && h.lastTick == tick) continue;
+        int o = rec::t18_body_off(e, e.heavy);
+        if (o + 40 > blen) continue;
+        double P[3]; float rot[4];
+        memcpy(rot, body + o, 16); memcpy(P, body + o + 16, 24);
+        h.hasLast = true; h.lastTick = tick;
+        bool voted = h.n >= 2 && try_vote(a, h, tick, P);           // the K estimate keeps voting after K is known
+        if (!voted) push_pending(a, e.vehicleId, tick, P, rot, true);
+        if (a.kKnown && !verify(a, h, e.vehicleId, tick, P, rot)) push_pending(a, e.vehicleId, tick, P, rot, false);
+    }
+}
+
+// IPC `addon.kinds` (MapViewer, via the Bridge): {"cmd":"addon.kinds","Missile":[id,...],"Ship":[...],...}. Replaces the
+// whole list. Returns the number of ids read.
+inline int on_kinds(State& a, const char* line) {
+    std::unordered_map<uint32_t, uint8_t> kinds;
+    int n = 0;
+    for (int k = kKindMissile; k < kKindCount; k++) {
+        const char* p = json::find_value(line, kKindNames[k]);
+        if (!p || *p != '[') continue;
+        json::for_each_elem(p, [&](const char* e) {
+            double v = strtod(e, nullptr);
+            if (v >= 0 && v <= 4294967295.0) { kinds[(uint32_t)v] = (uint8_t)k; n++; }
+        });
+    }
+    a.kindOf.swap(kinds);
+    a.kindsKnown = true;
+    a.kindUpdates++;
+    return n;
+}
+inline bool kind_on(const State& a, const config::Cfg& cfg, uint32_t V) {
+    if (!a.kindsKnown) return true;                                // no list yet: every vehicle is fed
+    uint8_t k = kKindOther;
+    auto it = a.kindOf.find(V); if (it != a.kindOf.end()) k = it->second;
+    switch (k) {
+    case kKindMissile: return cfg.addonMissile != 0;
+    case kKindShip:    return cfg.addonShip != 0;
+    case kKindTank:    return cfg.addonTank != 0;
+    case kKindSub:     return cfg.addonSub != 0;
+    case kKindAir:     return cfg.addonAir != 0;
+    default:           return cfg.addonOther != 0;
+    }
+}
+
+// IPC `addon.poses`: {"cmd":"addon.poses","ep":E,"tc":N,"fl":F,"data":[[id,x,y,z,qx,qy,qz,qw],...]} ("ep", "fl" optional).
+// Every record is stored (the matching needs the track even before trust); a record is handed to relay18 only when K is
+// known, the addon is trusted, cfg.addonPoses is on, its kind is on and its vehicle is not bad. `nowTick` = the newest
+// world tick seen (the arrival clock). Returns the number of records parsed, or -1 for a malformed batch; `fedOut` = the
+// records handed to relay18.
+inline int on_batch(State& a, relay18::State& r, const relay18::Params& p, const config::Cfg& cfg, const char* line, uint32_t nowTick, int& fedOut) {
+    fedOut = 0; (void)p;   // relay18 Params: unused since the gap relay (observe_addon needs none); kept for the callers
+    double tcd;
+    if (!json::get_num(line, "tc", tcd) || tcd < 0 || tcd > 4294967295.0) { a.bad++; return -1; }
+    uint32_t tc = (uint32_t)tcd;
+    const char* data = json::find_value(line, "data");
+    if (!data || *data != '[') { a.bad++; return -1; }
+    double ep;
+    if (json::get_num(line, "ep", ep)) {
+        if (a.anyEp && ep != a.lastEp) { reset_offset(a); a.anyTc = false; a.epChanges++; }   // new addon generation
+        a.anyEp = true; a.lastEp = ep;
+        if (a.anyTc && tc < a.lastTc) { a.staleBatches++; return 0; }   // late batch of this generation: ignored
+    } else if (a.anyTc && tc < a.lastTc) reset_offset(a);             // older Bridge (no ep): the addon's tc restarted
+    a.anyTc = true; a.lastTc = tc;
+    a.batches++;
+    double fl;
+    if (json::get_num(line, "fl", fl) && fl == 0 && nowTick > 0) add_arrival(a, (int64_t)nowTick - (int64_t)tc);
+    else a.arrSkipped++;
+    // Parts of the batch this version does not use (turret / gun "bp", fake missiles "al" "fk" "pk"): counted only.
+    if (json::find_value(line, "bp") || json::find_value(line, "al") || json::find_value(line, "fk") || json::find_value(line, "pk")) a.ignored++;
+    int parsed = 0;
+    json::for_each_elem(data, [&](const char* e) {
+        double v[8];
+        if (*e != '[' || json::arr_nums(e, v, 8) != 8) { a.bad++; return; }
+        for (double c : v) if (!std::isfinite(c)) { a.bad++; return; }
+        if (v[0] < 0 || v[0] > 4294967295.0) { a.bad++; return; }
+        uint32_t V = (uint32_t)v[0];
+        parsed++; a.samples++;
+        Veh& h = a.veh[V];
+        int gap = kGapFirst;                                           // this vehicle's own spacing (its previous sample)
+        if (h.n > 0) {
+            int64_t d = (int64_t)tc - (int64_t)h.s[(h.head + kRing - 1) % kRing].tc;
+            gap = (int)(std::min)((int64_t)kGapMax, (std::max)((int64_t)1, d));
+        }
+        Sample smp{ tc, { v[1], v[2], v[3] }, { (float)v[4], (float)v[5], (float)v[6], (float)v[7] } };
+        h.s[h.head] = smp; h.head = (h.head + 1) % kRing; if (h.n < kRing) h.n++;
+        if (!a.kKnown || !trusted(a) || !cfg.addonPoses) return;
+        if (!kind_on(a, cfg, V)) { a.kindSkipped++; return; }
+        if (h.bad) return;
+        int64_t t = (int64_t)tc + a.k;
+        if (t <= 0 || t > (int64_t)nowTick + 60) return;               // nonsense offset: wait for new votes
+        float q[4]; order_quat(smp.q, a.quatOrder, q);
+        relay18::observe_addon(r, V, (uint32_t)t, smp.pos, q, gap);
+        fedOut++; a.fed++;
+    });
+    if (!a.pending.empty()) retry_pending(a);
+    // Prune: vehicles the addon stopped reporting (despawned) are forgotten once every 256 batches.
+    if ((a.batches & 0xFF) == 0) {
+        for (auto it = a.veh.begin(); it != a.veh.end();) {
+            const Veh& h = it->second;
+            const Sample& last = h.s[(h.head + kRing - 1) % kRing];
+            if (h.n > 0 && (int64_t)tc > (int64_t)last.tc + 3600) it = a.veh.erase(it); else ++it;
+        }
+    }
+    return parsed;
+}
+
+// ---- status (IPC status.addon) ----
+inline double median_of(std::vector<double> v) {
+    if (v.empty()) return 0;
+    std::nth_element(v.begin(), v.begin() + (long)v.size() / 2, v.end());
+    return v[v.size() / 2];
+}
+inline void write_status(json::JsonW& w, const State& a, const relay18::Counters& c) {
+    std::vector<double> ds; std::vector<double> dots;
+    double dMin = 0;
+    for (int i = 0; i < a.nDiag; i++) {
+        const Diag& g = a.diag[i];
+        ds.push_back(g.d); dots.push_back(g.dot[a.quatOrder]);
+        if (i == 0 || g.d < dMin) dMin = g.d;
+    }
+    int vehBad = 0; for (const auto& kv : a.veh) if (kv.second.bad) vehBad++;
+    w.key("addon").obj()
+        .kv("batches", a.batches).kv("samples", a.samples).kv("fed", a.fed).kv("bad", a.bad).kv("ignored", a.ignored)
+        .kv("staleBatches", a.staleBatches).kv("epChanges", a.epChanges).kv("resets", a.resets)
+        .kvb("offsetKnown", a.kKnown).kv("offset", (int64_t)a.k).kv("source", source_name(a))
+        .kv("arrivalSamples", a.arrSamples).kv("votes", a.voteCount)
+        .kvb("trusted", trusted(a)).kv("vehMatched", (unsigned)a.matched.size())
+        .kv("quatOrder", a.quatOrder)
+        .key("quatHits").arr().num(a.quatHits[0]).num(a.quatHits[1]).num(a.quatHits[2]).num(a.quatHits[3]).end()
+        .kv("matchOk", a.matchOk).kv("matchBad", a.matchBad).kv("matchBand", a.matchBand)
+        .kv("dMin", dMin).kv("dMedian", median_of(ds)).kv("dotMedian", median_of(dots))
+        .kv("vehBad", vehBad).kv("pending", (unsigned)a.pending.size())
+        .kvb("kindsKnown", a.kindsKnown).kv("kindSkipped", a.kindSkipped)
+        .kv("addonSamples", c.addonSamples).kv("addonNoTmpl", c.addonNoTmpl).kv("addonIdle", c.addonIdle)
+        .kv("addonHeavy", c.addonHeavy).kv("addonOld", c.addonOld)
+        .end();
+}
+
+} // namespace addon
