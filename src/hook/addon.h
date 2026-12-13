@@ -401,7 +401,7 @@ inline void write_status(json::JsonW& w, const State& a, const relay18::Counters
         .kv("matchOk", a.matchOk).kv("matchBad", a.matchBad).kv("matchBand", a.matchBand)
         .kv("dMin", dMin).kv("dMedian", median_of(ds)).kv("dotMedian", median_of(dots))
         .kv("vehBad", vehBad).kv("pending", (unsigned)a.pending.size())
-        .kvb("kindsKnown", a.kindsKnown).kv("kindSkipped", a.kindSkipped)
+        .kvb("kindsKnown", a.kindsKnown).kv("kindVehicles", (unsigned)a.kindOf.size()).kv("kindUpdates", a.kindUpdates).kv("kindSkipped", a.kindSkipped)
         .kv("addonSamples", c.addonSamples).kv("addonNoTmpl", c.addonNoTmpl).kv("addonIdle", c.addonIdle)
         .kv("addonHeavy", c.addonHeavy).kv("addonOld", c.addonOld)
         .end();

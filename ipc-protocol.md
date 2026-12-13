@@ -132,9 +132,9 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 `addon` の塊（WebMap アドオンの元データ）：`batches`・`samples`（受け取った記録）・`fed`（中継に渡した数）・`bad`（読めなかった記録）・
 `ignored`（読み捨てた `bp` などの回数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、K は `offsetKnown` `offset` `source`
-（`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（K が決まり、3台以上の車両が照合に合った）・
-`vehMatched`（照合が合った車両の数）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
-`dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindSkipped`、
+（`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（K が決まり、3台以上の車両が照合に合い、うち1台以上は動いていた）・
+`vehMatched`（照合が合った車両の数）・`vehMatchedMoving`（そのうち動いていた車両）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
+`dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindVehicles`（一覧の台数）・`kindUpdates`・`kindSkipped`、
 中継側で受け入れなかった数の `addonSamples`（受け入れた）・`addonNoTmpl`・`addonIdle`・`addonHeavy`・`addonOld`。
 
 ## `stats.get`
