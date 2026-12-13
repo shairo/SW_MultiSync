@@ -72,7 +72,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
    "inject":{"sends":0,"appended":0,"rewritten":0,"bytes":0},
    "relayStats":{"on":false,"activePairs":0, ...},
    "seq":921,"marks":0,
-   "config":{"lag":5,"relayMinGap":10, ...}}
+   "config":{"gap":5,"budgetWindow":60, ...}}
 ```
 
 **基本**
@@ -105,7 +105,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 `dumped` は読み取れずに記録した数です。
 
 **`inject{sends appended rewritten bytes}`** — 同期改善で足したものの累計です。
-`sends` は足した送信の数、`appended` は足した車両の位置の数、`rewritten` はゲーム自身の位置の X（表示の遅らせ幅）を書き換えた数、`bytes` は増えたバイト数です。
+`sends` は足した送信の数、`appended` は足した車両の位置の数、`rewritten` はゲーム自身の位置の X（表示の遅らせ幅）を `gap` に書き換えた数、`bytes` は増えたバイト数です。
 
 **`relayStats{…}`** — 同期改善の内訳（開発・調査向け）。`on` はスイッチ、`activePairs` は今中継している（受け手, 車両）の組の数です。残りは累計です。
 
@@ -113,17 +113,18 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 |---|---|
 | `pairsStarted` `pairsStopped` | 中継を始めた / やめた組の数 |
 | `snapsStart` `snapsStop` | 表示の遅れを一度に切り替えた（flag=1）回数 |
-| `entriesAdded` `bytesAdded` `msgs` | 足した位置の数、バイト数、足したメッセージ数（1送信に1つまで） |
-| `ch2Rewrites` `ch2Frames` | ゲーム自身の位置の X を `lag` に書き換えた数と、その送信の数 |
-| `nativeEntries` `sameTickNative` | ゲーム自身の位置の数、足したのと同じ tick に来た数 |
+| `entriesAdded` `entriesReal` `entriesPredicted` | 足した位置の数と、そのうちほかの人宛ての本物 / 予測の数 |
+| `bytesAdded` `msgs` | 足したバイト数、足したメッセージ数（1送信に1つまで） |
+| `ch2Rewrites` `ch2Frames` | ゲーム自身の位置の X を `gap` に書き換えた数と、その送信の数 |
+| `nativeEntries` | ゲーム自身の位置の数 |
 | `refusedAppends` | 足すのをやめた送信（何も変えていない） |
 | `budgetSkips` | 1人あたりの通信量の上限で見送った数 |
-| `paused` | 元データが古すぎる・速すぎるなどで位置を作れなかった数 |
+| `noPrediction` | 予測の時期なのに予測できなかった数（最新の本物が 720 tick より古い、瞬間移動など） |
 | `rollbacks` | Steam が送信を断り、中継の状態を戻した数 |
-| `idleResets` | 車両が止まり、履歴を作り直した数 |
+| `idleResets` | 車両が止まった数（予測をやめる） |
+| `removed` | 車両が消えて（0x2C / 0x38）捨てた組の数 |
 | `deferredSameTick` | 同じ tick にゲーム自身の位置が出ていたので1 tick 遅らせた数 |
-| `stopNoTemplate` `stopUnsent` | 一度も送らずにやめた組など |
-| `stopOff` `stopNatX` `stopStale` `stopIsrc` | やめた理由ごとの数：OFF にした / 近くなった（X が `relayMinGap` 未満）/ 元データが 125 tick より古い / 元の間隔が粗い |
+| `stopOff` `stopNoData` `stopIdle` | やめた理由ごとの数：OFF にした / 足すもの（本物も予測も）がなくなった / 車両が止まった |
 
 **`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
 
@@ -225,9 +226,9 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 
 ```
 → {"cmd":"config.get"}
-← {"ok":true,"config":{"lag":5,"relayMinGap":10,"srcRatio":0.5, ...},
-   "fields":[{"name":"lag","type":"int","startupOnly":false,"default":5,
-              "help":"relay cadence and X of the added entries (ticks)"}, ...]}
+← {"ok":true,"config":{"gap":5,"budgetWindow":60,"capKbpsPerPeer":2000, ...},
+   "fields":[{"name":"gap","type":"int","startupOnly":false,"default":5,
+              "help":"least spacing of added entries and their X (ticks, 1..30); ..."}, ...]}
 ```
 
 | 項目 | 内容 |
@@ -246,8 +247,8 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 設定を1つ変えます。すぐ効きますが、ini には残りません（残すには `config.save`）。
 
 ```
-→ {"cmd":"config.set","key":"lag","value":4}
-← {"ok":true,"key":"lag","value":4,"startupOnly":false}
+→ {"cmd":"config.set","key":"gap","value":4}
+← {"ok":true,"key":"gap","value":4,"startupOnly":false}
 ```
 
 - `value` は数値です。範囲外の値は丸められ、返事の `value` に実際に入った値が返ります。

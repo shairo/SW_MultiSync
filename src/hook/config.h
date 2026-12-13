@@ -13,9 +13,7 @@ namespace config {
 
 // Runtime-tunable knobs (loaded from swhook.ini; see set_cfg below).
 struct Cfg {
-    int    lag         = 5;    // relay cadence and X of the added entries (ticks): the relayed vehicle renders this far behind
-    int    relayMinGap = 10;   // relay a vehicle only while its native X to the recipient is at least this (start: 2x)
-    double srcRatio    = 0.5;  // relay only when I_src <= native X x this
+    int    gap         = 5;    // least spacing (ticks) of the entries the relay adds and their X: the relayed vehicle renders about this far behind (1..30)
     int    budgetWindow    = 60;   // per-recipient budget window (ticks ≈ 1s)
     int    capKbpsPerPeer  = 2000; // per-recipient relay bandwidth cap (kbit/s) — safety valve
     // startup behaviour (read once at init by the DLL; a later config.reload does not re-apply them)
@@ -28,7 +26,6 @@ struct Cfg {
     int    log          = 1;   // 1 = write the session .log (event lines: startup, config, relay stats, hook status)
     int    dumpWalkFail = 0;   // 1 = record every type=8 frame the walker could not fully decode (walkfail_*.swcap)
     int    dumpWalkFailMax = 200; // cap on walk-fail frames per session (disk safety)
-    int    lagAuto     = 1;    // 1 = per vehicle, relay at its finest native cadence when finer than lag (follows the game: 5 today, 2 if it sends every 2 ticks)
 };
 inline Cfg g_cfg;
 
@@ -42,9 +39,7 @@ struct CfgField {
     const char* helpJa;   // Japanese: the GUI settings tab
 };
 inline const CfgField kCfgFields[] = {
-    {"lag",             true,  &Cfg::lag,             nullptr, false, "relay cadence and X of the added entries (ticks)", "中継で足す間隔と、その車両を何 tick 遅らせて表示させるか。小さいほど滑らかになるが通信量が増える"},
-    {"relayMinGap",     true,  &Cfg::relayMinGap,     nullptr, false, "relay a vehicle only while its native X to the recipient is at least this (start: 2x)", "ゲーム自身の送信間隔がこの tick 以上ある遠くの車両だけ中継する（開始はこの2倍から）。近い車両はゲームに任せる"},
-    {"srcRatio",        false, nullptr, &Cfg::srcRatio,         false, "relay only when source gap <= native gap x this", "元の送信間隔が、受け手の間隔のこの倍率以下のときだけ中継する（細かくならないなら足さない）"},
+    {"gap",             true,  &Cfg::gap,             nullptr, false, "least spacing of added entries and their X (ticks, 1..30); the relayed vehicle renders about this far behind", "中継で足す位置の最小間隔（tick、1〜30）。遠くの車両がだいたいこの分だけ遅れて表示される。小さいほど滑らかになるが通信量が増える"},
     {"budgetWindow",    true,  &Cfg::budgetWindow,    nullptr, false, "bandwidth window (ticks)", "通信量の上限を数える区間（tick。60 ≒ 1 秒）"},
     {"capKbpsPerPeer",  true,  &Cfg::capKbpsPerPeer,  nullptr, false, "per-peer relay bandwidth cap (kbit/s)", "1人あたりの中継で増やす通信量の上限（kbit/s）。安全弁"},
     {"relay",           true,  &Cfg::relay,           nullptr, true,  "1 = relay ON at startup", "1 = 注入した時点で同期改善を ON にする"},
@@ -55,7 +50,6 @@ inline const CfgField kCfgFields[] = {
     {"log",             true,  &Cfg::log,             nullptr, false, "1 = write the session .log file", "1 = セッションの .log を書く"},
     {"dumpWalkFail",    true,  &Cfg::dumpWalkFail,    nullptr, false, "1 = record undecodable type=8 frames to walkfail_*.swcap", "1 = 読み取れなかった type=8 の送信を walkfail_*.swcap に記録する"},
     {"dumpWalkFailMax", true,  &Cfg::dumpWalkFailMax, nullptr, false, "max walk-fail frames per session", "1セッションで記録する読み取り失敗の上限"},
-    {"lagAuto",         true,  &Cfg::lagAuto,         nullptr, false, "1 = per vehicle, relay at its finest native cadence when finer than lag (lag = upper bound)", "1 = 車両ごとに、ゲームが送るいちばん細かい間隔が lag より細かければそれに合わせる（lag は上限）"},
 };
 constexpr int kCfgFieldCount = (int)(sizeof(kCfgFields) / sizeof(kCfgFields[0]));
 
@@ -74,8 +68,7 @@ inline bool set_cfg(const char* k, double v) {
     if (!f) return false;
     if (f->isInt) g_cfg.*f->ip = ci(v); else g_cfg.*f->dp = v;
     // clamps
-    if (g_cfg.lag < 0) g_cfg.lag = 0;
-    if (g_cfg.srcRatio < 0) g_cfg.srcRatio = 0; if (g_cfg.srcRatio > 1) g_cfg.srcRatio = 1;
+    if (g_cfg.gap < 1) g_cfg.gap = 1; if (g_cfg.gap > 30) g_cfg.gap = 30;
     if (g_cfg.budgetWindow < 1) g_cfg.budgetWindow = 1;
     if (g_cfg.relay)   g_cfg.relay = 1;
     if (g_cfg.capture) g_cfg.capture = 1;

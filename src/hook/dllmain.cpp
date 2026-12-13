@@ -251,7 +251,7 @@ static relay18::State g_r18;                                  // under g_cs; msg
 static relay18::Params r18_params() {
     relay18::Params p;
     p.enabled = g_relay;
-    p.lag = config::g_cfg.lag; p.lagAuto = config::g_cfg.lagAuto != 0; p.relayMinGap = config::g_cfg.relayMinGap; p.srcRatio = config::g_cfg.srcRatio;
+    p.gap = config::g_cfg.gap;
     p.budgetWindow = config::g_cfg.budgetWindow; p.capKbpsPerPeer = config::g_cfg.capKbpsPerPeer;
     return p;
 }
@@ -353,6 +353,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         if (full) ps.walkFull++; else { ps.walkPartial++; tiles::on_gap(sid, GetTickCount64()); dump_walkfail(0, n, sid, ch, flags, w, data, cub); }
         if (full) {
             vehs::on_type8(sid, body, blen);                          // spawn groups, removals (vehicles.get)
+            relay18::on_type8(g_r18, sid, body, blen);                // removals end the relay's pairs
             for (int i = 0, off = 20, cnt = (int)rec::U32(body, blen, 16); i < cnt && off < blen; i++) {
                 int L = rec::decode_len(body, blen, off); if (L <= 0) break;
                 if (rec::U32(body, blen, off) == 0x45) {   // tile load: i32 x · i32 z · u8 purchased
@@ -428,7 +429,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     if (type8) {
         bool dense = false;
         for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
-        r18type8 = !dense && (g_relay || relay18::peer_active(g_r18, sid));   // off: still stop the active pairs
+        r18type8 = !dense && g_relay;                              // off: runs end on their next native entry (on_ch2)
     }
     // debug.t18: pick the armed edit if this frame carries the vehicle's entry (copy under the lock).
     T18Dbg t18d; rec::Entry18 t18e{}; bool t18hit = false;
@@ -756,13 +757,13 @@ static void write_status(json::JsonW& w) {
     w.key("relayStats").obj().kvb("on", g_relay).kv("activePairs", relay18::active_pairs(g_r18))
         .kv("pairsStarted", g_r18.cnt.pairsStarted).kv("pairsStopped", g_r18.cnt.pairsStopped)
         .kv("snapsStart", g_r18.cnt.snapsStart).kv("snapsStop", g_r18.cnt.snapsStop)
-        .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("bytesAdded", g_r18.cnt.bytesAdded).kv("msgs", g_r18.cnt.msgs)
+        .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("entriesReal", g_r18.cnt.entriesReal).kv("entriesPredicted", g_r18.cnt.entriesPredicted)
+        .kv("bytesAdded", g_r18.cnt.bytesAdded).kv("msgs", g_r18.cnt.msgs)
         .kv("ch2Rewrites", g_r18.cnt.ch2Rewrites).kv("ch2Frames", g_r18.cnt.ch2Frames)
-        .kv("refusedAppends", g_r18.cnt.refusedAppends).kv("budgetSkips", g_r18.cnt.budgetSkips)
-        .kv("paused", g_r18.cnt.paused).kv("stopNoTemplate", g_r18.cnt.stopNoTemplate).kv("stopUnsent", g_r18.cnt.stopUnsent).kv("rollbacks", g_r18.cnt.rollbacks).kv("idleResets", g_r18.cnt.idleResets).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
-        .kv("sameTickNative", g_r18.cnt.sameTickNative).kv("nativeEntries", g_r18.cnt.nativeEntries)
-        .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNatX", g_r18.cnt.stopWhy[2])
-        .kv("stopStale", g_r18.cnt.stopWhy[3]).kv("stopIsrc", g_r18.cnt.stopWhy[4]).end();
+        .kv("refusedAppends", g_r18.cnt.refusedAppends).kv("budgetSkips", g_r18.cnt.budgetSkips).kv("rollbacks", g_r18.cnt.rollbacks)
+        .kv("noPrediction", g_r18.cnt.noPrediction).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
+        .kv("idleResets", g_r18.cnt.idleResets).kv("removed", g_r18.cnt.removed).kv("nativeEntries", g_r18.cnt.nativeEntries)
+        .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNoData", g_r18.cnt.stopWhy[2]).kv("stopIdle", g_r18.cnt.stopWhy[3]).end();
     w.kv("seq", g_seq).kv("marks", g_markCount);
 }
 static void write_peers(json::JsonW& w) {
