@@ -28,6 +28,8 @@
 | [`stats.get`](#statsget) | `status` + プレイヤー一覧 |
 | [`peers.get`](#peersget) | プレイヤー（接続先）の一覧 |
 | [`vehicles.get`](#vehiclesget) | 車両の一覧 |
+| [`addon.poses`](#addonposes) | WebMap アドオンの車両の姿勢（中継の元データ） |
+| [`addon.kinds`](#addonkinds) | アドオンの元データを使う車両の種類 |
 | [`relay.set`](#relayset) | 同期改善の ON / OFF |
 | [`capture.start` / `capture.stop` / `capture.mark`](#capturestart--capturestop--capturemark) | 通信の記録（.swcap） |
 | [`config.get`](#configget) | 設定の値と、項目の説明・初期値 |
@@ -128,6 +130,13 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 **`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
 
+`addon` の塊（WebMap アドオンの元データ）：`batches`・`samples`（受け取った記録）・`fed`（中継に渡した数）・`bad`（読めなかった記録）・
+`ignored`（読み捨てた `bp` などの回数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、K は `offsetKnown` `offset` `source`
+（`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（K が決まり、3台以上の車両が照合に合った）・
+`vehMatched`（照合が合った車両の数）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
+`dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindSkipped`、
+中継側で受け入れなかった数の `addonSamples`（受け入れた）・`addonNoTmpl`・`addonIdle`・`addonHeavy`・`addonOld`。
+
 ## `stats.get`
 
 `status` の内容に、`peers.get` の `peers[]` を足したものです。1回で両方ほしいときに使います。
@@ -191,6 +200,36 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 
 `feeds[]` の中身：`steamId`、`gap`（その人への送信間隔＝距離の目安。16447 は停止中）、`tick`（その人への最後の位置の tick）、
 `relayed`（同期改善で中継中か）。すべての受け手から消えると、車両は一覧から消えます。
+
+## `addon.poses`
+
+WebMap アドオンの車両の姿勢を受け取ります（Bridge が送ります）。K（アドオンの tc からワールド tick への差）が決まり、
+ゲームの送る位置と照合が取れた後は、遠くの車両の中継の元データになります（設定 `addonPoses`）。
+
+```
+→ {"cmd":"addon.poses","ep":3,"tc":12000,"fl":0,"data":[[16,4011.7,9.6,-5934.8,0,0.7,0,0.7]]}
+← {"ok":true,"records":1,"fed":1,"offsetKnown":true,"offset":987654}
+```
+
+- `tc`（必須）：アドオンの tick。`data`（必須）：`[車両ID, x, y, z, qx, qy, qz, qw]` の配列（ゲームの body0 と同じ軸・向き）。
+- `ep`（任意）：アドオンの世代。変わると K を決め直します。`fl`（任意）：`0` = 送るものが溜まっていなかった（到着時刻から K を推定する材料）。
+- `records`：読めた車両の数。`fed`：中継に渡した数（K が決まり、照合が取れ、その車両の種類が ON で、照合が外れていない場合だけ）。
+- `offsetKnown` / `offset`：今の K。
+- `bp` `al` `fk` `pk` は今は読み捨てて `status.addon.ignored` で数えるだけです。
+- 1行は 64 KB まで（おおむね 500 台分）。超えると接続を切られます。
+- 形式が違うと `{"ok":false,"error":"need tc and data"}`。
+
+## `addon.kinds`
+
+車両の種類の一覧です（MapViewer 由来、Bridge が送ります）。一覧は毎回まるごと置き換えます。一覧にない車両は「Other」です。
+一度も来ていないときは、すべての車両が対象になります。
+
+```
+→ {"cmd":"addon.kinds","Missile":[16,17],"Ship":[3],"Tank":[],"SubMarine":[],"AirCraft":[9]}
+← {"ok":true,"ids":4}
+```
+
+種類ごとの ON / OFF は設定 `addonMissile` `addonShip` `addonTank` `addonSub` `addonAir` `addonOther` で決めます（既定はミサイルだけ ON）。
 
 ## `relay.set`
 
