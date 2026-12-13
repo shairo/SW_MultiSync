@@ -30,10 +30,11 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 ## Layout
 
 - `src/hook/` — the injected DLL (`swhook.dll`): DllMain, interface-pointer acquisition, vtable
-  swap, SendMessageToUser thunk, logging, `rec.h` (record walker, port of `Records.cs`), `relay.h`
-  (relay + `Cfg` table), `stats.h` (per-peer counters), `freeze.h` (client-freeze detector: pose
-  static vs its vehicle moving, 0x1B→0x29 definition acks), `tiles.h` (per-peer ledger of server tile
-  load/unload + client acks, reported by `?unstuck`), `ipc.h` (control-plane transport).
+  swap, SendMessageToUser thunk, logging, `rec.h` (record walker, port of `Records.cs`, + `walk18`),
+  `relay18.h` (the msgType 18 relay, design in 目的と設計.md §3.4), `config.h` (`Cfg` table, ini
+  load/save), `vehicles.h` (vehicle table for `vehicles.get`, fed from msgType 18), `stats.h`
+  (per-peer counters), `tiles.h` (per-peer ledger of server tile load/unload + client acks, reported
+  by `?unstuck`), `t18dbg.h` (`debug.t18` experiments), `ipc.h` (control-plane transport).
 - `src/common/` — `version.h` (single version string) and `json.h` (dependency-free writer +
   flat reader), shared by the DLL and the C++ clients.
 - `src/inject/` — `injector.h` (shared LoadLibrary-via-CreateRemoteThread core) and the tiny
@@ -43,13 +44,13 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 - `src/gui/` — `SWMultiSync.exe`, the Win32 GUI (no deps, requireAdministrator manifest): watches
   for server64.exe, auto-injects, then polls the DLL over IPC. Startup-only keys (`relay`,
   `capture`, `ipcPort`, `autoInject`) are edited on its startup tab by reading/writing swhook.ini
-  directly via `relay.h`; everything else goes through IPC.
-- `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` / `test_relay` apply `rec.h` /
-  `relay.h` to real captures (walk failures must stay 0 after any relay change); `test_dist` pairs
-  0x81 dETA with recipient↔vehicle distance (native distance LOD, see protocol/sync.md); `test_freeze`
-  replays `freeze.h` over a capture (must fire on the 214246_776_freeze file for peer …8477 only, on
-  nothing else); `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring. Build each from a vcvars64 shell: `cl /std:c++17 /O2 /EHsc /Fe:build	est_x.exe tools
-ectest	est_x.cpp`.
+  directly via `config.h`; everything else goes through IPC.
+- `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` applies `rec.h` to real captures
+  (type-8 and msgType 18 walk rates); `test_relay18` replays `relay18.h` over a capture and checks
+  every added / rewritten entry (must print `RESULT: ok`); `test_t18` checks `debug.t18` edits;
+  `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring; `test_dist` pairs 0x81
+  dETA with recipient-vehicle distance (old captures only, see protocol/sync.md). Build each from a
+  vcvars64 shell: `cl /std:c++17 /O2 /EHsc /utf-8 /Fe:build\test_x.exe tools\rectest\test_x.cpp`.
 - Server tag numbering changed twice (protocol.md top): captures from the 2026-11 update up to game v1.15.27 need
   `--pre1528`, captures from before the 2026-11 update need `--legacy`, on every `swcap` command and `test_*` tool.
   The default (no flag) is the current game (v1.15.28+, no 0x81). Temporary; drop with the old captures.
@@ -65,16 +66,17 @@ ectest	est_x.cpp`.
 All runtime control goes through **127.0.0.1:`ipcPort`** (JSON lines, see `ipc-protocol.md`):
 relay on/off, capture start/stop/mark, config get/set/reload/save, stats, peers, vehicles,
 version. The GUI, the CLI and any third-party tool use the same commands — never add a control
-path that bypasses it. Config knobs are table-driven (`relay::kCfgFields`): adding one = a struct
+path that bypasses it. Config knobs are table-driven (`config::kCfgFields`): adding one = a struct
 member + one table row, and ini load/save + IPC pick it up automatically. The DLL exposes
 cumulative counters only; clients compute rates. To test the IPC without the game, LoadLibrary the
 DLL from any process: the listener comes up before the Steam wait.
 
 ## Working rules
 
-- Relay changes: keep the invariants in 目的と設計.md §4 (append to the tick's own message, touch
+- Relay changes: keep the invariants in 目的と設計.md §4 (append to the tick's own frame, touch
   only fully-walked messages, edit a copy, world-tick arithmetic only, never change `bodyCount`,
-  keep promise ETAs short). Re-run `test_relay` on the combat captures before calling it done.
+  keep the client's render delay small and restore it in one step). Re-run `test_relay18` (and
+  `test_rec`) on the current captures before calling it done.
 - Protocol findings go in `protocol/*.md` + `Records.cs`, not here. Always analyse captures
   per recipient (`--peer <SteamID>`).
 - Listen-server hosting (`swctl inject --client`, DLL in `stormworks64.exe`) is a developer debugging aid only: keep it

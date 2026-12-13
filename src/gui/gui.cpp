@@ -10,7 +10,7 @@
 #include "../common/ipc_client.h"   // winsock2 before windows.h
 #include "../inject/injector.h"
 #include "../common/version.h"
-#include "../hook/relay.h"      // header-only: Cfg table + ini load/save, used for the startup tab
+#include "../hook/config.h"     // header-only: Cfg table + ini load/save, used for the startup tab
 #include <commctrl.h>
 #include <shellapi.h>
 #include <string>
@@ -148,7 +148,7 @@ static bool ipc_ok(const std::string& r) { return !r.empty() && B(r.c_str(), "ok
 // Settings + log tab data source. The DLL reads swhook.ini at injection, so while it is not
 // running the ini IS the pending configuration: we show it and write edits straight back to it.
 // Once the DLL answers, the same rows come from config.get and edits go live via config.set
-// (persisted only by the explicit "iniに保存"). relay::g_cfg holds whichever snapshot is current;
+// (persisted only by the explicit "iniに保存"). config::g_cfg holds whichever snapshot is current;
 // its field table gives names/help for both paths.
 static bool is_log_key(const std::string& n) { return n == "log" || n == "dumpWalkFail" || n == "dumpWalkFailMax"; }
 
@@ -158,21 +158,21 @@ static void refresh_config() {
         if (!ipc_ok(r)) return;
         g_cfgJson = r;
         const char* cfg = json::find_value(r.c_str(), "config");
-        for (const relay::CfgField& f : relay::kCfgFields) { double v; if (json::get_num(cfg, f.name, v)) relay::set_cfg(f.name, v); }
+        for (const config::CfgField& f : config::kCfgFields) { double v; if (json::get_num(cfg, f.name, v)) config::set_cfg(f.name, v); }
     } else {
-        relay::g_cfg = relay::Cfg();
-        relay::load_config_file(g_iniPath);
+        config::g_cfg = config::Cfg();
+        config::load_config_file(g_iniPath);
     }
     std::vector<std::vector<std::wstring>> rows;
-    for (const relay::CfgField& f : relay::kCfgFields) {
+    for (const config::CfgField& f : config::kCfgFields) {
         if (f.startupOnly || is_log_key(f.name)) continue;      // startup tab / log tab
-        char v[64]; relay::fmt_cfg(f, v, sizeof v);
+        char v[64]; config::fmt_cfg(f, v, sizeof v);
         rows.push_back({ W(f.name), W(v), W(f.help) });
     }
     lv_fill(H(ID_CFG_LV), rows);
-    CheckDlgButton(g_wnd, ID_LOGPKT_CHK, relay::g_cfg.log ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(g_wnd, ID_DUMPWF_CHK, relay::g_cfg.dumpWalkFail ? BST_CHECKED : BST_UNCHECKED);
-    if (GetFocus() != H(ID_DUMPMAX)) SetWindowTextW(H(ID_DUMPMAX), fmtw(L"%d", relay::g_cfg.dumpWalkFailMax).c_str());
+    CheckDlgButton(g_wnd, ID_LOGPKT_CHK, config::g_cfg.log ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_wnd, ID_DUMPWF_CHK, config::g_cfg.dumpWalkFail ? BST_CHECKED : BST_UNCHECKED);
+    if (GetFocus() != H(ID_DUMPMAX)) SetWindowTextW(H(ID_DUMPMAX), fmtw(L"%d", config::g_cfg.dumpWalkFailMax).c_str());
     set(ID_CFG_NOTE, g_dllUp
         ? L"稼働中: 項目をクリック → 値を編集 → 「適用」で即反映。「iniに保存」で次回以降にも引き継がれます。"
         : L"未注入: swhook.ini の内容を表示中。「適用」で ini に書き込み、注入時にそのまま反映されます。");
@@ -188,10 +188,10 @@ static void cfg_set(const std::string& key, double val) {
         std::string r = ipc("config.set", extra);
         if (!ipc_ok(r)) { MessageBoxW(g_wnd, (L"設定に失敗しました: " + W(Sx(r.c_str(), "error"))).c_str(), L"SWMultiSync", MB_ICONWARNING); return; }
     } else {
-        relay::g_cfg = relay::Cfg();
-        relay::load_config_file(g_iniPath);     // re-read: never clobber concurrent edits
-        if (!relay::set_cfg(key.c_str(), val)) { MessageBoxW(g_wnd, L"不明な設定項目です。", L"SWMultiSync", MB_ICONWARNING); return; }
-        if (!relay::save_config_file(g_iniPath)) { MessageBoxW(g_wnd, L"swhook.ini の保存に失敗しました。", L"SWMultiSync", MB_ICONWARNING); return; }
+        config::g_cfg = config::Cfg();
+        config::load_config_file(g_iniPath);     // re-read: never clobber concurrent edits
+        if (!config::set_cfg(key.c_str(), val)) { MessageBoxW(g_wnd, L"不明な設定項目です。", L"SWMultiSync", MB_ICONWARNING); return; }
+        if (!config::save_config_file(g_iniPath)) { MessageBoxW(g_wnd, L"swhook.ini の保存に失敗しました。", L"SWMultiSync", MB_ICONWARNING); return; }
     }
     refresh_config();
 }
@@ -203,36 +203,36 @@ static void cfg_set(const std::string& key, double val) {
 // once at injection). Re-reads the file first so nothing saved by another tool is clobbered.
 static void set_debug_ui(bool on);
 static void ini_set(const char* key, double val) {
-    relay::g_cfg = relay::Cfg();
-    relay::load_config_file(g_iniPath);
-    relay::set_cfg(key, val);
-    if (!relay::save_config_file(g_iniPath))
+    config::g_cfg = config::Cfg();
+    config::load_config_file(g_iniPath);
+    config::set_cfg(key, val);
+    if (!config::save_config_file(g_iniPath))
         MessageBoxW(g_wnd, L"swhook.ini の保存に失敗しました。", L"SWMultiSync", MB_ICONWARNING);
 }
 static void startup_load() {
-    relay::g_cfg = relay::Cfg();
-    relay::load_config_file(g_iniPath);
-    if (!g_dllUp) g_port = relay::g_cfg.ipcPort;   // while connected, keep talking to the port the DLL actually uses
-    g_autoInject = relay::g_cfg.autoInject != 0;
+    config::g_cfg = config::Cfg();
+    config::load_config_file(g_iniPath);
+    if (!g_dllUp) g_port = config::g_cfg.ipcPort;   // while connected, keep talking to the port the DLL actually uses
+    g_autoInject = config::g_cfg.autoInject != 0;
     CheckDlgButton(g_wnd, ID_AUTO_CHK, g_autoInject ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(g_wnd, ID_ST_DEBUG, relay::g_cfg.debugUi ? BST_CHECKED : BST_UNCHECKED);
-    set_debug_ui(relay::g_cfg.debugUi != 0);
-    CheckDlgButton(g_wnd, ID_ST_RELAY, relay::g_cfg.relay ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(g_wnd, ID_CAP_AUTO, relay::g_cfg.capture ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_wnd, ID_ST_DEBUG, config::g_cfg.debugUi ? BST_CHECKED : BST_UNCHECKED);
+    set_debug_ui(config::g_cfg.debugUi != 0);
+    CheckDlgButton(g_wnd, ID_ST_RELAY, config::g_cfg.relay ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_wnd, ID_CAP_AUTO, config::g_cfg.capture ? BST_CHECKED : BST_UNCHECKED);
     SetWindowTextW(H(ID_ST_PORT), fmtw(L"%d", g_port).c_str());
     set(ID_ST_DLL, L"DLL: " + W(g_dllPath));
     set(ID_ST_INI, L"ini: " + W(g_iniPath));
 }
 static void startup_save() {
     // Re-read the file first so live values other tools saved meanwhile are not clobbered.
-    relay::g_cfg = relay::Cfg();
-    relay::load_config_file(g_iniPath);
+    config::g_cfg = config::Cfg();
+    config::load_config_file(g_iniPath);
     wchar_t pw[16]; GetWindowTextW(H(ID_ST_PORT), pw, 16);
-    relay::set_cfg("ipcPort", _wtoi(pw));
-    relay::set_cfg("relay",      IsDlgButtonChecked(g_wnd, ID_ST_RELAY) == BST_CHECKED ? 1 : 0);
-    bool ok = relay::save_config_file(g_iniPath);
+    config::set_cfg("ipcPort", _wtoi(pw));
+    config::set_cfg("relay",      IsDlgButtonChecked(g_wnd, ID_ST_RELAY) == BST_CHECKED ? 1 : 0);
+    bool ok = config::save_config_file(g_iniPath);
     if (!ok) { MessageBoxW(g_wnd, L"swhook.ini の保存に失敗しました。", L"SWMultiSync", MB_ICONWARNING); return; }
-    bool portChanged = relay::g_cfg.ipcPort != g_port;
+    bool portChanged = config::g_cfg.ipcPort != g_port;
     startup_load();
     refresh_config();
     MessageBoxW(g_wnd, portChanged && g_dllUp
@@ -272,23 +272,6 @@ static void render_status() {
         t8 ? 100.0 * full / t8 : 0, full, t8, t8 - full, walk ? N(walk, "dumped") : 0, N(o, "peerCount"), N(o, "vehicleCount")));
 }
 
-// Freeze detector verdict for one peers[] entry (freeze{} object, see ipc-protocol.md). Short form for
-// the status table, long form (with the unacked vehicle ids) for the debug tab.
-static std::wstring freeze_text(const char* p, double now, bool detail = false) {
-    const char* fz = json::find_value(p, "freeze");
-    if (!fz) return L"-";
-    double since = N(fz, "frozenSinceMs"), ev = N(fz, "events");
-    std::wstring t;
-    if (since > 0) t = fmtw(L"凍結? %hs %.0f秒", Sx(fz, "reason").c_str(), (now - since) / 1000);
-    else if (ev > 0) t = fmtw(L"正常（過去 %.0f 回）", ev);
-    else t = L"正常";
-    if (!detail) return t;
-    std::wstring ids;
-    json::for_each_elem(json::find_value(fz, "pendingDefs"), [&](const char* e) { if (!ids.empty()) ids += L","; ids += fmtw(L"%.0f", atof(e)); });
-    return t + fmtw(L"  静止 %.1f秒  未ack %.1f秒  車両 %.0f  要求/ack %.0f/%.0f", N(fz, "poseStaticMs") / 1000, N(fz, "unackedMs") / 1000,
-                    N(fz, "poseVeh"), N(fz, "defReqs"), N(fz, "defAcks")) + (ids.empty() ? L"" : L"  未ack定義 [" + ids + L"]");
-}
-
 // Client sync report for one peers[] entry (sync{} from the 1 Hz 0x34 heartbeat, see ipc-protocol.md):
 // behind = "+N f" frames behind as the client reports it (what the in-game player list shows),
 // lag = server tick - client tick, tps = client sim rate. All "-" once the heartbeat is stale.
@@ -314,13 +297,13 @@ static void render_debug() {
         if (ago > kPeerDropSec) return;
         double pos[3] = {0,0,0}; bool hasPos = json::arr_nums(json::find_value(p, "pos"), pos, 3) == 3;
         SyncCells sc = sync_cells(p, now);
-        rows.push_back({ W(std::to_string(id)), name_of(id), sc.behind, sc.lag, sc.tps, hasPos ?fmtw(L"%.0f, %.0f, %.0f", pos[0], pos[1], pos[2]) : L"-", freeze_text(p, now, true) });
+        rows.push_back({ W(std::to_string(id)), name_of(id), sc.behind, sc.lag, sc.tps, hasPos ?fmtw(L"%.0f, %.0f, %.0f", pos[0], pos[1], pos[2]) : L"-" });
     });
     lv_fill(H(ID_DBG_LV), rows);
     bool sel = ListView_GetNextItem(H(ID_DBG_LV), -1, LVNI_SELECTED) >= 0;
     for (int id : { ID_DBG_HOLD, ID_DBG_RELEASE, ID_DBG_NUDGE_TP, ID_DBG_NUDGE_TILE, ID_DBG_NUDGE_UNLOAD, ID_DBG_NUDGE_RELOAD }) EnableWindow(H(id), g_dllUp && g_hooked && sel);
     EnableWindow(H(ID_DBG_DLL_UNLOAD), g_dllUp);
-    set(ID_DBG_LBL, g_dllUp ? fmtw(L"プレイヤー (%d) — 操作対象を選択  ／  凍結検知 合計 %.0f 件", (int)rows.size(), N(g_status.c_str(), "freezeEvents")) : L"プレイヤー — DLL 未接続");
+    set(ID_DBG_LBL, g_dllUp ? fmtw(L"プレイヤー (%d) — 操作対象を選択", (int)rows.size()) : L"プレイヤー — DLL 未接続");
 }
 // The selected debug-tab peer as a JSON fragment for debug.* requests ("" when nothing is selected).
 static std::string debug_peer() {
@@ -360,7 +343,7 @@ static void render_peers() {
         rows.push_back({ name_of(id), W(ids), conn ? L"接続中" : L"切断", sc.behind, sc.lag, sc.tps,bytesw(vs) + L"/s", bytesw(vi) + L"/s", bytesw(vr) + L"/s",
                          fmtw(L"%.1f%%", t8 ? 100.0 * wf / t8 : 0), fmtw(L"%.1f%%", t3 ? 100.0 * rwf / t3 : 0),
                          hasPos ? fmtw(L"%.0f, %.0f, %.0f", pos[0], pos[1], pos[2]) : L"-",
-                         fmtw(L"%.0f", N(p, "vehicles")), fmtw(L"%.0f 秒前", ago), freeze_text(p, now) });
+                         fmtw(L"%.0f", N(p, "vehicles")), fmtw(L"%.0f 秒前", ago) });
     });
     if (dt) { g_rateSend = (totS - g_prevTotal.sendBytes) / dt; g_rateInj = (totI - g_prevTotal.injBytes) / dt; }
     g_prevTotal = { totS, totI, 0 }; g_prevMs = now;
@@ -383,13 +366,13 @@ static void render_vehicles() {
             if (g < minGap) minGap = g; nf++;
             if (!feeds.empty()) feeds += L", ";
             auto it = g_names.find(id);
-            feeds += it != g_names.end() ? it->second + fmtw(L":%.0f", g) : fmtw(L"%llu:%.0f", (unsigned long long)id, g);
+            feeds += (it != g_names.end() ? it->second + fmtw(L":%.0f", g) : fmtw(L"%llu:%.0f", (unsigned long long)id, g)) + (B(f, "relayed") ? L"*" : L"");
         });
         rows.push_back({ fmtw(L"%.0f", N(v, "id")), hasGrp ? fmtw(L"%.0f", grp) : L"不明", fmtw(L"%.0f, %.0f, %.0f", pos[0], pos[1], pos[2]),
                          sg > 0 ? fmtw(L"%.0f", sg) : L"-", fmtw(L"%d", nf), feeds });
     });
     lv_fill(H(ID_VEH_LV), rows);
-    set(ID_VEH_LBL, fmtw(L"車両 (%d)  — グループ: 注入前スポーンは不明 / I_src: 最密な更新間隔tick / 受信者: 名前(不明ならSteamID):間隔tick", (int)rows.size()));
+    set(ID_VEH_LBL, fmtw(L"車両 (%d)  — グループ: 注入前スポーンは不明 / I_src: 最密な更新間隔tick / 受信者: 名前(不明ならSteamID):間隔tick（*=中継中）", (int)rows.size()));
 }
 
 static void render_log() {
@@ -422,7 +405,7 @@ static void poll() {
         if (injector::inject(pid, g_dllPath, err) != injector::Failed) g_injectedPid = pid;
         if (!err.empty()) g_lastErr = W(err);                // result shows up via the status line
     }
-    if (!pid) { g_c.close(); g_port = relay::g_cfg.ipcPort; }   // server gone: next DLL will use the ini's port
+    if (!pid) { g_c.close(); g_port = config::g_cfg.ipcPort; }   // server gone: next DLL will use the ini's port
     std::string st = pid ? ipc("status") : "";
     bool wasUp = g_dllUp;
     g_dllUp = ipc_ok(st);
@@ -481,11 +464,11 @@ static void build_ui() {
     mk(L"STATIC", L"", 0, X + 316, Y + 22, WID - 316, 18, ID_WALK_TXT, 0);
     mk(L"STATIC", L"参加プレイヤー", 0, X, Y + 66, 400, 18, ID_PEERS_LBL, 0);
     HWND pl = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, X, Y + 86, WID, 176, ID_PEERS_LV, 0, WS_EX_CLIENTEDGE);
-    lv_cols(pl, { {L"名前", 110}, {L"SteamID", 125}, {L"状態", 50}, {L"遅延(申告)", 70}, {L"tick差", 50}, {L"TPS", 40},{L"送信/s", 70}, {L"同期追加/s", 75}, {L"受信/s", 70}, {L"解析率", 55}, {L"受信解析率", 70}, {L"位置 (x, y, z)", 140}, {L"車両", 40},{L"最終通信", 60}, {L"凍結検知", 110} });
+    lv_cols(pl, { {L"名前", 110}, {L"SteamID", 125}, {L"状態", 50}, {L"遅延(申告)", 70}, {L"tick差", 50}, {L"TPS", 40},{L"送信/s", 70}, {L"同期追加/s", 75}, {L"受信/s", 70}, {L"解析率", 55}, {L"受信解析率", 70}, {L"位置 (x, y, z)", 140}, {L"車両", 40},{L"最終通信", 60} });
     mk(L"STATIC", L"車両", 0, X, Y + 272, 640, 18, ID_VEH_LBL, 0);
     mk(L"BUTTON", L"車両一覧を表示（デバッグ用）", WS_TABSTOP | BS_AUTOCHECKBOX, X + WID - 220, Y + 270, 220, 22, ID_VEH_CHK, 0);
     HWND vl = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, X, Y + 292, WID, 220, ID_VEH_LV, 0, WS_EX_CLIENTEDGE);
-    lv_cols(vl, { {L"ID", 50}, {L"グループ", 60}, {L"位置 (x, y, z)", 210}, {L"I_src", 50}, {L"受信者数", 60}, {L"受信者 (名前:間隔)", 400} });
+    lv_cols(vl, { {L"ID", 50}, {L"グループ", 60}, {L"位置 (x, y, z)", 210}, {L"I_src", 50}, {L"受信者数", 60}, {L"受信者 (名前:間隔、*=中継中)", 400} });
 
     // --- settings tab
     mk(L"STATIC", L"項目をクリックして値を編集し「適用」。適用した値は稼働中すぐ効きます。「iniに保存」で次回以降にも引き継がれます。",
@@ -514,21 +497,18 @@ static void build_ui() {
        0, X, Y, WID, 18, ID_DBG_NOTE, kDebugTab);
     mk(L"STATIC", L"プレイヤー", 0, X, Y + 26, WID, 18, ID_DBG_LBL, kDebugTab);
     HWND dl = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 46, WID, 200, ID_DBG_LV, kDebugTab, WS_EX_CLIENTEDGE);
-    lv_cols(dl, { {L"SteamID", 140}, {L"名前", 110}, {L"遅延(申告)", 70}, {L"tick差", 50}, {L"TPS", 40}, {L"位置 (x, y, z)", 150}, {L"凍結検知（pose静止 / 車両定義の未ack）", 450} });
+    lv_cols(dl, { {L"SteamID", 140}, {L"名前", 110}, {L"遅延(申告)", 70}, {L"tick差", 50}, {L"TPS", 40}, {L"位置 (x, y, z)", 150} });
     mk(L"STATIC", L"通信遮断 (debug.hold)：このプレイヤー宛の送信を指定 ms 間すべて棄却（再送しない）。同期の穴に対する挙動の実験用。", 0, X, Y + 258, WID, 18, ID_DBG_HOLD_LBL, kDebugTab);
     mk(L"EDIT", L"5000", WS_TABSTOP | ES_NUMBER, X, Y + 280, 80, 24, ID_DBG_HOLD_MS, kDebugTab, WS_EX_CLIENTEDGE);
     mk(L"BUTTON", L"遮断開始 (ms)", WS_TABSTOP | BS_PUSHBUTTON, X + 88, Y + 279, 130, 26, ID_DBG_HOLD, kDebugTab);
     mk(L"BUTTON", L"今すぐ解放", WS_TABSTOP | BS_PUSHBUTTON, X + 226, Y + 279, 110, 26, ID_DBG_RELEASE, kDebugTab);
-    mk(L"STATIC", L"緩和プローブ (debug.nudge)：次の tick メッセージに 1 回だけレコードを追加。凍結中のプレイヤーに試し、復帰するか観察。", 0, X, Y + 318, WID, 18, ID_DBG_NUDGE_LBL, kDebugTab);
+    mk(L"STATIC", L"緩和プローブ (debug.nudge)：次の tick メッセージに 1 回だけレコードを追加。止まったプレイヤーに試し、復帰するか観察。", 0, X, Y + 318, WID, 18, ID_DBG_NUDGE_LBL, kDebugTab);
     mk(L"BUTTON", L"テレポート (0x5E, 現在位置へ)", WS_TABSTOP | BS_PUSHBUTTON, X, Y + 340, 220, 26, ID_DBG_NUDGE_TP, kDebugTab);
     mk(L"BUTTON", L"タイル再ロード (0x45, 現在タイル)", WS_TABSTOP | BS_PUSHBUTTON, X + 228, Y + 340, 230, 26, ID_DBG_NUDGE_TILE, kDebugTab);
     mk(L"BUTTON", L"タイルアンロード (0x46, 現在タイル)", WS_TABSTOP | BS_PUSHBUTTON, X + 466, Y + 340, 240, 26, ID_DBG_NUDGE_UNLOAD, kDebugTab);
     mk(L"BUTTON", L"タイル再ロード (0x46 → 0.5 秒後 0x45)", WS_TABSTOP | BS_PUSHBUTTON, X, Y + 372, 260, 26, ID_DBG_NUDGE_RELOAD, kDebugTab);
     mk(L"BUTTON", L"DLL をアンロード (swctl unload)", WS_TABSTOP | BS_PUSHBUTTON, X + 604, Y + 372, 260, 26, ID_DBG_DLL_UNLOAD, kDebugTab);
     mk(L"STATIC", L"", 0, X, Y + 410, WID, 36, ID_DBG_RESULT, kDebugTab);
-    mk(L"STATIC", L"凍結検知の意味: 「pose」= 自機の位置報告が止まったまま、乗っている車両がサーバー側で動いている。「defs」= サーバーが送った車両定義を 0x29 で ack しない。"
-       L"どちらもクライアントのワールド更新が止まった署名（詳細: tools/swcap/README.md）。検知時は .log に FREEZE? 行と録画マーカーが自動で入ります。",
-       0, X, Y + 452, WID, 54, ID_DBG_HELP, kDebugTab);
 
     // --- log tab
     mk(L"BUTTON", L"ログファイルを書く (log) — captures\\session_<日時>.log。起動・設定変更・同期統計などのイベントを記録", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y, WID, 22, ID_LOGPKT_CHK, 3);

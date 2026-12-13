@@ -1,6 +1,6 @@
 // rec.h — C++ port of the msgType=8 record-length rules (mirror of tools/swcap/Records.cs).
-// Used in-process to (a) GATE mutation — we only ever touch a message our walker fully decodes —
-// and (b) locate 0x81 vehicle-sync records for edit/inject. Keep in lockstep with Records.cs:
+// Used in-process to GATE edits (we only ever touch a message our walker fully decodes) and by the
+// passive readers (tiles, vehicles, chat); also walks msgType 18 (walk18). Keep in lockstep with Records.cs:
 // every length rule here must match, or the offline validator and the live hook disagree.
 #pragma once
 #include <cstdint>
@@ -208,7 +208,7 @@ struct Walk {
     int  consumed;
     int  recordCount;      // declared count (body+16)
     int  walked;           // records actually decoded
-    int  first81;          // body offset of the first 0x81, or -1
+    int  firstPose;        // walk_client only: body offset of the first 0x2F (player pose), or -1
 };
 
 // Walk a msgType=8 message body (const1 at body[0]; records at body[20]).
@@ -220,10 +220,8 @@ inline Walk walk(const uint8_t* body, int len) {
     int off = 20;
     for (int i = 0; i < count; i++) {
         if (off >= len) break;
-        uint32_t tag = server_tag(U32(body, len, off));
         int L = decode_len(body, len, off);
         if (L <= 0) { w.consumed = off; w.walked = i; return w; }
-        if (tag == 0x81 && w.first81 < 0) w.first81 = off;
         off += L; w.walked = i + 1;
     }
     w.consumed = off;
@@ -293,7 +291,7 @@ inline int decode_client_len(const uint8_t* b, int len, int off) {
     return L;
 }
 
-// Walk a msgType=3 client body; first81 is reused for the offset of the first 0x2F (player pose).
+// Walk a msgType=3 client body; firstPose = offset of the first 0x2F (player pose).
 inline Walk walk_client(const uint8_t* body, int len) {
     Walk w{ false, 14, 0, 0, -1 };
     if (len < 14) { w.consumed = 0; return w; }
@@ -304,7 +302,7 @@ inline Walk walk_client(const uint8_t* body, int len) {
         if (off >= len) break;
         int L = decode_client_len(body, len, off);
         if (L <= 0) { w.consumed = off; w.walked = i; return w; }
-        if (body[off] == 0x2F && w.first81 < 0) w.first81 = off;
+        if (body[off] == 0x2F && w.firstPose < 0) w.firstPose = off;
         off += L; w.walked = i + 1;
     }
     w.consumed = off;

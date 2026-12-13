@@ -55,8 +55,8 @@ int main(int argc, char** argv) {
             tiles::reset(sid, ms); resets++;
         } else if (dir == 1 && mt == 3) {
             rec::Walk w = rec::walk_client(body, blen);
-            if (w.first81 >= 0 && w.first81 + 56 <= blen) {
-                Pose& p = pose[sid]; p.x = rdD(body + w.first81 + 28); p.z = rdD(body + w.first81 + 44); p.have = true;
+            if (w.firstPose >= 0 && w.firstPose + 56 <= blen) {
+                Pose& p = pose[sid]; p.x = rdD(body + w.firstPose + 28); p.z = rdD(body + w.firstPose + 44); p.have = true;
             }
             for (int i = 0, off = 14; i < w.walked && off < blen; i++) {
                 int L = rec::decode_client_len(body, blen, off); if (L <= 0) break;

@@ -27,8 +27,7 @@ tool; the bundled GUI / `swctl` use exactly this and nothing else.
 | `stats.get` | – | *status fields* + `peers[]` |
 | `peers.get` | – | `nowMs`, `peers[]` |
 | `vehicles.get` | – | `nowMs`, `vehicles[]` |
-| `relay.set` | `enabled` bool | `relay`, `mutate` |
-| `mutate.set` | `enabled` bool | (debug: X+50 offset demo) |
+| `relay.set` | `enabled` bool | `relay` — the sync relay (relay18) on / off |
 | `capture.start` | – | `captureFile` (rolls a new .swcap) |
 | `capture.stop` | – | – |
 | `capture.mark` | – | `mark` ordinal (error if not capturing) |
@@ -47,14 +46,14 @@ tool; the bundled GUI / `swctl` use exactly this and nothing else.
 behaviour of those is controlled live via `relay.set` / `capture.*`, and the port needs a restart.
 
 ### status fields
-`version protocol pid uptimeMs nowMs hooked hookError relay capturing mutate captureFile
+`version protocol pid uptimeMs nowMs hooked hookError relay capturing captureFile
 captureBytes logFile walkFailFile ipcPort ipcClients ipcRequests peerCount vehicleCount seq marks`
 `host` — `server64` (dedicated server) or `client` (the game `stormworks64.exe` hosting a listen
 server), decided at startup from the host exe. All commands behave the same in both.
-`freezeEvents` — freeze-detector onsets this session (all peers).
-`walk{type8 full partial appendOk appendBad dumped}` — record-walker understanding gate
-(`full/type8` = walk rate). `inject{sends appended rewritten bytes}` — relay totals.
-`relay18{on activePairs pairsStarted pairsStopped snapsStart snapsStop entriesAdded bytesAdded msgs ch2Rewrites ch2Frames refusedAppends budgetSkips paused stopNoTemplate stopUnsent rollbacks idleResets deferredSameTick sameTickNative nativeEntries stopOff stopNatX stopStale stopIsrc}` — msgType 18 relay (switched with `relay` / `relay.set`, like the 0x81 relay; `src/hook/relay18.h`, design in `目的と設計.md` §3.4). `on` = the switch (`relay`); `activePairs` = (recipient, vehicle) pairs now being fed; the rest are cumulative since injection: `pairsStarted/Stopped` (start / stop decisions committed), `snapsStart/Stop` (flag=1 entries), `entriesAdded` / `bytesAdded` / `msgs` (one msgType 18 message per type-8 frame at most; also counted in `inject` and `peers[].inj*` like the 0x81 relay), `ch2Rewrites` (native X set to `lag`) / `ch2Frames`, `refusedAppends` (frame refused; nothing committed), `budgetSkips` (per-recipient cap hit), `paused` (a due entry could not be built: source too old or too fast), `stopNoTemplate`, `stopUnsent` (pair stopped before any entry went out: no stop entry), `rollbacks` (Steam refused a frame with added entries; the pairs were put back so the snap / stop goes out again), `idleResets` (a source vehicle went idle; its history restarted at the idle pose), `deferredSameTick` (a start snap / stop held one tick because a native entry already went to the recipient at that tick; the client would drop it), `sameTickNative` (a native entry for the pair came at the same tick as an added one), `nativeEntries`, `stopOff / stopNatX / stopStale / stopIsrc` (stop decisions by reason: switched off, natX below `relayMinGap`, newest source sample older than 125 ticks, I_src too high).
+`walk{type8 full partial dumped}` — record-walker understanding gate
+(`full/type8` = walk rate). `inject{sends appended rewritten bytes}` — relay totals: frames with added
+entries, entries added, native ch2 entries whose X was rewritten (= `relay18.ch2Rewrites`), bytes added.
+`relay18{on activePairs pairsStarted pairsStopped snapsStart snapsStop entriesAdded bytesAdded msgs ch2Rewrites ch2Frames refusedAppends budgetSkips paused stopNoTemplate stopUnsent rollbacks idleResets deferredSameTick sameTickNative nativeEntries stopOff stopNatX stopStale stopIsrc}` — msgType 18 relay (switched with `relay` / `relay.set`; `src/hook/relay18.h`, design in `目的と設計.md` §3.4). `on` = the switch (`relay`); `activePairs` = (recipient, vehicle) pairs now being fed; the rest are cumulative since injection: `pairsStarted/Stopped` (start / stop decisions committed), `snapsStart/Stop` (flag=1 entries), `entriesAdded` / `bytesAdded` / `msgs` (one msgType 18 message per type-8 frame at most; also counted in `inject` and `peers[].inj*`), `ch2Rewrites` (native X set to `lag`) / `ch2Frames`, `refusedAppends` (frame refused; nothing committed), `budgetSkips` (per-recipient cap hit), `paused` (a due entry could not be built: source too old or too fast), `stopNoTemplate`, `stopUnsent` (pair stopped before any entry went out: no stop entry), `rollbacks` (Steam refused a frame with added entries; the pairs were put back so the snap / stop goes out again), `idleResets` (a source vehicle went idle; its history restarted at the idle pose), `deferredSameTick` (a start snap / stop held one tick because a native entry already went to the recipient at that tick; the client would drop it), `sameTickNative` (a native entry for the pair came at the same tick as an added one), `nativeEntries`, `stopOff / stopNatX / stopStale / stopIsrc` (stop decisions by reason: switched off, natX below `relayMinGap`, newest source sample older than 125 ticks, I_src too high).
 
 ### peers[] entry
 `steamId name connected firstSeenMs lastSeenMs lastTick sendCount sendBytes recvCount recvBytes
@@ -66,13 +65,6 @@ first chat line (the server's 0x01 echo carries the sender name, `protocol/ui-ch
 `type3`/`rwalkFull`/`rwalkPartial` are the client→server (msgType=3) counterparts of the walk KPI;
 `pos` is the player's last world position from client 0x2F (absent until one is seen), `posMs` its
 GetTickCount64 stamp (compare with `nowMs`).
-`freeze{frozenSinceMs reason events poseVeh poseStaticMs defReqs defAcks unackedMs pendingDefs[]}` — the
-client-freeze detector (`src/hook/freeze.h`, thresholds `freezePoseMs` / `freezeDefMs` in config).
-`frozenSinceMs` is 0 while healthy; `reason` is `pose` (the player's 0x2F pose has not changed for
-`poseStaticMs` while the vehicle it sits in, `poseVeh`, moved ≥ 20 m on the server), `defs` (a vehicle
-definition the server pushed in answer to the client's 0x1B request has had no 0x29 loaded-ack for
-`unackedMs`), or both. `pendingDefs` lists the unacked vehicle ids. Each onset also writes a
-`FREEZE?` line to the session .log and a capture marker. Present only for peers that sent a pose.
 `sync{clientTick clientTps framesBehind tickLag hbMs}` — the client's own sync report from its ~1 Hz
 0x34 heartbeat (`protocol/client.md`; the server relays the same clientTps / framesBehind in its 0x05
 player-list row, which is what the in-game player list shows as TPS / "+N f"). `clientTick` is the last
@@ -84,13 +76,17 @@ top. `connected` is false after the ch15 close byte or 5 s without any traffic t
 for over 10 minutes are dropped from the list (and from the DLL's table). Counters are per DLL lifetime.
 
 ### vehicles[] entry
-`id tick pos[3] rot[4] srcGap [group] feeds[{steamId,gap}]`
+`id tick pos[3] rot[4] bodies heavy srcGap [group] feeds[{steamId,gap,tick,relayed}]`
+Built from the ch2 msgType 18 entries the server sends to any peer (`src/hook/vehicles.h`). `tick` is the
+frame tick of the newest entry; `pos` / `rot` are the heavy body's (the one with absolute f64 coordinates;
+quaternion x, y, z, w); `bodies` the body count and `heavy` the heavy body's index.
 `group` is the spawn group id (a multi-body spawn shares one; equals the first vehicle's id), present
 only for vehicles whose 0x2B placement was seen while hooked.
-`srcGap` is I_src: the EMA of ticks between fresh position samples across all native feeds
-(0 = unknown yet).
-`feeds` lists which recipients receive this vehicle natively and their native gap in ticks
-(smallest gap ≈ the peer sitting in / nearest to it).
+`srcGap` is I_src: the smallest X (≤ 720) any peer got for this vehicle within 125 ticks of its newest
+entry (0 = idle everywhere). Compare `tick` with the world tick to see how old that is.
+`feeds` lists which recipients have this vehicle: `gap` = X of their last native entry (the server's
+cadence to them, a distance proxy; 16447 = idle), `tick` its frame tick, `relayed` = relay18 is feeding
+the vehicle to that peer. A vehicle leaves the list once every peer got its 0x2C (remove) or left.
 
 ## Example (Python)
 

@@ -15,9 +15,9 @@ int main(int argc, char** argv) {
     char hdr[7] = {0}; fread(hdr, 1, 6, f);
     if (hdr[0] != 'S' || hdr[5] != 0x02) { printf("not SWCAP v2\n"); return 1; }
 
-    uint64_t type8 = 0, full = 0, partial = 0, append_ok = 0, append_bad = 0;
+    uint64_t type8 = 0, full = 0, partial = 0;
     uint64_t t18 = 0, t18full = 0, t18entries = 0;
-    std::vector<uint8_t> buf, scratch;
+    std::vector<uint8_t> buf;
     for (;;) {
         uint8_t dir;
         if (fread(&dir, 1, 1, f) != 1) break;
@@ -41,23 +41,11 @@ int main(int argc, char** argv) {
         type8++;
         rec::Walk w = rec::walk(body, blen);
         if (w.full) full++; else partial++;
-        if (w.full && w.first81 >= 0) {                 // mirror the DLL append-sim
-            int rl = rec::decode_len(body, blen, w.first81);
-            if (rl > 0) {
-                scratch.assign(body, body + blen);
-                scratch.insert(scratch.end(), body + w.first81, body + w.first81 + rl);
-                uint32_t nc = rec::U32(scratch.data(), (int)scratch.size(), 16) + 1;
-                memcpy(scratch.data() + 16, &nc, 4);
-                rec::Walk w2 = rec::walk(scratch.data(), (int)scratch.size());
-                if (w2.full && w2.walked == (int)nc) append_ok++; else append_bad++;
-            }
-        }
     }
     fclose(f);
     printf("type8 ch0 SEND single-frame: %llu\n", (unsigned long long)type8);
     printf("  full   : %llu (%.2f%%)\n", (unsigned long long)full, type8 ? 100.0 * full / type8 : 0);
     printf("  partial: %llu\n", (unsigned long long)partial);
-    printf("  append-sim ok=%llu bad=%llu\n", (unsigned long long)append_ok, (unsigned long long)append_bad);
     printf("type18 ch2 SEND: %llu  full %llu (%.2f%%)  entries %llu\n", (unsigned long long)t18, (unsigned long long)t18full, t18 ? 100.0 * t18full / t18 : 0, (unsigned long long)t18entries);
     return 0;
 }

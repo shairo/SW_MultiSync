@@ -19,9 +19,9 @@
 #include "../common/u8path.h"
 #include "steam_min.h"
 #include "rec.h"
-#include "relay.h"
+#include "config.h"
 #include "stats.h"
-#include "freeze.h"
+#include "vehicles.h"
 #include "tiles.h"
 #include "t18dbg.h"
 #include "relay18.h"
@@ -60,24 +60,18 @@ static volatile bool g_hooked = false;   // vtable slots swapped
 static std::string g_hookError;          // why hooking failed (empty = ok / pending)
 constexpr uint64_t kCapCap = 4ull * 1024 * 1024 * 1024;   // 4 GB safety cap
 
-// ---- stage B: record-walker self-test + mutation demo ----
-// The self-test is PASSIVE: it walks every outgoing type=8 message with the C++ port of the record
-// rules and tallies whether it fully closes (understanding gate), plus simulates appending a 0x81
-// into a scratch buffer to prove the inject arithmetic re-walks cleanly. Nothing sent is changed.
-// The mutation demo (mutate.set, default OFF) copies the send buffer, adds a fixed offset to every
-// 0x81 body0 position, and sends the copy — a solo, visible confirmation that our 0x81 edits reach
-// the client. It only ever fires on a message the self-test fully decoded.
-static volatile bool g_mutate = false;                 // debug gate for the visible edit demo
-static volatile bool g_relay  = false;                 // gate for stage-C relay injection
+// ---- record-walker self-test ----
+// PASSIVE: walks every outgoing type=8 message with the C++ port of the record rules and tallies
+// whether it fully closes (understanding gate). Nothing sent is changed.
+static volatile bool g_relay  = false;                 // relay18 switch (IPC relay.set / relay=1 at startup)
 // Host process, decided once at startup: the dedicated server (server64.exe) or the game client
 // (stormworks64.exe) hosting a listen server. The client has no GameServer API, so only the way the
 // interface is found differs; relay and the rest behave the same. When the client is itself joined to
 // another server its sends are client streams (msgType 3), never type 8, so nothing is edited.
 static bool        g_client   = false;
 static const char* g_hostKind = "server64";            // "server64" or "client" (status/log)
-constexpr double kDemoOffset = 50.0;                    // units added to 0x81 body0 X in the demo
-static uint64_t g_stFull = 0, g_stPartial = 0, g_stType8 = 0, g_stAppendOk = 0, g_stAppendBad = 0;
-static uint8_t g_scratch[70000];                        // append-sim buffer; used only under g_cs
+static uint64_t g_stFull = 0, g_stPartial = 0, g_stType8 = 0;
+static uint64_t g_injSends = 0, g_injRecords = 0, g_injBytes = 0;   // relay18 totals (status inject{}); under g_cs
 
 // Bulk thinning: frames larger than this store only their first kBulkKeepHead bytes (transport
 // header + msg header + any filename prefix), enough to identify them, dropping the payload.
@@ -125,7 +119,7 @@ static void cap_event(uint8_t dir, uint64_t seq, uint64_t steamid,
 // the ini means no file at all, and flipping it on later just starts the file then.
 static char g_stamp[32] = {0};
 static void logf(const char* fmt, ...) {
-    if (!relay::g_cfg.log) return;
+    if (!config::g_cfg.log) return;
     if (!g_log) {
         char suffix[MAX_PATH];
         _snprintf_s(suffix, _TRUNCATE, "captures\\session_%s.log", g_stamp);
@@ -181,31 +175,15 @@ static void on_chat_echo(const std::string& text, const std::string& name, uint3
     if (pit != stats::g_peers.end() && pit->second.name.empty()) learn_name(hit, pit->second, name, "chat");
 }
 
-// Passive self-test on one type=8 message body (const1 at body[0]). Caller holds g_cs. Walks with
-// the C++ rules; on a fully-decoded message that contains a 0x81, also simulates appending a copy of
-// that 0x81 (recordCount++) into g_scratch and re-walks to prove the inject arithmetic closes. This
-// is the safety gate for stage C: mutation is only ever allowed on messages that pass here.
+// Passive self-test on one type=8 message body (const1 at body[0]). Caller holds g_cs.
 static rec::Walk selftest(const uint8_t* body, int blen) {
     g_stType8++;
     rec::Walk w = rec::walk(body, blen);
     if (w.full) g_stFull++; else g_stPartial++;
-
-    if (w.full && w.first81 >= 0) {
-        int rl = rec::decode_len(body, blen, w.first81);
-        if (rl > 0 && blen + rl <= (int)sizeof(g_scratch)) {
-            memcpy(g_scratch, body, blen);                       // copy body
-            memcpy(g_scratch + blen, body + w.first81, rl);      // append a duplicate 0x81
-            uint32_t nc = rec::U32(g_scratch, blen + rl, 16) + 1; // recordCount++
-            memcpy(g_scratch + 16, &nc, 4);
-            rec::Walk w2 = rec::walk(g_scratch, blen + rl);
-            if (w2.full && w2.walked == (int)nc) g_stAppendOk++; else g_stAppendBad++;
-        }
-    }
     if ((g_stType8 & 0xFF) == 0) {
-        logf("== selftest: type8=%llu full=%llu partial=%llu (%.1f%%)  append ok=%llu bad=%llu ==\n",
+        logf("== selftest: type8=%llu full=%llu partial=%llu (%.1f%%) ==\n",
              (unsigned long long)g_stType8, (unsigned long long)g_stFull,
-             (unsigned long long)g_stPartial, 100.0 * g_stFull / (double)g_stType8,
-             (unsigned long long)g_stAppendOk, (unsigned long long)g_stAppendBad);
+             (unsigned long long)g_stPartial, 100.0 * g_stFull / (double)g_stType8);
         logflush();
     }
     return w;
@@ -219,8 +197,8 @@ static rec::Walk selftest(const uint8_t* body, int blen) {
 static FILE* g_wf = nullptr;
 static char  g_wfPath[kPathMax] = {0};
 static void dump_walkfail(uint8_t dir, uint64_t seq, uint64_t sid, int32_t ch, int32_t flags, const rec::Walk& w, const void* data, uint32_t cub) {
-    if (!relay::g_cfg.dumpWalkFail) return;
-    if (stats::g_walkFailDumped >= (uint64_t)relay::g_cfg.dumpWalkFailMax) return;
+    if (!config::g_cfg.dumpWalkFail) return;
+    if (stats::g_walkFailDumped >= (uint64_t)config::g_cfg.dumpWalkFailMax) return;
     if (!g_wf) {
         char suffix[MAX_PATH];
         _snprintf_s(suffix, _TRUNCATE, "captures\\walkfail_%s.swcap", g_stamp);
@@ -241,46 +219,9 @@ static void dump_walkfail(uint8_t dir, uint64_t seq, uint64_t sid, int32_t ch, i
     logflush();
 }
 
-// Mutation demo: add a fixed offset to every 0x81 body0 (type1) X position in a message body,
-// in place. Same length (no recordCount/total change) → lowest-risk visible edit. `body` points into
-// a private scratch copy, never the caller's buffer. Only called on a self-test-full message.
-static void edit81_offset(uint8_t* body, int blen) {
-    int count = (int)rec::U32(body, blen, 16), off = 20;
-    for (int i = 0; i < count; i++) {
-        if (off >= blen) break;
-        uint32_t tag = rec::server_tag(rec::U32(body, blen, off));
-        int L = rec::decode_len(body, blen, off);
-        if (L <= 0) break;
-        if (tag == 0x81 && off + 14 < blen && body[off + 14] == 1) {  // body0 type1
-            int px = off + 15 + 16;                                    // skip type + float[4] rot
-            if (px + 8 <= blen) {
-                double x; memcpy(&x, body + px, 8); x += kDemoOffset; memcpy(body + px, &x, 8);
-            }
-        }
-        off += L;
-    }
-}
-
 static uint64_t write_marker();   // capture marker (defined with the capture control below)
 
-// Freeze detector verdict changes → log line + capture marker, so a live occurrence is stamped on the
-// same clock the analyzer uses (`swcap marks` / `swcap freeze`). Caller holds g_cs.
-static void freeze_report(uint64_t sid, int verdict, uint64_t now) {
-    const freeze::Peer& f = freeze::at(sid);
-    if (verdict > 0) {
-        std::string pend;
-        for (auto& kv : f.pending) { char b[24]; _snprintf_s(b, _TRUNCATE, "%s%u", pend.empty() ? "" : ",", (unsigned)kv.first); pend += b; }
-        uint64_t m = write_marker();
-        logf("== FREEZE? peer=%llu reason=%s pose=(%.1f,%.1f,%.1f) veh=%u static=%llums pendingDefs=[%s] mark=%llu ==\n",
-             (unsigned long long)sid, f.reason, f.sx, f.sy, f.sz, (unsigned)f.poseVeh,
-             (unsigned long long)(f.poseMs ? now - f.staticSinceMs : 0), pend.c_str(), (unsigned long long)m);
-    } else if (verdict < 0) {
-        logf("== FREEZE over: peer=%llu pose=(%.1f,%.1f,%.1f) ==\n", (unsigned long long)sid, f.sx, f.sy, f.sz);
-    }
-    logflush();
-}
-
-// ---- debug experiments for the freeze investigation (IPC debug.hold / debug.nudge) ----
+// ---- debug experiments from the client-freeze investigation (IPC debug.hold / debug.nudge) ----
 // debug.hold: every send to ONE peer is DROPPED (the game is told it was sent) until `ms` elapse or
 // debug.release. Nothing is queued or replayed: the peer simply misses everything the server said in
 // that window. Earlier version queued and flushed in order, which only showed the client waiting
@@ -289,7 +230,7 @@ static void freeze_report(uint64_t sid, int verdict, uint64_t now) {
 // request anything. The window ends lazily on the next send after the deadline (no thread).
 // debug.nudge: append records (a teleport 0x5E to the player's own position, a tile-load 0x45 for its
 // current tile, or raw hex) to the peer's NEXT fully-decoded type=8 message — one-shot probes of
-// "does X un-freeze a frozen client", tried while the freeze detector says frozen.
+// "does X un-freeze a frozen client".
 struct Hold { uint64_t untilMs = 0, startMs = 0, bytes = 0, msgs = 0; };
 static std::map<uint64_t, Hold> g_hold;                       // under g_cs
 struct Nudge {
@@ -309,8 +250,8 @@ static relay18::State g_r18;                                  // under g_cs; msg
 static relay18::Params r18_params() {
     relay18::Params p;
     p.enabled = g_relay;
-    p.lag = relay::g_cfg.lag; p.lagAuto = relay::g_cfg.relay18LagAuto != 0; p.relayMinGap = relay::g_cfg.relayMinGap; p.srcRatio = relay::g_cfg.srcRatio;
-    p.maxPerSend = relay::g_cfg.maxPerSend; p.budgetWindow = relay::g_cfg.budgetWindow; p.capKbpsPerPeer = relay::g_cfg.capKbpsPerPeer;
+    p.lag = config::g_cfg.lag; p.lagAuto = config::g_cfg.relay18LagAuto != 0; p.relayMinGap = config::g_cfg.relayMinGap; p.srcRatio = config::g_cfg.srcRatio;
+    p.maxPerSend = config::g_cfg.maxPerSend; p.budgetWindow = config::g_cfg.budgetWindow; p.capKbpsPerPeer = config::g_cfg.capKbpsPerPeer;
     return p;
 }
 constexpr uint64_t kReloadGapMs = 500;                        // 0x46 → 0x45 spacing for the reload probe (a few ticks apart)
@@ -401,13 +342,8 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     ps.sendCount++; ps.sendBytes += cub;
     // ch15 1-byte control: 0x01 session open, 0x02 close. Close marks the peer disconnected; any later
     // traffic re-marks it (stats::touch), so a rejoin shows up naturally.
-    if (ch == 15 && cub == 1 && b[0] == 0x02) { ps.connected = false; tiles::reset(sid, GetTickCount64()); relay18::reset_peer(g_r18, sid); }
-    // ch1 type=12 = a vehicle definition pushed to this peer (answer to its 0x1B request); the
-    // freeze detector waits for the matching 0x29 "loaded" ack from the client.
-    if (ch == 1 && head && blen >= 12 && *reinterpret_cast<const uint32_t*>(body + 4) == 12)
-        freeze::on_defpush(sid, *reinterpret_cast<const uint32_t*>(body + 8), GetTickCount64());
+    if (ch == 15 && cub == 1 && b[0] == 0x02) { ps.connected = false; tiles::reset(sid, GetTickCount64()); relay18::reset_peer(g_r18, sid); vehs::reset_peer(sid); }
     bool full = false;
-    int newcub = 0; uint8_t* inj = nullptr;
     if (type8) {
         ps.type8++;
         if (tick > ps.lastTick) ps.lastTick = tick;
@@ -416,11 +352,10 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         full = w.full;
         if (full) ps.walkFull++; else { ps.walkPartial++; tiles::on_gap(sid, GetTickCount64()); dump_walkfail(0, n, sid, ch, flags, w, data, cub); }
         if (full) {
-            relay::observe(sid, body, blen, tick);                   // passive: keep caches warm
-            for (int i = 0, off = 20, cnt = (int)rec::U32(body, blen, 16); i < cnt && off < blen; i++) {   // 0x2C = vehicle gone for this peer
+            vehs::on_type8(sid, body, blen);                          // spawn groups, removals (vehicles.get)
+            for (int i = 0, off = 20, cnt = (int)rec::U32(body, blen, 16); i < cnt && off < blen; i++) {
                 int L = rec::decode_len(body, blen, off); if (L <= 0) break;
-                if (rec::U32(body, blen, off) == 0x2C) freeze::on_remove(sid, rec::U32(body, blen, off + 4));
-                else if (rec::U32(body, blen, off) == 0x45) {   // tile load: i32 x · i32 z · u8 purchased
+                if (rec::U32(body, blen, off) == 0x45) {   // tile load: i32 x · i32 z · u8 purchased
                     int32_t x = (int32_t)rec::U32(body, blen, off + 4), z = (int32_t)rec::U32(body, blen, off + 8);
                     g_tileFlag[{ x, z }] = body[off + 12];
                     tiles::on_load(sid, x, z, body[off + 12], tick, GetTickCount64());
@@ -433,22 +368,6 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
                         on_chat_echo(std::string((const char*)body + off + 6, tn), clean_name(body + off + 8 + tn, nn), tick);
                 }
                 off += L;
-            }
-            if (g_relay) {                                           // build the injected copy
-                int cap = (int)cub + relay::kMaxPerSend * relay::kMaxRecLen;
-                inj = static_cast<uint8_t*>(malloc(cap));
-                if (inj) {
-                    uint64_t recBefore = relay::g_injRecords + relay::g_rewrites;
-                    newcub = relay::build_inject(sid, static_cast<const uint8_t*>(data), (int)cub, inj, cap, tick);
-                    if (newcub > 0) {
-                        ps.injSends++; ps.injBytes += (uint64_t)(newcub - (int)cub);
-                        ps.injRecords += (relay::g_injRecords + relay::g_rewrites) - recBefore;
-                    }
-                    if ((relay::g_injSends & 0x7F) == 0 && newcub > 0)
-                        logf("== relay: sends=%llu appended=%llu rewritten=%llu bytes=%llu ==\n",
-                             (unsigned long long)relay::g_injSends, (unsigned long long)relay::g_injRecords,
-                             (unsigned long long)relay::g_rewrites, (unsigned long long)relay::g_injBytes);
-                }
             }
         }
     }
@@ -500,6 +419,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         if (rw.full && rw.entries <= relay18::kMaxFrameEnt) {
             bool dense = false;
             for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
+            vehs::on_t18(sid, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);
             r18ch2 = relay18::on_ch2(g_r18, r18_params(), sid, b, cub, r18es, rw.entries, r18ch2cub, !dense);
         }
     }
@@ -567,14 +487,6 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     // Never the caller's buffer when edited; only ever edited when the message fully decoded.
     const uint8_t* outp = b; uint32_t outcub = cub; uint8_t* owned = nullptr;
     if (r18ch2) { owned = r18ch2; outp = r18ch2; outcub = r18ch2cub; }   // relay18: rewritten copy of a ch2 frame (never with inj)
-    if (inj) {
-        if (newcub > 0) { owned = inj; outp = inj; outcub = (uint32_t)newcub; }
-        else free(inj);
-    }
-    if (!owned && g_mutate && type8 && full) {
-        uint8_t* s = static_cast<uint8_t*>(malloc(cub));
-        if (s) { memcpy(s, data, cub); edit81_offset(s + 8, blen); owned = s; outp = s; }
-    }
     if (nudge.count > 0) {
         uint32_t nc = 0;
         uint8_t* s = append_records(outp, outcub, nudge.recs, nudge.count, nc);
@@ -637,10 +549,10 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         uint8_t* s5 = relay18::apply_type8(g_r18, r18_params(), sid, tick, outp, outcub, nc);
         if (s5) {
             r18sent = true;
-            uint64_t add = nc > outcub ? nc - outcub : 0;          // same telemetry as the 0x81 relay (GUI / watch read these)
+            uint64_t add = nc > outcub ? nc - outcub : 0;          // per-peer and total inject telemetry (GUI / watch read these)
             auto pit = stats::g_peers.find(sid);
             if (pit != stats::g_peers.end()) { pit->second.injSends++; pit->second.injBytes += add; pit->second.injRecords += g_r18.cnt.entriesAdded - r18ent0; }
-            relay::g_injSends++; relay::g_injBytes += add; relay::g_injRecords += g_r18.cnt.entriesAdded - r18ent0;
+            g_injSends++; g_injBytes += add; g_injRecords += g_r18.cnt.entriesAdded - r18ent0;
             if (owned) free(owned);
             owned = s5; outp = s5; outcub = nc;
             if (g_r18.cnt.msgs % 500 == 1)
@@ -724,23 +636,19 @@ static int32_t Hooked_Recv(void* self, int32_t ch, SteamNetworkingMessage_t** pp
                     if (n > 0 && n <= 64 && 10 + n <= blen) learn_name(sid, ps, clean_name(body + 10, n), "join");
                     tiles::reset(sid, now);                  // new client session: its tile set starts empty
                     relay18::reset_peer(g_r18, sid);         // ... and it has seen no relay18 start snap (timeouts send no ch15 close)
+                    vehs::reset_peer(sid);                   // ... and has no vehicles yet
                 }
                 if (rec::U32(body, blen, 0) == 1 && rec::U32(body, blen, 4) == 3) {
                     ps.type3++;
                     rec::Walk w = rec::walk_client(body, blen);
                     if (w.full) ps.rwalkFull++; else { ps.rwalkPartial++; dump_walkfail(1, n, sid, m->m_nChannel, m->m_nFlags, w, b, cub); }
-                    if (w.first81 >= 0 && w.first81 + 56 <= blen) {
-                        memcpy(&ps.px, body + w.first81 + 28, 8); memcpy(&ps.py, body + w.first81 + 36, 8); memcpy(&ps.pz, body + w.first81 + 44, 8);
+                    if (w.firstPose >= 0 && w.firstPose + 56 <= blen) {
+                        memcpy(&ps.px, body + w.firstPose + 28, 8); memcpy(&ps.py, body + w.firstPose + 36, 8); memcpy(&ps.pz, body + w.firstPose + 44, 8);
                         ps.posMs = now;
-                        relay::observe_pose(sid, ps.px, ps.py, ps.pz);   // distance LOD input (relay.h nat_gap_of)
-                        freeze::on_pose(sid, ps.px, ps.py, ps.pz, rec::U32(body, blen, w.first81 + 52), now);
                     }
-                    // vehicle definition handshake: 0x1B request / 0x29 loaded (both tag+3 · u32 vehId)
                     for (int i = 0, off = 14; i < w.walked && off < blen; i++) {
                         int L = rec::decode_client_len(body, blen, off); if (L <= 0) break;
-                        if (body[off] == 0x1B) freeze::on_defreq(sid, rec::U32(body, blen, off + 4), now);
-                        else if (body[off] == 0x29) freeze::on_defack(sid, rec::U32(body, blen, off + 4), now);
-                        else if (body[off] == 0x28)     // tile ack: i32 x · i32 z
+                        if (body[off] == 0x28)     // tile ack: i32 x · i32 z
                             tiles::on_ack(sid, (int32_t)rec::U32(body, blen, off + 4), (int32_t)rec::U32(body, blen, off + 8), now);
                         else if (body[off] == 0x02) {   // chat line: u16 n · text (L = 6 + n, walk-checked)
                             int tn = (int)rec::U16(body, blen, off + 4);
@@ -754,8 +662,6 @@ static int32_t Hooked_Recv(void* self, int32_t ch, SteamNetworkingMessage_t** pp
                         }
                         off += L;
                     }
-                    int verdict = freeze::check(sid, now, relay::g_cfg.freezePoseMs, relay::g_cfg.freezeDefMs);
-                    if (verdict) freeze_report(sid, verdict, now);
                 }
             }
         }
@@ -803,12 +709,12 @@ static uint64_t write_marker() {
 // live capture records the config used. Caller must hold g_cs.
 static int load_relay_config() {
     char ini[kPathMax];
-    int n = relay::load_config_file(BasePath(ini, kPathMax, "swhook.ini"));
+    int n = config::load_config_file(BasePath(ini, kPathMax, "swhook.ini"));
     if (n < 0) logf("== config: no swhook.ini, using defaults ==\n");
     else       logf("== config: swhook.ini loaded (%d keys) ==\n", n);
     logf("  ");
-    for (const relay::CfgField& f : relay::kCfgFields) {
-        char v[64]; relay::fmt_cfg(f, v, sizeof v);
+    for (const config::CfgField& f : config::kCfgFields) {
+        char v[64]; config::fmt_cfg(f, v, sizeof v);
         logf(" %s=%s", f.name, v);
     }
     logf("\n");
@@ -820,7 +726,7 @@ static int load_relay_config() {
 // Every handler runs on an IPC client thread; anything touching hook state takes g_cs.
 static void write_config(json::JsonW& w) {
     w.key("config").obj();
-    for (const relay::CfgField& f : relay::kCfgFields) w.kv(f.name, relay::get_cfg(f));
+    for (const config::CfgField& f : config::kCfgFields) w.kv(f.name, config::get_cfg(f));
     w.end();
 }
 static void write_status(json::JsonW& w) {
@@ -833,17 +739,16 @@ static void write_status(json::JsonW& w) {
     for (auto& r : stats::g_sendRc)
         w.key(std::to_string(r.first).c_str()).obj().kv("calls", r.second.calls).kv("bytes", r.second.bytes).end();
     w.end();
-    w.kvb("relay", g_relay).kvb("capturing", g_capturing && g_cap != nullptr).kvb("mutate", g_mutate);
+    w.kvb("relay", g_relay).kvb("capturing", g_capturing && g_cap != nullptr);
     w.kv("captureFile", g_capPath).kv("captureBytes", g_capBytes).kv("logFile", g_logPath).kv("walkFailFile", g_wfPath);
     w.kv("ipcPort", ipc::g_port).kv("ipcClients", (int)ipc::g_clients).kv("ipcRequests", (int)ipc::g_requests);
-    w.kv("peerCount", (int)stats::g_peers.size()).kv("vehicleCount", (int)relay::g_veh.size());
+    w.kv("peerCount", (int)stats::g_peers.size()).kv("vehicleCount", (int)vehs::g_veh.size());
     w.key("walk").obj()
         .kv("type8", g_stType8).kv("full", g_stFull).kv("partial", g_stPartial)
-        .kv("appendOk", g_stAppendOk).kv("appendBad", g_stAppendBad)
         .kv("dumped", stats::g_walkFailDumped).end();
     w.key("inject").obj()
-        .kv("sends", relay::g_injSends).kv("appended", relay::g_injRecords)
-        .kv("rewritten", relay::g_rewrites).kv("bytes", relay::g_injBytes).end();
+        .kv("sends", g_injSends).kv("appended", g_injRecords)
+        .kv("rewritten", g_r18.cnt.ch2Rewrites).kv("bytes", g_injBytes).end();
     w.key("relay18").obj().kvb("on", g_relay).kv("activePairs", relay18::active_pairs(g_r18))
         .kv("pairsStarted", g_r18.cnt.pairsStarted).kv("pairsStopped", g_r18.cnt.pairsStopped)
         .kv("snapsStart", g_r18.cnt.snapsStart).kv("snapsStop", g_r18.cnt.snapsStop)
@@ -854,7 +759,7 @@ static void write_status(json::JsonW& w) {
         .kv("sameTickNative", g_r18.cnt.sameTickNative).kv("nativeEntries", g_r18.cnt.nativeEntries)
         .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNatX", g_r18.cnt.stopWhy[2])
         .kv("stopStale", g_r18.cnt.stopWhy[3]).kv("stopIsrc", g_r18.cnt.stopWhy[4]).end();
-    w.kv("seq", g_seq).kv("marks", g_markCount).kv("freezeEvents", freeze::g_events);
+    w.kv("seq", g_seq).kv("marks", g_markCount);
 }
 static void write_peers(json::JsonW& w) {
     uint64_t now = GetTickCount64();
@@ -862,7 +767,7 @@ static void write_peers(json::JsonW& w) {
     w.key("peers").arr();
     for (auto& kv : stats::g_peers) {
         const stats::Peer& p = kv.second;
-        int vehs = 0; for (auto& g : relay::g_natGap) if (g.first.first == kv.first) vehs++;
+        int nveh = vehs::count_for(kv.first);
         bool connected = p.connected && now - p.lastSeenMs <= stats::kSilentMs;
         w.obj().kv("steamId", kv.first).kv("name", p.name).kvb("connected", connected)
          .kv("firstSeenMs", p.firstSeenMs).kv("lastSeenMs", p.lastSeenMs).kv("lastTick", p.lastTick)
@@ -871,40 +776,30 @@ static void write_peers(json::JsonW& w) {
          .kv("recvCount", p.recvCount).kv("recvBytes", p.recvBytes)
          .kv("injSends", p.injSends).kv("injBytes", p.injBytes).kv("injRecords", p.injRecords)
          .kv("type8", p.type8).kv("walkFull", p.walkFull).kv("walkPartial", p.walkPartial)
-         .kv("vehicles", vehs)
+         .kv("vehicles", nveh)
          .kv("type3", p.type3).kv("rwalkFull", p.rwalkFull).kv("rwalkPartial", p.rwalkPartial);
         if (p.hbMs) w.key("sync").obj().kv("clientTick", p.cliTick).kv("clientTps", p.cliTps)
                        .kv("framesBehind", p.cliBehind).kv("tickLag", p.tickLag).kv("hbMs", p.hbMs).end();
         if (p.posMs) w.key("pos").arr().num(p.px).num(p.py).num(p.pz).end().kv("posMs", p.posMs);
-        auto fit = freeze::g_peers.find(kv.first);
-        if (fit != freeze::g_peers.end()) {
-            const freeze::Peer& f = fit->second;
-            w.key("freeze").obj()
-             .kv("frozenSinceMs", f.frozenSinceMs).kv("reason", f.reason).kv("events", f.events)
-             .kv("poseVeh", (unsigned)f.poseVeh).kv("poseStaticMs", f.poseMs ? now - f.staticSinceMs : 0)
-             .kv("defReqs", f.defReqs).kv("defAcks", f.defAcks).kv("unackedMs", freeze::oldest_unacked_ms(f, now));
-            w.key("pendingDefs").arr(); for (auto& d : f.pending) w.num((double)d.first); w.end();
-            w.end();
-        }
         w.end();
     }
     w.end();
 }
 static void write_vehicles(json::JsonW& w) {
     w.key("vehicles").arr();
-    for (auto& kv : relay::g_veh) {
-        const relay::Veh& v = kv.second;
-        if (!v.has) continue;
-        w.obj().kv("id", (unsigned)kv.first).kv("tick", (unsigned)v.curT)
-         .key("pos").arr().num(v.cx).num(v.cy).num(v.cz).end()
-         .key("rot").arr().num((double)v.cq[0]).num((double)v.cq[1]).num((double)v.cq[2]).num((double)v.cq[3]).end()
-         .kv("srcGap", v.srcGap);   // I_src: EMA of ticks between fresh samples (0 = unknown)
-        auto grp = relay::g_group.find(kv.first);
-        if (grp != relay::g_group.end()) w.kv("group", (unsigned)grp->second);   // absent: spawned before we hooked
-        // which recipients see this vehicle, and how coarsely (native gap in ticks = distance proxy)
+    for (auto& [vid, v] : vehs::g_veh) {
+        w.obj().kv("id", (unsigned)vid).kv("tick", (unsigned)v.tick)
+         .key("pos").arr().num(v.pos[0]).num(v.pos[1]).num(v.pos[2]).end()
+         .key("rot").arr().num((double)v.rot[0]).num((double)v.rot[1]).num((double)v.rot[2]).num((double)v.rot[3]).end()
+         .kv("bodies", (unsigned)v.bodies).kv("heavy", (unsigned)v.heavy)
+         .kv("srcGap", (unsigned)vehs::src_gap(v));   // finest recent X across peers (0 = idle everywhere / none lately)
+        auto grp = vehs::g_group.find(vid);
+        if (grp != vehs::g_group.end()) w.kv("group", (unsigned)grp->second);   // absent: spawned before we hooked
+        // which recipients have this vehicle, and how coarsely (their last native X; > 720 = idle)
         w.key("feeds").arr();
-        for (auto& g : relay::g_natGap) if (g.first.second == kv.first)
-            w.obj().kv("steamId", g.first.first).kv("gap", (unsigned)g.second).end();
+        for (auto& [sid, f] : v.feeds)
+            w.obj().kv("steamId", sid).kv("gap", (unsigned)f.x).kv("tick", (unsigned)f.tick)
+             .kvb("relayed", relay18::is_active(g_r18, sid, vid)).end();
         w.end();
         w.end();
     }
@@ -968,14 +863,13 @@ static std::string ipc_handle(const std::string& line) {
         w.kvb("ok", true).kv("nowMs", GetTickCount64()); write_peers(w);
     } else if (cmd == "vehicles.get") {
         w.kvb("ok", true).kv("nowMs", GetTickCount64()); write_vehicles(w);
-    } else if (cmd == "relay.set" || cmd == "mutate.set") {
+    } else if (cmd == "relay.set") {
         bool en;
         if (!json::get_bool(line.c_str(), "enabled", en)) { w.kvb("ok", false).kv("error", "missing enabled"); }
         else {
-            if (cmd == "relay.set") { g_relay = en; logf("== RELAY inject %s (ipc) ==\n", en ? "ON" : "OFF"); }
-            else                    { g_mutate = en; logf("== MUTATE demo %s (ipc) ==\n", en ? "ON" : "OFF"); }
+            g_relay = en; logf("== RELAY %s (ipc) ==\n", en ? "ON" : "OFF");
             logflush();
-            w.kvb("ok", true).kvb("relay", g_relay).kvb("mutate", g_mutate);
+            w.kvb("ok", true).kvb("relay", g_relay);
         }
     } else if (cmd == "capture.start") {
         open_cap(); g_capturing = g_cap != nullptr;
@@ -990,18 +884,18 @@ static std::string ipc_handle(const std::string& line) {
     } else if (cmd == "config.get") {
         w.kvb("ok", true); write_config(w);
         w.key("fields").arr();
-        for (const relay::CfgField& f : relay::kCfgFields)
+        for (const config::CfgField& f : config::kCfgFields)
             w.obj().kv("name", f.name).kv("type", f.isInt ? "int" : "double").kvb("startupOnly", f.startupOnly).kv("help", f.help).end();
         w.end();
     } else if (cmd == "config.set") {
         std::string key; double val;
         if (!json::get_str(line.c_str(), "key", key) || !json::get_num(line.c_str(), "value", val))
             w.kvb("ok", false).kv("error", "need key and value");
-        else if (!relay::set_cfg(key.c_str(), val))
+        else if (!config::set_cfg(key.c_str(), val))
             w.kvb("ok", false).kv("error", "unknown key");
         else {
-            const relay::CfgField* f = relay::find_field(key.c_str());
-            double eff = f ? relay::get_cfg(*f) : val;
+            const config::CfgField* f = config::find_field(key.c_str());
+            double eff = f ? config::get_cfg(*f) : val;
             logf("== config.set %s=%g (ipc) ==\n", key.c_str(), eff); logflush();
             w.kvb("ok", true).kv("key", key).kv("value", eff).kvb("startupOnly", f ? f->startupOnly : false);
         }
@@ -1139,7 +1033,7 @@ static std::string ipc_handle(const std::string& line) {
         else w.kvb("ok", false).kv("error", "CreateThread failed");
     } else if (cmd == "config.save") {
         char ini[kPathMax];
-        bool ok = relay::save_config_file(BasePath(ini, kPathMax, "swhook.ini"));
+        bool ok = config::save_config_file(BasePath(ini, kPathMax, "swhook.ini"));
         logf("== config.save -> %s: %s ==\n", ini, ok ? "ok" : "FAILED"); logflush();
         w.kvb("ok", ok).kv("path", ini);
         if (!ok) w.kv("error", "write failed");
@@ -1203,8 +1097,8 @@ static DWORD WINAPI Worker(LPVOID) {
     // The .log opens lazily inside logf() once cfg.log is known.
     EnterCriticalSection(&g_cs);
     load_relay_config();
-    g_relay     = relay::g_cfg.relay   != 0;      // auto-enable relay if configured
-    g_capturing = relay::g_cfg.capture != 0;      // auto-start capture unless disabled
+    g_relay     = config::g_cfg.relay   != 0;      // auto-enable relay if configured
+    g_capturing = config::g_cfg.capture != 0;      // auto-start capture unless disabled
     if (g_capturing) {
         _snprintf_s(suffix, _TRUNCATE, "captures\\session_%s.swcap", stamp);
         g_cap = u8path::fopen(BasePath(g_capPath, kPathMax, suffix), "wb");
@@ -1215,9 +1109,9 @@ static DWORD WINAPI Worker(LPVOID) {
     LeaveCriticalSection(&g_cs);
 
     // Control plane up BEFORE the (possibly long) wait for Steam, so a GUI can already see status.
-    int ie = ipc::start(relay::g_cfg.ipcPort, ipc_handle);
-    if (ie) logf("== ipc: FAILED to listen on 127.0.0.1:%d (wsa error %d) ==\n", relay::g_cfg.ipcPort, ie);
-    else    logf("== ipc: listening on 127.0.0.1:%d ==\n", relay::g_cfg.ipcPort);
+    int ie = ipc::start(config::g_cfg.ipcPort, ipc_handle);
+    if (ie) logf("== ipc: FAILED to listen on 127.0.0.1:%d (wsa error %d) ==\n", config::g_cfg.ipcPort, ie);
+    else    logf("== ipc: listening on 127.0.0.1:%d ==\n", config::g_cfg.ipcPort);
     logflush();
 
     HMODULE api = nullptr;
