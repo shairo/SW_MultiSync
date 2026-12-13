@@ -333,7 +333,7 @@ static void render_webmap() {
     set(ID_WM_SRC_TXT, fmtw(L"中継の元データに入れた位置 %.0f 件   入れなかった: ひな形なし %.0f・停止中 %.0f・heavy≠0 %.0f・古い %.0f",
         N(ad, "addonSamples"), N(ad, "addonNoTmpl"), N(ad, "addonIdle"), N(ad, "addonHeavy"), N(ad, "addonOld")));
     if (!B(ad, "kindsKnown"))
-        set(ID_WM_KINDS_TXT, L"種類の一覧: MapViewer から未受信（届くまでは、チェックによらず全部の車両に使います）");
+        set(ID_WM_KINDS_TXT, L"種類の一覧: MapViewer から未受信（届くまでは、全部の車両を「そのほか」として扱います）");
     else
         set(ID_WM_KINDS_TXT, fmtw(L"種類の一覧: %.0f 台（更新 %.0f 回）   チェックなしで使わなかった位置 %.0f 件",
             N(ad, "kindVehicles"), N(ad, "kindUpdates"), N(ad, "kindSkipped")));
@@ -601,9 +601,9 @@ static void build_ui() {
     mk(L"BUTTON", L"戦車 (addonTank) — 車体だけ", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 236, 400, 22, ID_WM_TANK, kWebMapTab);
     mk(L"BUTTON", L"潜水艦 (addonSub)", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 260, 260, 22, ID_WM_SUB, kWebMapTab);
     mk(L"BUTTON", L"航空機 (addonAir)", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 284, 260, 22, ID_WM_AIR, kWebMapTab);
-    mk(L"BUTTON", L"そのほか (addonOther) — Torpedo・Bullet・Type なし", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 308, 400, 22, ID_WM_OTHER, kWebMapTab);
+    mk(L"BUTTON", L"そのほか (addonOther) — Torpedo・Bullet・Type なし。種類の一覧が無いときは全部の車両", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 308, 400, 22, ID_WM_OTHER, kWebMapTab);
     mk(L"STATIC", L"", 0, X + 16, Y + 336, WID - 16, 18, ID_WM_KINDS_TXT, kWebMapTab);
-    mk(L"STATIC", L"種類の一覧が一度も届いていないあいだは、チェックによらず全部の車両に使います。チェックを外した種類は、WebMap の位置が来なくなり、少しあとでゲーム本来の同期に戻ります。砲塔・砲（?bs）と fake_missile は、この版ではまだ使いません。",
+    mk(L"STATIC", L"種類の一覧が届いていないあいだ（MapViewer なしなど）は、全部の車両を「そのほか」として扱います。MapViewer なしで使うときは「そのほか」にチェックを入れてください。チェックを外した種類は、WebMap の位置が来なくなり、少しあとでゲーム本来の同期に戻ります。砲塔・砲（?bs）と fake_missile は、この版ではまだ使いません。",
        0, X, Y + 372, WID, 54, ID_WM_FOOT, kWebMapTab);
 
     // --- debug tab (developer only; the page always exists, its tab item only while debugUi=1)

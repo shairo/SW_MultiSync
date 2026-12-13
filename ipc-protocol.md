@@ -222,7 +222,7 @@ WebMap アドオンの車両の姿勢を受け取ります（Bridge が送りま
 ## `addon.kinds`
 
 車両の種類の一覧です（MapViewer 由来、Bridge が送ります）。一覧は毎回まるごと置き換えます。一覧にない車両は「Other」です。
-一度も来ていないときは、すべての車両が対象になります。
+一度も来ていないときは、すべての車両が「Other」です（`addonOther` が ON のときだけ使います）。
 
 ```
 → {"cmd":"addon.kinds","Missile":[16,17],"Ship":[3],"Tank":[],"SubMarine":[],"AirCraft":[9]}

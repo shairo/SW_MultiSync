@@ -15,6 +15,7 @@
 // construction; see docs/progress/webmap-vpos.md section 6).
 //
 // Usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T]
+//   --other0   : keep addonOther = 0 (the default): no kind list is sent, so every vehicle is Other and nothing may be fed
 //   --off-at T : addonPoses is switched off for batches arriving at world tick >= T: from then on no added entry may come
 //                from a history that still holds addon poses (relay18 drop_addon), and some history must have been dropped
 //   --fl1     : every batch fl = 1 (no arrival estimate: K must come from the matching alone)
@@ -99,11 +100,12 @@ struct Batch { uint32_t tc; uint32_t arrival; bool fl; };
 
 int main(int argc, char** argv) {
     if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T]\n"); return 1; }
-    uint32_t K = 12345; bool fl1 = false, corrupt = false; uint32_t offAt = 0; bool offSeen = false; uint32_t offTick = 0; uint64_t afterOff = 0;
+    uint32_t K = 12345; bool fl1 = false, corrupt = false; uint32_t offAt = 0; bool other0 = false; bool offSeen = false; uint32_t offTick = 0; uint64_t afterOff = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--fl1")) fl1 = true;
         else if (!strcmp(argv[i], "--corrupt")) corrupt = true;
         else if (!strcmp(argv[i], "--K") && i + 1 < argc) { K = (uint32_t)strtoul(argv[++i], nullptr, 10); }
+        else if (!strcmp(argv[i], "--other0")) other0 = true;
         else if (!strcmp(argv[i], "--off-at") && i + 1 < argc) { offAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }
     }
 
@@ -212,6 +214,8 @@ int main(int argc, char** argv) {
     relay18::State r;
     addon::State a;
     config::Cfg cfg;                                              // defaults: addonPoses 1, addonMissile 1, others 0
+    // No kind list is sent here, so every vehicle is Other: addonOther = 1 is how an operator without MapViewer uses the addon.
+    if (!other0) cfg.addonOther = 1;
     uint64_t batchesOut = 0, recordsOut = 0, fedOut = 0, badOut = 0;
     bool knownSeen = false, trustSeen = false; uint32_t knownAt = 0, trustAt = 0; std::string knownSrc;
     auto deliver = [&](const Batch& b) {
@@ -395,7 +399,12 @@ int main(int argc, char** argv) {
     if (entBytesBad) fail("appended bytes above the cap");
     if (chkSpacing) fail("added entries of one pair closer than gap");
     if (chkReg) fail("added entry X != gap or flag not 0/1");
-    if (corrupt) {
+    if (other0) {
+        printf("  --other0: fed %llu, entries from addon-fed sources %llu, kindSkipped %llu\n", (unsigned long long)a.fed,
+               (unsigned long long)stat.addonAdds, (unsigned long long)a.kindSkipped);
+        if (a.fed || stat.addonAdds) fail("addon poses used with no kind list and addonOther = 0");
+        if (!a.kindSkipped) fail("no record skipped by kind");
+    } else if (corrupt) {
         if (addon::trusted(a)) fail("corrupt addon was trusted (matching does not refuse)");
         if (stat.addonAdds) fail("corrupt addon still fed entries");
     } else {

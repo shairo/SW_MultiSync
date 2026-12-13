@@ -322,7 +322,8 @@ inline int on_kinds(State& a, const char* line) {
     return n;
 }
 inline bool kind_on(const State& a, const config::Cfg& cfg, uint32_t V) {
-    if (!a.kindsKnown) return true;                                // no list yet: every vehicle is fed
+    // No list yet (MapViewer not running / old, or before its first list): every vehicle is Other, so the switches mean
+    // what they say (only addonOther feeds then; the kinds not checked yet stay off).
     uint8_t k = kKindOther;
     auto it = a.kindOf.find(V); if (it != a.kindOf.end()) k = it->second;
     switch (k) {

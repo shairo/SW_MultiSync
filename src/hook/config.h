@@ -64,7 +64,7 @@ inline const CfgField kCfgFields[] = {
     {"addonTank",       true,  &Cfg::addonTank,       nullptr, false, "addon source on for tanks (addon.kinds)", "戦車の車両に、アドオンの姿勢を元データとして使う"},
     {"addonSub",        true,  &Cfg::addonSub,        nullptr, false, "addon source on for submarines (addon.kinds)", "潜水艦の車両に、アドオンの姿勢を元データとして使う"},
     {"addonAir",        true,  &Cfg::addonAir,        nullptr, false, "addon source on for aircraft (addon.kinds)", "航空機の車両に、アドオンの姿勢を元データとして使う"},
-    {"addonOther",      true,  &Cfg::addonOther,      nullptr, false, "addon source on for vehicles of no listed kind (addon.kinds)", "どの種類にも入らない車両に、アドオンの姿勢を元データとして使う"},
+    {"addonOther",      true,  &Cfg::addonOther,      nullptr, false, "addon source on for vehicles of no listed kind (addon.kinds); every vehicle until a kind list arrives", "どの種類にも入らない車両に、アドオンの姿勢を元データとして使う（種類の一覧が届くまでは全部の車両。MapViewer なしで使うときは 1）"},
 };
 constexpr int kCfgFieldCount = (int)(sizeof(kCfgFields) / sizeof(kCfgFields[0]));
 
