@@ -3,7 +3,7 @@
 // IPC client (ipc_client.h) polling the DLL once a second. Every action is one IPC command from
 // ipc-protocol.md — the GUI has no private path into the DLL.
 //
-// Layout: a fixed, DPI-scaled window with three tabs — Status (sync toggle, traffic, players,
+// Layout: a fixed, DPI-scaled window with three tabs — Status (injection state + inject, sync toggle, traffic, players,
 // vehicles), Settings (every config knob, editable, save/reload ini), Log/Capture.
 // Requires administrator (manifest below) because injecting into server64 (OpenProcess +
 // CreateRemoteThread) needs it.
@@ -62,9 +62,9 @@ static std::wstring name_of(uint64_t id) { auto it = g_names.find(id); return it
 enum {
     ID_TAB = 100, ID_TIMER = 1,
     // header
-    ID_SERVER_TXT, ID_DLL_TXT, ID_INJECT_BTN, ID_AUTO_CHK, ID_VERSION_TXT,
+    ID_SERVER_TXT, ID_DLL_TXT, ID_INJECT_BTN, ID_AUTO_CHK, ID_INJ_SEP,
     // status tab
-    ID_RELAY_BTN, ID_RELAY_NOTE, ID_TRAFFIC_TXT, ID_WALK_TXT, ID_PEERS_LV, ID_VEH_LV, ID_PEERS_LBL, ID_VEH_LBL, ID_VEH_CHK,
+    ID_RELAY_BTN, ID_RELAY_NOTE, ID_STATE_LBL, ID_TRAFFIC_TXT, ID_WALK_TXT, ID_PEERS_LV, ID_VEH_LV, ID_PEERS_LBL, ID_VEH_LBL, ID_VEH_CHK,
     // settings tab
     ID_CFG_LV, ID_CFG_NAME, ID_CFG_EDIT, ID_CFG_APPLY, ID_CFG_HELP, ID_CFG_SAVE, ID_CFG_RELOAD, ID_CFG_NOTE, ID_CFG_DEFAULT,
     // startup tab (edits swhook.ini directly; no DLL needed)
@@ -254,14 +254,42 @@ static void render_header() {
     }
     set(ID_DLL_TXT, d);
     EnableWindow(H(ID_INJECT_BTN), pid && !g_dllUp);
-    set(ID_VERSION_TXT, fmtw(L"GUI v%hs  /  DLL %hs", SWHOOK_VERSION, g_dllUp ? ("v" + g_dllVersion).c_str() : "-"));
+    std::wstring title = fmtw(L"SW MultiSync v%hs", SWHOOK_VERSION) + (g_dllUp ? L"  (DLL v" + W(g_dllVersion) + L")" : L"");
+    wchar_t cur[256]; GetWindowTextW(g_wnd, cur, 256);
+    if (title != cur) SetWindowTextW(g_wnd, title.c_str());
+}
+
+// State rows on the status tab: a label followed by every state that item can be in; the current
+// one is highlighted (painted in WM_CTLCOLORSTATIC), the rest stay grey.
+enum Chip { CH_OFF, CH_ON, CH_WAIT, CH_ERR };
+struct StateRow { const wchar_t* label; std::vector<std::pair<const wchar_t*, Chip>> states; };
+static const StateRow kRows[] = {
+    { L"同期改善", { {L"無効", CH_ERR}, {L"有効", CH_ON} } },
+    { L"録画",     { {L"停止", CH_ON}, {L"録画中", CH_WAIT} } },
+};
+static const int kRowCount = 2, kChipBase = 2000;          // chip id = kChipBase + row*10 + state
+static std::map<int, Chip> g_chip;                          // chip id -> colour it is painted with
+static void row_sel(int row, int sel) {                     // sel < 0: nothing highlighted
+    const StateRow& R = kRows[row];
+    for (int i = 0; i < (int)R.states.size(); i++) {
+        int id = kChipBase + row * 10 + i;
+        Chip c = i == sel ? R.states[i].second : CH_OFF;
+        if (g_chip[id] != c) { g_chip[id] = c; InvalidateRect(H(id), nullptr, TRUE); }
+    }
+}
+static void render_chips() {
+    // nothing highlighted until the hook is up (server not running, not injected, not answering, hook pending/failed)
+    bool live = g_dllUp && g_hooked;
+    row_sel(0, !live ? -1 : g_relay ? 1 : 0);
+    row_sel(1, !live ? -1 : g_capturing ? 1 : 0);
 }
 
 static void render_status() {
     const char* o = g_status.c_str();
     bool up = g_dllUp;
+    render_chips();
     EnableWindow(H(ID_RELAY_BTN), up && g_hooked);
-    set(ID_RELAY_BTN, !up ? L"同期改善: —" : g_relay ? L"同期改善: ON（クリックで停止）" : L"同期改善: OFF（クリックで開始）");
+    set(ID_RELAY_BTN, !up ? L"同期改善を開始" : g_relay ? L"同期改善を停止" : L"同期改善を開始");
     if (!up) { set(ID_TRAFFIC_TXT, L"通信量: —"); set(ID_WALK_TXT, L"解析率: —"); return; }
     const char* walk = json::find_value(o, "walk"); const char* inj = json::find_value(o, "inject");
     double t8 = walk ? N(walk, "type8") : 0, full = walk ? N(walk, "full") : 0;
@@ -445,29 +473,39 @@ static void set_debug_ui(bool on) {
 
 static void build_ui() {
     // header
-    mk(L"STATIC", L"", 0, 12, 10, 300, 20, ID_SERVER_TXT);
-    mk(L"STATIC", L"", 0, 12, 32, 460, 20, ID_DLL_TXT);
-    mk(L"BUTTON", L"今すぐ注入", WS_TABSTOP | BS_PUSHBUTTON, 480, 10, 110, 26, ID_INJECT_BTN);
-    mk(L"BUTTON", L"サーバー起動を検出したら自動で注入", WS_TABSTOP | BS_AUTOCHECKBOX, 600, 12, 300, 22, ID_AUTO_CHK);
-    mk(L"STATIC", L"", SS_RIGHT, 600, 34, 300, 20, ID_VERSION_TXT);
-
-    g_tab = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, 12, 60, 888, 560, ID_TAB);
+    g_tab = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, 12, 10, 888, 610, ID_TAB);
     const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・録画" };
     for (int i = 0; i < kTabs - 1; i++) { TCITEMW it{}; it.mask = TCIF_TEXT; it.pszText = (LPWSTR)names[i]; SendMessageW(g_tab, TCM_INSERTITEMW, i, (LPARAM)&it); }
-    const int X = 24, Y = 92, WID = 864;   // page area
+    const int X = 24, Y = 42, WID = 864;   // page area
 
     // --- status tab
-    HWND rb = mk(L"BUTTON", L"", WS_TABSTOP | BS_PUSHBUTTON, X, Y, 300, 40, ID_RELAY_BTN, 0);
-    mk(L"STATIC", L"※ 一度注入すればこの画面を閉じても効き続けます（サーバーを終了するまで）", 0, X, Y + 44, 400, 18, ID_RELAY_NOTE, 0);
+    // injection: server / DLL state, inject button, auto-inject, and the note that belongs with them
+    mk(L"STATIC", L"", 0, X, Y, 440, 20, ID_SERVER_TXT, 0);
+    mk(L"STATIC", L"", 0, X, Y + 22, 440, 20, ID_DLL_TXT, 0);
+    mk(L"BUTTON", L"今すぐ注入", WS_TABSTOP | BS_PUSHBUTTON, X + 460, Y - 2, 110, 26, ID_INJECT_BTN, 0);
+    mk(L"BUTTON", L"サーバー起動を検出したら自動で注入", WS_TABSTOP | BS_AUTOCHECKBOX, X + 580, Y, 284, 22, ID_AUTO_CHK, 0);
+    mk(L"STATIC", L"※ 一度注入すればこの画面を閉じても効き続けます（サーバーを終了するまで）", 0, X, Y + 44, WID, 18, ID_RELAY_NOTE, 0);
+    mk(L"STATIC", L"", SS_ETCHEDHORZ, X, Y + 70, WID, 2, ID_INJ_SEP, 0);
+    // state rows (one per item, every possible state shown, current one highlighted); the toggle sits beside the 同期改善 row
+    for (int r = 0; r < kRowCount; r++) {
+        int ry = Y + 80 + r * 28;
+        mk(L"STATIC", kRows[r].label, SS_CENTERIMAGE, X, ry, 80, 24, r == 0 ? ID_STATE_LBL : 0, 0);
+        for (int i = 0; i < (int)kRows[r].states.size(); i++) {
+            int id = kChipBase + r * 10 + i;
+            mk(L"STATIC", kRows[r].states[i].first, SS_CENTER | SS_CENTERIMAGE | WS_BORDER, X + 84 + i * 96, ry, 90, 24, id, 0);
+            g_chip[id] = CH_OFF;
+        }
+    }
+    HWND rb = mk(L"BUTTON", L"同期改善を開始", WS_TABSTOP | BS_PUSHBUTTON, X + WID - 200, Y + 76, 200, 32, ID_RELAY_BTN, 0);
     SendMessageW(rb, WM_SETFONT, (WPARAM)g_fontBig, TRUE);
-    mk(L"STATIC", L"", 0, X + 316, Y + 2, WID - 316, 18, ID_TRAFFIC_TXT, 0);
-    mk(L"STATIC", L"", 0, X + 316, Y + 22, WID - 316, 18, ID_WALK_TXT, 0);
-    mk(L"STATIC", L"参加プレイヤー", 0, X, Y + 66, 400, 18, ID_PEERS_LBL, 0);
-    HWND pl = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, X, Y + 86, WID, 176, ID_PEERS_LV, 0, WS_EX_CLIENTEDGE);
+    mk(L"STATIC", L"", 0, X, Y + 140, WID, 18, ID_TRAFFIC_TXT, 0);
+    mk(L"STATIC", L"", 0, X, Y + 160, WID, 18, ID_WALK_TXT, 0);
+    mk(L"STATIC", L"参加プレイヤー", 0, X, Y + 184, 400, 18, ID_PEERS_LBL, 0);
+    HWND pl = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, X, Y + 204, WID, 170, ID_PEERS_LV, 0, WS_EX_CLIENTEDGE);
     lv_cols(pl, { {L"名前", 110}, {L"SteamID", 125}, {L"状態", 50}, {L"遅延(申告)", 70}, {L"tick差", 50}, {L"TPS", 40},{L"送信/s", 70}, {L"同期追加/s", 75}, {L"受信/s", 70}, {L"解析率", 55}, {L"受信解析率", 70}, {L"位置 (x, y, z)", 140}, {L"車両", 40},{L"最終通信", 60} });
-    mk(L"STATIC", L"車両", 0, X, Y + 272, 640, 18, ID_VEH_LBL, 0);
-    mk(L"BUTTON", L"車両一覧を表示（デバッグ用）", WS_TABSTOP | BS_AUTOCHECKBOX, X + WID - 220, Y + 270, 220, 22, ID_VEH_CHK, 0);
-    HWND vl = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, X, Y + 292, WID, 220, ID_VEH_LV, 0, WS_EX_CLIENTEDGE);
+    mk(L"STATIC", L"車両", 0, X, Y + 384, 640, 18, ID_VEH_LBL, 0);
+    mk(L"BUTTON", L"車両一覧を表示（デバッグ用）", WS_TABSTOP | BS_AUTOCHECKBOX, X + WID - 220, Y + 382, 220, 22, ID_VEH_CHK, 0);
+    HWND vl = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, X, Y + 404, WID, 166, ID_VEH_LV, 0, WS_EX_CLIENTEDGE);
     lv_cols(vl, { {L"ID", 50}, {L"グループ", 60}, {L"位置 (x, y, z)", 210}, {L"I_src", 50}, {L"受信者数", 60}, {L"受信者 (名前:間隔、*=中継中)", 400} });
 
     // --- settings tab
@@ -599,7 +637,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0; }
     case WM_TIMER: poll(); return 0;
-    case WM_CTLCOLORSTATIC: SetBkMode((HDC)wp, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_CTLCOLORSTATIC: {
+        auto it = g_chip.find(GetDlgCtrlID((HWND)lp));
+        if (it != g_chip.end()) {
+            static const COLORREF bg[] = { RGB(235,235,235), RGB(200,235,205), RGB(255,240,190), RGB(250,210,210) };
+            static const COLORREF fg[] = { RGB(160,160,160), RGB(20,100,40), RGB(130,90,0), RGB(170,30,30) };
+            static HBRUSH br[4];
+            if (!br[0]) for (int i = 0; i < 4; i++) br[i] = CreateSolidBrush(bg[i]);
+            SetBkColor((HDC)wp, bg[it->second]); SetTextColor((HDC)wp, fg[it->second]);
+            return (LRESULT)br[it->second];
+        }
+        SetBkMode((HDC)wp, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_WINDOW); }
     case WM_DESTROY: KillTimer(h, ID_TIMER); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
