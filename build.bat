@@ -16,16 +16,16 @@ if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS ^
    /Fe:"%OUT%\swhook.dll" /Fo:"%OUT%\\" ^
    "%ROOT%src\hook\dllmain.cpp" "%OUT%\swhook.res" ^
-   /link kernel32.lib user32.lib ws2_32.lib
+   /link kernel32.lib user32.lib ws2_32.lib ole32.lib
 if errorlevel 1 exit /b 1
 
 echo === plugins\webmap.dll ===
 if not exist "%OUT%\plugins" mkdir "%OUT%\plugins"
 if not exist "%OUT%\pluginobj" mkdir "%OUT%\pluginobj"
-cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWPLUGIN_BUILD_DLL ^
+cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL ^
    /Fe:"%OUT%\plugins\webmap.dll" /Fo:"%OUT%\pluginobj\\" ^
-   "%ROOT%plugins\webmap\webmap.cpp" ^
-   /link /IMPLIB:"%OUT%\pluginobj\webmap.lib" kernel32.lib
+   "%ROOT%plugins\webmap\webmap.cpp" "%ROOT%plugins\webmap\webmap_gui.cpp" ^
+   /link /IMPLIB:"%OUT%\pluginobj\webmap.lib" kernel32.lib user32.lib gdi32.lib comctl32.lib ole32.lib
 if errorlevel 1 exit /b 1
 
 echo === inject.exe ===
@@ -53,7 +53,7 @@ cl /nologo /std:c++17 /O2 /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS ^
    /Fe:"%OUT%\SWMultiSync.exe" /Fo:"%OUT%\\" ^
    "%ROOT%src\gui\gui.cpp" "%OUT%\gui.res" ^
    /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" ^
-   kernel32.lib user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ws2_32.lib
+   kernel32.lib user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ws2_32.lib ole32.lib
 if errorlevel 1 exit /b 1
 
 copy /y "%OUT%\swhook.dll" "%OUT%\..\swhook.dll" >nul

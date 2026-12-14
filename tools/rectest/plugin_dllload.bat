@@ -23,11 +23,12 @@ set FAIL=0
 
 echo === isolated hook DLL ===
 cl %CL_OPT% /c /Fo:"%OUT%\obj\dllmain.obj" "%ROOT%\src\hook\dllmain.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\swhook.dll" /IMPLIB:"%OUT%\obj\swhook.lib" "%OUT%\obj\dllmain.obj" kernel32.lib user32.lib ws2_32.lib || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\swhook.dll" /IMPLIB:"%OUT%\obj\swhook.lib" "%OUT%\obj\dllmain.obj" kernel32.lib user32.lib ws2_32.lib ole32.lib || exit /b 1
 
 echo === WebMap DLL ===
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /c /Fo:"%OUT%\obj\webmap.obj" "%ROOT%\plugins\webmap\webmap.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\webmap.dll" /IMPLIB:"%OUT%\obj\webmap.lib" "%OUT%\obj\webmap.obj" kernel32.lib || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\webmap.obj" "%ROOT%\plugins\webmap\webmap.cpp" || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\webmap_gui.obj" "%ROOT%\plugins\webmap\webmap_gui.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\webmap.dll" /IMPLIB:"%OUT%\obj\webmap.lib" "%OUT%\obj\webmap.obj" "%OUT%\obj\webmap_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib ole32.lib || exit /b 1
 
 echo === test plug-in DLLs ===
 call :fixture provider 1 || exit /b 1

@@ -38,9 +38,10 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
   (per-peer counters), `tiles.h` (per-peer ledger of server tile load/unload + client acks, reported
   by `?unstuck`), `t18dbg.h` (`debug.t18` experiments), `ipc.h` (control-plane transport).
 - `src/common/` — `version.h` (single version string) and `json.h` (dependency-free writer +
-  flat reader), shared by the DLL and the C++ clients.
-- `src/pluginapi/swplugin.h` — the only native plug-in ABI definition. `plugins/` contains independently built
-  plug-in DLLs; `plugins/webmap/` is the WebMap implementation and must not be linked into the hook DLL.
+  reader), shared by the DLL and the C++ clients; `ipc_client.h` is the shared IPC client.
+- `src/pluginapi/swplugin.h` and `swplugin_gui.h` — independent server and GUI native plug-in ABIs.
+  `plugins/` contains independently built plug-in DLLs; `plugins/webmap/` (`webmap_gui.cpp`,
+  `webmap_gui_logic.h`) is the WebMap implementation and must not be linked into the hook DLL.
 - `src/inject/` — `injector.h` (shared LoadLibrary-via-CreateRemoteThread core) and the tiny
   `inject.exe` wrapper around it.
 - `src/swctl/` — `swctl.exe`, the CLI client: inject, status/peers/vehicles/watch, relay, capture,
@@ -48,12 +49,15 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 - `src/gui/` — `SWMultiSync.exe`, the Win32 GUI (no deps, requireAdministrator manifest): watches
   for server64.exe, auto-injects, then polls the DLL over IPC. Startup-only keys (`relay`,
   `capture`, `ipcPort`, `autoInject`, `pluginsEnabled`) are edited on its startup tab by reading/writing swhook.ini
-  directly via `config.h`; everything else goes through IPC.
+  directly via `config.h`; everything else goes through IPC. `plugin_gui_host.h` loads a protected
+  local copy for a plugin subtab, falls back to the generic settings/status table, and scopes GUI IPC.
 - `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` applies `rec.h` to real captures
   (type-8 and msgType 18 walk rates); `test_relay18` replays `relay18.h` over a capture and checks
   every added / rewritten entry (must print `RESULT: ok`); `test_t18` checks `debug.t18` edits;
   `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring; `test_dist` pairs 0x81
-  dETA with recipient-vehicle distance (old captures only, see protocol/sync.md). Build each from a
+  dETA with recipient-vehicle distance (old captures only, see protocol/sync.md). GUI plug-in checks
+  use `test_swplugin_gui_abi.c`, `test_plugin_gui_host.cpp`, and `test_webmap_gui.cpp`, launched by
+  `tools/rectest/plugin_gui_tests.bat`. Build each from a
   vcvars64 shell: `cl /std:c++17 /O2 /EHsc /utf-8 /Fe:build\test_x.exe tools\rectest\test_x.cpp`.
 - Server tag numbering changed twice (protocol.md top): captures from the 2026-11 update up to game v1.15.27 need
   `--pre1528`, captures from before the 2026-11 update need `--legacy`, on every `swcap` command and `test_*` tool.
@@ -87,8 +91,9 @@ DLL from any process: the listener comes up before the Steam wait.
   out of the GUI, the swctl usage text and the end-user README (VAC risk). See hooking.md.
 - Debug IPC commands (`debug.hold`, `debug.nudge`) alter what a real client receives — experiments
   only, never on by default, never in the GUI; every use is logged.
-- Keep `src/pluginapi/swplugin.h` compatible with already-built plug-in DLLs. Additive fields and callbacks
-  are appended and increase the ABI minor version. Increase the ABI major version for any change
+- Keep both `src/pluginapi/swplugin.h` and `swplugin_gui.h` compatible with already-built plug-in DLLs.
+  Their ABI versions are independent. Additive fields and callbacks are appended and increase the ABI
+  minor version. Increase the ABI major version for any change
   to an existing field's layout or meaning, ownership, callback phase/order, or host-call behavior;
   never silently reuse an ABI value. Keep `plugin-api.md` in sync and verify the required
   `swplugin_describe` and `swplugin_init` exports. The host must tolerate individual load failures

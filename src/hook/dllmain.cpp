@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <objbase.h>
 #include <cstdio>
 #include <cstdint>
 #include <cstdarg>
@@ -66,6 +67,22 @@ static uint64_t g_seq = 0;               // global, ordered across send+recv
 static uint64_t g_capBytes = 0;
 static uint64_t g_markCount = 0;         // marker ordinal
 static uint64_t g_startMs = 0;           // GetTickCount64 at Worker start
+static std::string g_instance;            // GUID unique to this DLL lifetime
+static std::string new_instance_id() {
+    GUID guid{}; wchar_t wide[40]{};
+    if (CoCreateGuid(&guid) == S_OK && StringFromGUID2(guid, wide, _countof(wide))) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+        std::string value(n > 0 ? (size_t)n : 0, '\0');
+        if (n > 0) { WideCharToMultiByte(CP_UTF8, 0, wide, -1, &value[0], n, nullptr, nullptr); value.resize((size_t)n - 1); }
+        return value;
+    }
+    LARGE_INTEGER qpc{}; QueryPerformanceCounter(&qpc);
+    char fallback[80]; _snprintf_s(fallback, _TRUNCATE, "{%08lx-%04lx-%04lx-%04lx-%012llx}",
+        (unsigned long)GetCurrentProcessId(), (unsigned long)(GetTickCount64() >> 32),
+        (unsigned long)GetTickCount64() & 0xffff, (unsigned long)(qpc.QuadPart >> 48),
+        (unsigned long long)qpc.QuadPart);
+    return fallback;
+}
 static volatile bool g_capturing = true; // gate: capture.start / capture.stop
 static volatile bool g_hooked = false;   // vtable slots swapped
 static std::string g_hookError;          // why hooking failed (empty = ok / pending)
@@ -781,7 +798,7 @@ static void write_config_fields(json::JsonW& w) {
 }
 static void write_status(json::JsonW& w) {
     uint64_t now = GetTickCount64();
-    w.kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL);
+    w.kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL).kv("instance", g_instance);
     w.kv("pid", (unsigned)GetCurrentProcessId()).kv("uptimeMs", now - g_startMs).kv("nowMs", now);
     w.kvb("hooked", g_hooked).kv("hookError", g_hookError);
     w.kv("host", g_hostKind);
@@ -892,6 +909,114 @@ static bool plugin_config_snapshot(const std::string& id, PluginConfigSnapshot& 
 }
 static void append_ipc_id(json::JsonW& w, const std::string& line) {
     std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);
+}
+struct GuiScope {
+    bool enabled = false;
+    std::string id, instance, plugin, version;
+};
+static bool mentions_gui_scope(const std::string& line) {
+    return json::find_value(line.c_str(), "expectedInstance") != nullptr ||
+        json::find_value(line.c_str(), "expectedPlugin") != nullptr ||
+        json::find_value(line.c_str(), "expectedPluginVersion") != nullptr;
+}
+static bool read_gui_scope(const std::string& line, GuiScope& scope) {
+    std::vector<json::ObjectField> fields;
+    if (!json::scan_object(line, fields)) {
+        scope.enabled = mentions_gui_scope(line);
+        return !scope.enabled;
+    }
+    for (const json::ObjectField& field : fields) {
+        if (field.name == "expectedInstance" || field.name == "expectedPlugin" || field.name == "expectedPluginVersion") {
+            scope.enabled = true; break;
+        }
+    }
+    if (!scope.enabled) return true;
+    if (!json::get_str(line.c_str(), "id", scope.id) || scope.id.empty() || scope.id.size() > 128 ||
+        !json::get_str(line.c_str(), "expectedInstance", scope.instance) || scope.instance.empty() ||
+        !json::get_str(line.c_str(), "expectedPlugin", scope.plugin) || scope.plugin.empty() ||
+        !json::get_str(line.c_str(), "expectedPluginVersion", scope.version) || scope.version.empty()) return false;
+    return true;
+}
+static std::string scope_error(const GuiScope& scope, const char* error = "stale_plugin") {
+    json::JsonW w; w.obj().kvb("ok", false);
+    if (!scope.id.empty()) w.kv("id", scope.id);
+    w.kv("instance", g_instance).kv("error", error).end(); return w.out;
+}
+static std::string decorate_gui_reply(const std::string& reply, const GuiScope& scope) {
+    if (!scope.enabled) return reply;
+    std::vector<json::ObjectField> fields;
+    if (!json::scan_object(reply, fields)) return scope_error(scope);
+    std::string replyId, instance;
+    const bool hasId = json::get_str(reply.c_str(), "id", replyId);
+    const bool hasInstance = json::get_str(reply.c_str(), "instance", instance);
+    if ((hasId && replyId != scope.id) || (hasInstance && instance != g_instance)) return scope_error(scope);
+    size_t end = reply.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos || reply[end] != '}') return scope_error(scope);
+    std::string out = reply.substr(0, end);
+    if (!hasId) { std::string escaped; json::escape_into(escaped, scope.id.c_str()); out += ",\"id\":\"" + escaped + "\""; }
+    if (!hasInstance) { std::string escaped; json::escape_into(escaped, g_instance.c_str()); out += ",\"instance\":\"" + escaped + "\""; }
+    out += '}'; return out;
+}
+static bool raw_string(const std::string* raw, std::string& value) {
+    if (!raw) return false;
+    std::string wrapped = "{\"v\":" + *raw + "}";
+    return json::get_str(wrapped.c_str(), "v", value);
+}
+static bool raw_bool(const std::string* raw, bool& value) {
+    if (!raw) return false;
+    std::string wrapped = "{\"v\":" + *raw + "}";
+    return json::get_bool(wrapped.c_str(), "v", value);
+}
+static bool raw_number(const std::string* raw) {
+    if (!raw) return false;
+    std::string wrapped = "{\"v\":" + *raw + "}"; double value = 0;
+    return json::get_num(wrapped.c_str(), "v", value) && std::isfinite(value);
+}
+static bool valid_gui_scope(const std::string& line, const std::string& command, const GuiScope& scope) {
+    if (!scope.enabled) return true;
+    if (scope.instance != g_instance) return false;
+    std::vector<json::ObjectField> fields;
+    if (!json::scan_object(line, fields)) return false;
+    auto required = [&](const char* name) { return json::object_value(fields, name) != nullptr; };
+    if (!required("id") || !required("expectedInstance") || !required("expectedPlugin") || !required("expectedPluginVersion")) return false;
+    pluginhost::Slot* owner = nullptr;
+    EnterCriticalSection(&g_cs);
+    if (g_plugins) {
+        for (auto& candidate : g_plugins->host.slots)
+            if (candidate->active && candidate->meta.id == scope.plugin && candidate->meta.versionText == scope.version) {
+                owner = candidate.get(); break;
+            }
+    }
+    bool valid = false;
+    if (owner && command == "config.set") {
+        auto cmdRaw = json::object_value(fields, "cmd"); std::string requestCommand;
+        if (raw_string(cmdRaw, requestCommand) && requestCommand == command) {
+            std::string key, plugin; bool defaults = false;
+            const std::string* keyRaw = json::object_value(fields, "key");
+            const std::string* valueRaw = json::object_value(fields, "value");
+            const std::string* pluginRaw = json::object_value(fields, "plugin");
+            const std::string* defaultsRaw = json::object_value(fields, "defaults");
+            if (keyRaw && valueRaw && !pluginRaw && !defaultsRaw && fields.size() == 7 && raw_string(keyRaw, key) && raw_number(valueRaw)) {
+                const std::string prefix = scope.plugin + ".";
+                if (key.compare(0, prefix.size(), prefix) == 0) {
+                    std::string local = key.substr(prefix.size());
+                    for (const pluginhost::ConfigValue& cfg : owner->configs) if (cfg.key == local) { valid = true; break; }
+                }
+            } else if (!keyRaw && !valueRaw && pluginRaw && defaultsRaw && fields.size() == 7 && *defaultsRaw == "true" &&
+                raw_string(pluginRaw, plugin) && plugin == scope.plugin && raw_bool(defaultsRaw, defaults)) valid = defaults;
+            // A scoped config operation may contain only its operation fields and the four host fields.
+            for (const json::ObjectField& f : fields) {
+                if (f.name != "cmd" && f.name != "id" && f.name != "expectedInstance" &&
+                    f.name != "expectedPlugin" && f.name != "expectedPluginVersion" &&
+                    f.name != "key" && f.name != "value" && f.name != "plugin" && f.name != "defaults") valid = false;
+            }
+        }
+    } else if (owner && command != "config.set") {
+        auto commandOwner = g_plugins->host.commands.find(command);
+        valid = commandOwner != g_plugins->host.commands.end() && commandOwner->second == owner;
+    }
+    LeaveCriticalSection(&g_cs);
+    return valid;
 }
 static std::string config_set_ipc(const std::string& line) {
     json::JsonW w; w.obj().kvb("ok", false); append_ipc_id(w, line);
@@ -1114,17 +1239,21 @@ static DWORD WINAPI UnloadThread(LPVOID) {
 }
 
 static std::string ipc_handle(const std::string& line) {
+    GuiScope scope;
+    if (!read_gui_scope(line, scope)) return scope_error(scope);
     std::string cmd;
     if (!json::get_str(line.c_str(), "cmd", cmd)) {
+        if (scope.enabled) return scope_error(scope);
         json::JsonW missing; missing.obj().kvb("ok", false).kv("error", "missing cmd").end(); return missing.out;
     }
+    if (scope.enabled && !valid_gui_scope(line, cmd, scope)) return scope_error(scope);
     if (cmd == "config.set") {
         std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
-        return config_set_ipc(line);
+        return decorate_gui_reply(config_set_ipc(line), scope);
     }
     if (cmd == "config.reload") {
         std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
-        return config_reload_ipc(line);
+        return decorate_gui_reply(config_reload_ipc(line), scope);
     }
     json::JsonW w; w.obj();
     std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);   // echoed for clients that pipeline
@@ -1160,10 +1289,10 @@ static std::string ipc_handle(const std::string& line) {
         w.kvb("ok", m != 0).kv("mark", m);
         if (!m) w.kv("error", "not capturing");
     } else if (cmd == "config.get") {
-        w.kvb("ok", true); write_config(w); write_config_fields(w);
+        w.kvb("ok", true).kv("instance", g_instance); write_config(w); write_config_fields(w);
     } else if (g_plugins && g_plugins->host.has_command(cmd)) {
         std::string reply = g_plugins->host.ipc(line.c_str());
-        LeaveCriticalSection(&g_cs); return reply;
+        LeaveCriticalSection(&g_cs); return decorate_gui_reply(reply, scope);
     } else if (cmd == "debug.hold" || cmd == "debug.release") {
         uint64_t sid = 0; double ms = 5000;
         if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }
@@ -1303,7 +1432,7 @@ static std::string ipc_handle(const std::string& line) {
     }
     LeaveCriticalSection(&g_cs);
     w.end();
-    return w.out;
+    return decorate_gui_reply(w.out, scope);
 }
 
 static void* swap_slot(int index, void* repl) {
@@ -1337,6 +1466,7 @@ static DWORD WINAPI Worker(LPVOID) {
 
     InitializeCriticalSection(&g_cs);
     g_startMs = GetTickCount64();
+    g_instance = new_instance_id();
 
     SYSTEMTIME st; GetLocalTime(&st);
     char* stamp = g_stamp;
