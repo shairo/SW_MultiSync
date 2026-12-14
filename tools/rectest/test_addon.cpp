@@ -14,7 +14,11 @@
 // measure of the extrapolation, not of the matching: the addon is built from those same poses, so matching agrees by
 // construction; see docs/progress/webmap-vpos.md section 6).
 //
-// Usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T]
+// Usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T] [--stop-at T] [--badquat] [--other0]
+//   --stop-at T: the Bridge stops: batches arriving at world tick >= T are not delivered. Once the addon poses are older than
+//                kAddonStaleTicks no entry may come from a history that still holds them, and the runs must end
+//   --badquat  : every vehicle id divisible by 7 is sent with a zero quaternion (a failed read): refused, never fed
+// Every mode: no run may stay on with an empty history (it would rewrite the native X to gap with nothing between).
 //   --other0   : keep addonOther = 0 (the default): no kind list is sent, so every vehicle is Other and nothing may be fed
 //   --off-at T : addonPoses is switched off for batches arriving at world tick >= T: from then on no added entry may come
 //                from a history that still holds addon poses (relay18 drop_addon), and some history must have been dropped
@@ -99,13 +103,16 @@ struct Batch { uint32_t tc; uint32_t arrival; bool fl; };
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T]\n"); return 1; }
+    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T] [--stop-at T] [--badquat] [--other0]\n"); return 1; }
+    uint32_t stopAt = 0; bool stopSeen = false; uint32_t stopTick = 0; uint64_t afterStop = 0; bool badquat = false; uint64_t emptyActive = 0;
     uint32_t K = 12345; bool fl1 = false, corrupt = false; uint32_t offAt = 0; bool other0 = false; bool offSeen = false; uint32_t offTick = 0; uint64_t afterOff = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--fl1")) fl1 = true;
         else if (!strcmp(argv[i], "--corrupt")) corrupt = true;
         else if (!strcmp(argv[i], "--K") && i + 1 < argc) { K = (uint32_t)strtoul(argv[++i], nullptr, 10); }
         else if (!strcmp(argv[i], "--other0")) other0 = true;
+        else if (!strcmp(argv[i], "--badquat")) badquat = true;
+        else if (!strcmp(argv[i], "--stop-at") && i + 1 < argc) { stopAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }
         else if (!strcmp(argv[i], "--off-at") && i + 1 < argc) { offAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }
     }
 
@@ -200,6 +207,7 @@ int main(int argc, char** argv) {
             double pos[3]; float rot[4];
             if (!interp_nat(kv.second, W, pos, rot)) continue;
             if (corrupt) pos[0] += 20.0;
+            if (badquat && kv.first % 7 == 0) rot[0] = rot[1] = rot[2] = rot[3] = 0;
             char buf[320];
             snprintf(buf, sizeof buf, "%s[%u,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g]", first ? "" : ",", kv.first,
                      pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3]);
@@ -219,6 +227,7 @@ int main(int argc, char** argv) {
     uint64_t batchesOut = 0, recordsOut = 0, fedOut = 0, badOut = 0;
     bool knownSeen = false, trustSeen = false; uint32_t knownAt = 0, trustAt = 0; std::string knownSrc;
     auto deliver = [&](const Batch& b) {
+        if (stopAt && b.arrival >= stopAt) { if (!stopSeen) { stopSeen = true; stopTick = b.arrival; } return; }   // the Bridge stopped
         std::string line = build_line(b);
         int fed = 0;
         if (offAt && b.arrival >= offAt && cfg.addonPoses) { cfg.addonPoses = 0; offSeen = true; offTick = b.arrival; }
@@ -290,6 +299,14 @@ int main(int argc, char** argv) {
             uint32_t tick = ftick;
             std::vector<relay18::Added> log; uint32_t nc = 0;
             uint8_t* c = relay18::apply_type8(r, p, e.sid, tick, buf, stored, nc, &log);
+            // no run stays on with an empty history once something is due (the native X would stay rewritten to gap)
+            for (auto& [vid, pr] : r.peers[e.sid].pairs) {
+                if (!pr.active || pr.stopPending || !pr.hasNat) continue;
+                int32_t since = (int32_t)(tick - relay18::newest_of(pr));
+                if (since < p.gap || (pr.natX <= p.gap && since <= pr.natX)) continue;
+                auto sit = r.srcs.find(vid);
+                if (sit == r.srcs.end() || sit->second.hist.n == 0) emptyActive++;
+            }
             if (!c) continue;
             t8Edited++;
             bool prefOk = nc > stored && rec::U32(c, (int)nc, 0) == 0 && rec::U32(c, (int)nc, 4) == nc - 8 &&
@@ -330,6 +347,7 @@ int main(int argc, char** argv) {
                 lastAny[key] = tick;
                 auto sit = r.srcs.find(ad.vid);
                 if (offSeen && (int32_t)(tick - offTick) > 10 && sit != r.srcs.end() && sit->second.addonTick != 0) afterOff++;
+                if (stopSeen && (int32_t)(tick - stopTick) > relay18::kAddonStaleTicks + 10 && sit != r.srcs.end() && sit->second.addonTick != 0) afterStop++;
                 bool fed = sit != r.srcs.end() && sit->second.addonFed(tick);
                 if (!fed || i >= (size_t)wm.entries) continue;
                 stat.addonAdds++; stat.addonVids.insert(ad.vid);
@@ -359,7 +377,7 @@ int main(int argc, char** argv) {
     printf("  K: injected %u; offsetKnown %d, offset %lld (%s), source %s, first known at batch arrival %u (world %u)\n",
            K, a.kKnown ? 1 : 0, (long long)a.k, (a.kKnown && a.k == (int64_t)K) ? "equal" : "DIFFERENT",
            addon::source_name(a), knownSeen ? knownAt : 0, knownSeen ? knownAt : 0);
-    printf("  trusted: %s (vehicles matched %zu)\n", addon::trusted(a) ? "yes" : "no", a.matched.size());
+    printf("  trusted: %s (vehicles matched %zu)\n", addon::trusted(a) ? "yes" : "no", addon::recent(a.matched, a.nowT));
     if (trustSeen) printf("    trusted from batch arrival (world tick) %u\n", trustAt);
     printf("  verification: ok %llu, bad %llu, band %llu; quatOrder %d, quatHits [%llu %llu %llu %llu]\n",
            (unsigned long long)a.matchOk, (unsigned long long)a.matchBad, (unsigned long long)a.matchBand, a.quatOrder,
@@ -399,6 +417,22 @@ int main(int argc, char** argv) {
     if (entBytesBad) fail("appended bytes above the cap");
     if (chkSpacing) fail("added entries of one pair closer than gap");
     if (chkReg) fail("added entry X != gap or flag not 0/1");
+    printf("  empty-history runs left on: %llu; addonStale %llu, addonHandback %llu, emptyStops %llu, badQuat %llu\n",
+           (unsigned long long)emptyActive, (unsigned long long)r.cnt.addonStale, (unsigned long long)r.cnt.addonHandback,
+           (unsigned long long)r.cnt.emptyStops, (unsigned long long)a.badQuat);
+    if (emptyActive) fail("a run stayed on with an empty history");
+    if (badquat) {
+        bool fedBad = false; for (uint32_t v : stat.addonVids) if (v % 7 == 0) fedBad = true;
+        if (!a.badQuat) fail("--badquat: no zero quaternion refused");
+        if (fedBad) fail("--badquat: a vehicle sent with a zero quaternion was fed");
+    }
+    if (stopAt) {
+        printf("  --stop-at %u: stopped at %u, entries from addon-holding histories after the stale time %llu\n", stopAt, stopTick,
+               (unsigned long long)afterStop);
+        if (!stopSeen) fail("--stop-at tick never reached");
+        if (afterStop) fail("entries built from stale addon poses after the Bridge stopped");
+        if (!r.cnt.addonStale) fail("no stale addon history dropped after the Bridge stopped");
+    }
     if (other0) {
         printf("  --other0: fed %llu, entries from addon-fed sources %llu, kindSkipped %llu\n", (unsigned long long)a.fed,
                (unsigned long long)stat.addonAdds, (unsigned long long)a.kindSkipped);
@@ -409,7 +443,7 @@ int main(int argc, char** argv) {
         if (stat.addonAdds) fail("corrupt addon still fed entries");
     } else {
         if (!a.kKnown || a.k != (int64_t)K) fail("K not found / not equal to the injected K");
-        if (!addon::trusted(a)) fail("addon not trusted");
+        if (!trustSeen) fail("addon never trusted");   // (it may lapse by the end: no match in the last kTrustTicks)
         if (!stat.addonAdds) fail("no entry added from an addon-fed source");
         if (offAt) {
             printf("  --off-at %u: switched off at %u, entries from addon-holding histories after it %llu, histories dropped %llu\n",

@@ -40,6 +40,10 @@ constexpr double kOkDot       = 0.98;   // ... and some quaternion ordering has 
 constexpr double kBadDist     = 2.0;    // verification: mismatch when farther than this (m) ...
 constexpr double kBadDot      = 0.9;    // ... or every ordering has |dot| below this
 constexpr int    kTrustVehicles = 3;    // distinct vehicles that must match before the addon is trusted
+constexpr uint32_t kTrustTicks = 7500;  // ... within this many world ticks (2 min): trust lapses when the matching stops
+                                        // (the moving match that pins K counts for the whole K: fast vehicles may be rare)
+constexpr double kQuatNormMin = 0.9, kQuatNormMax = 1.1;   // an addon quaternion outside this norm is refused (a failed read)
+constexpr double kPosMax      = 1e7;    // |x|, |y|, |z| above this (m) is refused
 constexpr int    kBadStreak   = 3;      // consecutive mismatches that switch one vehicle's addon feed off
 constexpr int    kGapFirst    = 3;      // addon spacing of a vehicle's first sample (ticks)
 constexpr int    kGapMax      = 30;     // addon spacing clamp (ticks)
@@ -74,8 +78,9 @@ struct State {
     bool anyTc = false; uint32_t lastTc = 0;
     // ---- vehicles ----
     std::unordered_map<uint32_t, Veh> veh;
-    std::unordered_set<uint32_t> matched;                          // vehicles that matched under the current K
-    std::unordered_set<uint32_t> matchedMoving;                    // ... of them, matched while moving >= kMinStep per tick (a K one tick off would miss)
+    std::unordered_map<uint32_t, uint32_t> matched;                // vehicle -> world tick of its last match under the current K
+    std::unordered_map<uint32_t, uint32_t> matchedMoving;          // ... of a match while moving >= 2 x kOkDist per tick (a K one tick off would miss)
+    uint32_t nowT = 0;                                             // newest world tick of a native pose seen (on_t18)
     std::unordered_map<uint32_t, uint8_t> kindOf; bool kindsKnown = false;
     // ---- verification ----
     uint64_t matchOk = 0, matchBad = 0, matchBand = 0;
@@ -86,12 +91,21 @@ struct State {
     Diag diag[kDiagRing] = {}; int nDiag = 0, diagHead = 0;
     std::vector<Pend> pending;
     // ---- counters ----
+    uint64_t badQuat = 0;
     uint64_t batches = 0, samples = 0, fed = 0, bad = 0, ignored = 0, staleBatches = 0, epChanges = 0, resets = 0;
     uint64_t arrSamples = 0, arrSkipped = 0, voteCount = 0, kindUpdates = 0, kindSkipped = 0;
 };
 
 // A vehicle at rest matches under any K, so trust also needs one match of a moving vehicle (it pins K to the tick).
-inline bool trusted(const State& a) { return a.kKnown && a.matched.size() >= (size_t)kTrustVehicles && !a.matchedMoving.empty(); }
+// Only matches within the last kTrustTicks count: once the vehicles that matched are gone and nothing matches any more,
+// the trust lapses (the next matches restore it). The moving match pins K, so it counts as long as K stays.
+inline size_t recent(const std::unordered_map<uint32_t, uint32_t>& m, uint32_t now) {
+    size_t n = 0; for (auto& [v, t] : m) if ((int32_t)(now - t) <= (int32_t)kTrustTicks) n++;
+    return n;
+}
+inline bool trusted(const State& a) {
+    return a.kKnown && recent(a.matched, a.nowT) >= (size_t)kTrustVehicles && !a.matchedMoving.empty();
+}
 inline const char* source_name(const State& a) {
     switch (a.src) { case 1: return "arrival"; case 2: return "matched"; case 3: return "matched-override"; }
     return "none";
@@ -250,8 +264,8 @@ inline bool verify(State& a, Veh& h, uint32_t V, uint32_t T, const double P[3], 
             int top = 0; for (int o = 1; o < kQuatOrders; o++) if (a.quatHits[o] > a.quatHits[top]) top = o;
             if (top != a.quatOrder) { a.quatOrder = top; a.dropFed = true; a.matched.clear(); a.matchedMoving.clear(); }
         }
-        a.matched.insert(V); h.streak = 0; h.bad = false;
-        if (step >= 2 * kOkDist) a.matchedMoving.insert(V);   // a K one tick off would be >= 2 x kOkDist away
+        a.matched[V] = T; h.streak = 0; h.bad = false;
+        if (step >= 2 * kOkDist) a.matchedMoving[V] = T;     // a K one tick off would be >= 2 x kOkDist away
     } else if (d > kBadDist || useDot < kBadDot) {
         a.matchBad++;
         if (++h.streak >= kBadStreak) h.bad = true;
@@ -292,6 +306,7 @@ inline void on_t18(State& a, uint32_t tick, const uint8_t* body, int blen, const
         if (it == a.veh.end() || it->second.n == 0) continue;
         Veh& h = it->second;
         if (h.hasLast && h.lastTick == tick) continue;
+        if ((int32_t)(tick - a.nowT) > 0) a.nowT = tick;
         int o = rec::t18_body_off(e, e.heavy);
         if (o + 40 > blen) continue;
         double P[3]; float rot[4];
@@ -344,7 +359,7 @@ inline bool kind_on(const State& a, const config::Cfg& cfg, uint32_t V) {
 inline int on_batch(State& a, relay18::State& r, const relay18::Params& p, const config::Cfg& cfg, const char* line, uint32_t nowTick, int& fedOut) {
     fedOut = 0; (void)p;   // relay18 Params: unused since the gap relay (observe_addon needs none); kept for the callers
     double tcd;
-    if (!json::get_num(line, "tc", tcd) || tcd < 0 || tcd > 4294967295.0) { a.bad++; return -1; }
+    if (!json::get_num(line, "tc", tcd) || tcd < 0 || tcd > 4294967295.0 || tcd != std::floor(tcd)) { a.bad++; return -1; }
     uint32_t tc = (uint32_t)tcd;
     const char* data = json::find_value(line, "data");
     if (!data || *data != '[') { a.bad++; return -1; }
@@ -365,11 +380,16 @@ inline int on_batch(State& a, relay18::State& r, const relay18::Params& p, const
     a.lastOn = cfg.addonPoses != 0;
     if (a.dropFed) { relay18::drop_all_addon(r); a.dropFed = false; }
     int parsed = 0;
+    const bool tr = trusted(a);                                     // once per batch (it counts the recent matches)
     json::for_each_elem(data, [&](const char* e) {
         double v[8];
         if (*e != '[' || json::arr_nums(e, v, 8) != 8) { a.bad++; return; }
         for (double c : v) if (!std::isfinite(c)) { a.bad++; return; }
-        if (v[0] < 0 || v[0] > 4294967295.0) { a.bad++; return; }
+        if (v[0] < 0 || v[0] > 4294967295.0 || v[0] != std::floor(v[0])) { a.bad++; return; }
+        if (std::fabs(v[1]) > kPosMax || std::fabs(v[2]) > kPosMax || std::fabs(v[3]) > kPosMax) { a.bad++; return; }
+        double qn = std::sqrt(v[4] * v[4] + v[5] * v[5] + v[6] * v[6] + v[7] * v[7]);
+        if (qn < kQuatNormMin || qn > kQuatNormMax) { a.badQuat++; return; }   // a failed read (zero quaternion): not a pose
+        for (int c = 4; c < 8; c++) v[c] /= qn;                               // the addon rounds: unit length again
         uint32_t V = (uint32_t)v[0];
         parsed++; a.samples++;
         Veh& h = a.veh[V];
@@ -382,7 +402,7 @@ inline int on_batch(State& a, relay18::State& r, const relay18::Params& p, const
         h.s[h.head] = smp; h.head = (h.head + 1) % kRing; if (h.n < kRing) h.n++;
         // Not fed (switched off, kind off, vehicle bad, not trusted): what the addon fed before is taken out of relay18's
         // history, so it does not go on predicting from poses no longer vouched for (the native stream takes over).
-        if (!a.kKnown || !trusted(a) || !cfg.addonPoses) { relay18::drop_addon(r, V); return; }
+        if (!tr || !cfg.addonPoses) { relay18::drop_addon(r, V); return; }
         if (!kind_on(a, cfg, V)) { a.kindSkipped++; relay18::drop_addon(r, V); return; }
         if (h.bad) { relay18::drop_addon(r, V); return; }
         int64_t t = (int64_t)tc + a.k;
@@ -419,11 +439,11 @@ inline void write_status(json::JsonW& w, const State& a, const relay18::Counters
     }
     int vehBad = 0; for (const auto& kv : a.veh) if (kv.second.bad) vehBad++;
     w.key("addon").obj()
-        .kv("batches", a.batches).kv("samples", a.samples).kv("fed", a.fed).kv("bad", a.bad).kv("ignored", a.ignored)
+        .kv("batches", a.batches).kv("samples", a.samples).kv("fed", a.fed).kv("bad", a.bad).kv("badQuat", a.badQuat).kv("ignored", a.ignored)
         .kv("staleBatches", a.staleBatches).kv("epChanges", a.epChanges).kv("resets", a.resets)
         .kvb("offsetKnown", a.kKnown).kv("offset", (int64_t)a.k).kv("source", source_name(a))
         .kv("arrivalSamples", a.arrSamples).kv("votes", a.voteCount)
-        .kvb("trusted", trusted(a)).kv("vehMatched", (unsigned)a.matched.size()).kv("vehMatchedMoving", (unsigned)a.matchedMoving.size())
+        .kvb("trusted", trusted(a)).kv("vehMatched", (unsigned)recent(a.matched, a.nowT)).kv("vehMatchedMoving", (unsigned)a.matchedMoving.size())
         .kv("quatOrder", a.quatOrder)
         .key("quatHits").arr().num(a.quatHits[0]).num(a.quatHits[1]).num(a.quatHits[2]).num(a.quatHits[3]).end()
         .kv("matchOk", a.matchOk).kv("matchBad", a.matchBad).kv("matchBand", a.matchBand)
@@ -432,6 +452,7 @@ inline void write_status(json::JsonW& w, const State& a, const relay18::Counters
         .kvb("kindsKnown", a.kindsKnown).kv("kindVehicles", (unsigned)a.kindOf.size()).kv("kindUpdates", a.kindUpdates).kv("kindSkipped", a.kindSkipped)
         .kv("addonSamples", c.addonSamples).kv("addonNoTmpl", c.addonNoTmpl).kv("addonIdle", c.addonIdle)
         .kv("addonHeavy", c.addonHeavy).kv("addonOld", c.addonOld).kv("addonDropped", c.addonDropped).kv("addonGone", c.addonGone)
+        .kv("addonStale", c.addonStale).kv("addonHandback", c.addonHandback).kv("emptyStops", c.emptyStops)
         .end();
 }
 
