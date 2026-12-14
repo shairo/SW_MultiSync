@@ -1,13 +1,13 @@
-// test_addon — the WebMap addon source (src/hook/addon.h) feeding relay18, replayed on a capture (offline, no game).
+// test_addon — the WebMap MOD running through the shared host during offline capture replay.
 //
 //   1. read the capture three times: count the usable (X in 1..720) msgType 18 entries sent per peer; collect the
 //      heavy-body poses of the NEAR peer (the one with the most entries at X <= 5); replay.
 //   2. synthesise the addon: for every vehicle of the near peer, a sample every 3 world ticks (tc = world - K), taken
 //      from the near peer's own poses (linear interpolation). Batches are delivered at tc + K + delay (delay 0 mostly, 1..3
-//      sometimes; fl = 1 when delayed; arrivals never reordered). Batches go to addon::on_batch as the IPC JSON line.
+//      sometimes; fl = 1 when delayed; arrivals never reordered). Batches go through the host IPC dispatcher.
 //   3. replay the capture's sent frames in order. Before a frame, the batches that have arrived are delivered (nowTick =
 //      arrival). The NEAR peer's frames are shown to neither relay18 nor addon::on_t18 (nobody near). Far peers:
-//      addon::on_t18 + relay18::on_ch2 for ch2 msgType 18, relay18::apply_type8 for type-8.
+//      the host game-pose callback + relay18::on_ch2 for ch2 msgType 18, relay18::apply_type8 for type-8.
 //
 // Checks: K found and equal to the injected K; trusted; entries added from addon-fed sources; walk / prefix / rewrite
 // violations of the edited frames (must be 0). Position error of the added entries against the near peer's poses (a
@@ -39,7 +39,10 @@
 #include <set>
 #include <deque>
 #include <algorithm>
-#include "../../src/hook/addon.h"
+#include "../../src/hook/modhost.h"
+#include "../../src/hook/relay18.h"
+
+extern "C" SwResult SWMOD_CALL swmod_init(const SwHostApi*, SwModApi*);
 
 namespace {
 
@@ -103,6 +106,30 @@ relay18::Params base_params() {   // as the DLL's r18_params() with the Cfg defa
 }
 
 struct Batch { uint32_t tc; uint32_t arrival; bool fl; };
+
+double number(const std::string& line, const char* key, double fallback = 0) {
+    double v; return json::get_num(line.c_str(), key, v) ? v : fallback;
+}
+bool boolean(const std::string& line, const char* key) {
+    bool v = false; json::get_bool(line.c_str(), key, v); return v;
+}
+std::string string_value(const std::string& line, const char* key) {
+    std::string v; json::get_str(line.c_str(), key, v); return v;
+}
+bool external_fed(const relay18::State& r, uint32_t vid, uint32_t tick) {
+    auto it = r.srcs.find(vid); return it != r.srcs.end() && it->second.extTick != 0 && it->second.ext_fed(tick);
+}
+void notify_native(modhost::Host& host, uint64_t sid, uint32_t tick, const uint8_t* body,
+                   const rec::Entry18* es, int n) {
+    for (int i = 0; i < n; ++i) {
+        const rec::Entry18& e = es[i]; int o = rec::t18_body_off(e, e.heavy);
+        SwGamePose p{}; p.size = sizeof p; p.vehicle_id = e.vehicleId; p.peer_id = sid; p.tick = tick;
+        p.x_ticks = e.gap; p.body_count = e.bodyCount; p.heavy_index = e.heavy; p.flag = e.flag;
+        p.idle = e.gap >= 1 && e.gap <= 720 ? 0 : 1;
+        memcpy(p.native_q, body + o, sizeof p.native_q); memcpy(p.position_m, body + o + 16, sizeof p.position_m);
+        host.dispatch_game_pose(p);
+    }
+}
 
 } // namespace
 
@@ -222,28 +249,35 @@ int main(int argc, char** argv) {
         return s;
     };
 
-    // ---- relay18 + addon state ----
+    // ---- shared host + WebMap MOD ----
     relay18::Params p = base_params();
     relay18::State r;
-    addon::State a;
-    config::Cfg cfg;                                              // defaults: addonPoses 1, addonMissile 1, others 0
-    // No kind list is sent here, so every vehicle is Other: addonOther = 1 is how an operator without MapViewer uses the addon.
-    if (!other0) cfg.addonOther = 1;
+    modhost::Host host(r);
+    if (host.load(swmod_init) != SWMOD_OK) { printf("could not initialize the WebMap MOD\n"); return 2; }
+    if (!other0 && host.set_config("webmap.addonOther", 1) != SWMOD_OK) { printf("could not set test default\n"); return 2; }
     uint64_t batchesOut = 0, recordsOut = 0, fedOut = 0, badOut = 0;
     bool knownSeen = false, trustSeen = false; uint32_t knownAt = 0, trustAt = 0; std::string knownSrc;
     auto deliver = [&](const Batch& b) {
         if (stopAt && b.arrival >= stopAt) { if (!stopSeen) { stopSeen = true; stopTick = b.arrival; } return; }   // the Bridge stopped
         std::string line = build_line(b);
-        int fed = 0;
-        if (offAt && b.arrival >= offAt && cfg.addonPoses) { cfg.addonPoses = 0; offSeen = true; offTick = b.arrival; }
-        int n = addon::on_batch(a, r, p, cfg, line.c_str(), b.arrival, fed);
+        if (offAt && b.arrival >= offAt && host.config_value("webmap.addonPoses", 1) != 0) {
+            host.set_config("webmap.addonPoses", 0); offSeen = true; offTick = b.arrival;
+        }
+        host.set_world_tick(b.arrival);
+        std::string reply = host.ipc(line.c_str());
+        bool ok = boolean(reply, "ok");
+        int n = ok ? (int)number(reply, "records", 0) : -1;
+        int fed = ok ? (int)number(reply, "fed", 0) : 0;
         batchesOut++;
         if (n < 0) badOut++; else recordsOut += (uint64_t)n;
         fedOut += (uint64_t)fed;
-        if (a.kKnown && !knownSeen) { knownSeen = true; knownAt = b.arrival; knownSrc = addon::source_name(a); }
-        if (addon::trusted(a) && !trustSeen) { trustSeen = true; trustAt = b.arrival; }
-        if (g_dump) fprintf(g_dump, "B %u n=%d fed=%d known=%d k=%lld trusted=%d\n", b.arrival, n, fed, a.kKnown ? 1 : 0,
-                            (long long)a.k, addon::trusted(a) ? 1 : 0);
+        std::string st = host.status_data("webmap");
+        bool kKnown = boolean(st, "offsetKnown"); int64_t kValue = (int64_t)number(st, "offset", 0);
+        bool isTrusted = boolean(st, "trusted");
+        if (kKnown && !knownSeen) { knownSeen = true; knownAt = b.arrival; knownSrc = string_value(st, "source"); }
+        if (isTrusted && !trustSeen) { trustSeen = true; trustAt = b.arrival; }
+        if (g_dump) fprintf(g_dump, "B %u n=%d fed=%d known=%d k=%lld trusted=%d\n", b.arrival, n, fed, kKnown ? 1 : 0,
+                            (long long)kValue, isTrusted ? 1 : 0);
     };
 
     // ---- pass 3: replay ----
@@ -281,7 +315,7 @@ int main(int argc, char** argv) {
                 far2++;
                 for (int i = 0; i < w.entries; i++)                // the native X before any rewrite
                     if (relay18::usable_sample(es[i])) natOrig[Key(e.sid, es[i].vehicleId)] = es[i].gap;
-                addon::on_t18(a, ftick, buf + 8, (int)stored - 8, es.data(), w.entries);
+                notify_native(host, e.sid, ftick, buf + 8, es.data(), w.entries);
                 uint32_t nc = 0; uint8_t* c = relay18::on_ch2(r, p, e.sid, buf, stored, es.data(), w.entries, nc);
                 if (c) {
                     rewriteEdited++;
@@ -355,9 +389,9 @@ int main(int argc, char** argv) {
                 }
                 lastAny[key] = tick;
                 auto sit = r.srcs.find(ad.vid);
-                if (offSeen && (int32_t)(tick - offTick) > 10 && sit != r.srcs.end() && sit->second.addonTick != 0) afterOff++;
-                if (stopSeen && (int32_t)(tick - stopTick) > relay18::kAddonStaleTicks + 10 && sit != r.srcs.end() && sit->second.addonTick != 0) afterStop++;
-                bool fed = sit != r.srcs.end() && sit->second.addonFed(tick);
+                if (offSeen && (int32_t)(tick - offTick) > 10 && sit != r.srcs.end() && sit->second.extTick != 0) afterOff++;
+                if (stopSeen && (int32_t)(tick - stopTick) > relay18::kExtStaleTicks + 10 && sit != r.srcs.end() && sit->second.extTick != 0) afterStop++;
+                bool fed = sit != r.srcs.end() && sit->second.ext_fed(tick);
                 if (!fed || i >= (size_t)wm.entries) continue;
                 stat.addonAdds++; stat.addonVids.insert(ad.vid);
                 // position of the added entry (heavy body) against the near peer's own pose at the same world tick
@@ -381,20 +415,27 @@ int main(int argc, char** argv) {
     flush(UINT32_MAX);
 
     // ---- report ----
+    std::string modStatus = host.status_data("webmap");
+    bool offsetKnown = boolean(modStatus, "offsetKnown"), trustedNow = boolean(modStatus, "trusted");
+    int64_t offset = (int64_t)number(modStatus, "offset", 0);
+    int quatOrder = (int)number(modStatus, "quatOrder", 0);
+    uint64_t badQuatCount = (uint64_t)number(modStatus, "badQuat", 0);
+    uint64_t matchOk = (uint64_t)number(modStatus, "matchOk", 0), matchBad = (uint64_t)number(modStatus, "matchBad", 0);
+    uint64_t matchBand = (uint64_t)number(modStatus, "matchBand", 0), fedCount = (uint64_t)number(modStatus, "fed", 0);
+    uint64_t kindSkipped = (uint64_t)number(modStatus, "kindSkipped", 0);
+    uint64_t hits[4] = {};
+    { double tmp[4] = {}; int n = json::arr_nums(json::find_value(modStatus.c_str(), "quatHits"), tmp, 4); for (int i = 0; i < n; ++i) hits[i] = (uint64_t)tmp[i]; }
     printf("  batches delivered %llu (records %llu, handed to relay18 %llu, malformed %llu)\n",
            (unsigned long long)batchesOut, (unsigned long long)recordsOut, (unsigned long long)fedOut, (unsigned long long)badOut);
     printf("  K: injected %u; offsetKnown %d, offset %lld (%s), source %s, first known at batch arrival %u (world %u)\n",
-           K, a.kKnown ? 1 : 0, (long long)a.k, (a.kKnown && a.k == (int64_t)K) ? "equal" : "DIFFERENT",
-           addon::source_name(a), knownSeen ? knownAt : 0, knownSeen ? knownAt : 0);
-    printf("  trusted: %s (vehicles matched %zu)\n", addon::trusted(a) ? "yes" : "no", addon::recent(a.matched, a.nowT));
+           K, offsetKnown ? 1 : 0, (long long)offset, (offsetKnown && offset == (int64_t)K) ? "equal" : "DIFFERENT",
+           string_value(modStatus, "source").c_str(), knownSeen ? knownAt : 0, knownSeen ? knownAt : 0);
+    printf("  trusted: %s (vehicles matched %.0f)\n", trustedNow ? "yes" : "no", number(modStatus, "vehMatched", 0));
     if (trustSeen) printf("    trusted from batch arrival (world tick) %u\n", trustAt);
     printf("  verification: ok %llu, bad %llu, band %llu; quatOrder %d, quatHits [%llu %llu %llu %llu]\n",
-           (unsigned long long)a.matchOk, (unsigned long long)a.matchBad, (unsigned long long)a.matchBand, a.quatOrder,
-           (unsigned long long)a.quatHits[0], (unsigned long long)a.quatHits[1], (unsigned long long)a.quatHits[2], (unsigned long long)a.quatHits[3]);
-    {
-        json::JsonW w; w.obj(); addon::write_status(w, a, r.cnt); w.end();
-        printf("  status.addon: %s\n", w.out.c_str());
-    }
+           (unsigned long long)matchOk, (unsigned long long)matchBad, (unsigned long long)matchBand, quatOrder,
+           (unsigned long long)hits[0], (unsigned long long)hits[1], (unsigned long long)hits[2], (unsigned long long)hits[3]);
+    printf("  status.addon: {\"addon\":%s}\n", modStatus.c_str());
     printf("  far peers: ch2 frames %llu, type-8 frames with an appended message %llu\n",
            (unsigned long long)far2, (unsigned long long)t8Edited);
     printf("  entries added %llu (predicted %llu, run starts %llu), from addon-fed sources %llu (vehicles %zu)\n",
@@ -427,12 +468,12 @@ int main(int argc, char** argv) {
     if (chkSpacing) fail("added entries of one pair closer than gap");
     if (chkReg) fail("added entry X != gap or flag not 0/1");
     printf("  empty-history runs left on: %llu; addonStale %llu, addonHandback %llu, emptyStops %llu, badQuat %llu\n",
-           (unsigned long long)emptyActive, (unsigned long long)r.cnt.addonStale, (unsigned long long)r.cnt.addonHandback,
-           (unsigned long long)r.cnt.emptyStops, (unsigned long long)a.badQuat);
+           (unsigned long long)emptyActive, (unsigned long long)r.cnt.extStale, (unsigned long long)r.cnt.extHandback,
+           (unsigned long long)r.cnt.emptyStops, (unsigned long long)badQuatCount);
     if (emptyActive) fail("a run stayed on with an empty history");
     if (badquat) {
         bool fedBad = false; for (uint32_t v : stat.addonVids) if (v % 7 == 0) fedBad = true;
-        if (!a.badQuat) fail("--badquat: no zero quaternion refused");
+        if (!badQuatCount) fail("--badquat: no zero quaternion refused");
         if (fedBad) fail("--badquat: a vehicle sent with a zero quaternion was fed");
     }
     if (stopAt) {
@@ -440,26 +481,26 @@ int main(int argc, char** argv) {
                (unsigned long long)afterStop);
         if (!stopSeen) fail("--stop-at tick never reached");
         if (afterStop) fail("entries built from stale addon poses after the Bridge stopped");
-        if (!r.cnt.addonStale) fail("no stale addon history dropped after the Bridge stopped");
+        if (!r.cnt.extStale) fail("no stale addon history dropped after the Bridge stopped");
     }
     if (other0) {
-        printf("  --other0: fed %llu, entries from addon-fed sources %llu, kindSkipped %llu\n", (unsigned long long)a.fed,
-               (unsigned long long)stat.addonAdds, (unsigned long long)a.kindSkipped);
-        if (a.fed || stat.addonAdds) fail("addon poses used with no kind list and addonOther = 0");
-        if (!a.kindSkipped) fail("no record skipped by kind");
+        printf("  --other0: fed %llu, entries from addon-fed sources %llu, kindSkipped %llu\n", (unsigned long long)fedCount,
+               (unsigned long long)stat.addonAdds, (unsigned long long)kindSkipped);
+        if (fedCount || stat.addonAdds) fail("addon poses used with no kind list and addonOther = 0");
+        if (!kindSkipped) fail("no record skipped by kind");
     } else if (corrupt) {
-        if (addon::trusted(a)) fail("corrupt addon was trusted (matching does not refuse)");
+        if (trustedNow) fail("corrupt addon was trusted (matching does not refuse)");
         if (stat.addonAdds) fail("corrupt addon still fed entries");
     } else {
-        if (!a.kKnown || a.k != (int64_t)K) fail("K not found / not equal to the injected K");
+        if (!offsetKnown || offset != (int64_t)K) fail("K not found / not equal to the injected K");
         if (!trustSeen) fail("addon never trusted");   // (it may lapse by the end: no match in the last kTrustTicks)
         if (!stat.addonAdds) fail("no entry added from an addon-fed source");
         if (offAt) {
             printf("  --off-at %u: switched off at %u, entries from addon-holding histories after it %llu, histories dropped %llu\n",
-                   offAt, offTick, (unsigned long long)afterOff, (unsigned long long)r.cnt.addonDropped);
+                   offAt, offTick, (unsigned long long)afterOff, (unsigned long long)r.cnt.extDropped);
             if (!offSeen) fail("--off-at tick never reached");
             if (afterOff) fail("entries built from addon poses after addonPoses was switched off");
-            if (!r.cnt.addonDropped) fail("no addon history dropped after addonPoses was switched off");
+            if (!r.cnt.extDropped) fail("no addon history dropped after addonPoses was switched off");
         }
     }
     if (g_dump) fclose(g_dump);

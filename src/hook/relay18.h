@@ -45,12 +45,11 @@ constexpr uint32_t kMaxAppendBytes = 4096;  // bytes added to one type-8 frame
 constexpr int      kMaxFrameEnt    = 512;   // entries of one ch2 frame we are willing to walk (more: frame left alone)
 constexpr int32_t  kPruneTicks     = 3750;  // idle pairs / sources are dropped after this (1 minute)
 constexpr uint16_t kIdleX          = 16447; // X of the server's entries for a vehicle at rest (flag 1)
-// WebMap addon samples (addon.h) as the history of a source: a vehicle counts as addon-fed for kAddonFedTicks after its
-// last addon sample; then the native stream is the history again (docs/progress/webmap-vpos.md).
-constexpr int32_t  kAddonFedTicks  = 30;
-// An addon-fed history with no addon sample for this long (the Bridge / addon stopped) is not predicted from any more:
-// it is dropped and the recipients' runs end on their next native entry (the addon sends every few ticks).
-constexpr int32_t  kAddonStaleTicks = 60;
+// An external source is preferred for this many ticks after its latest sample.
+constexpr int32_t  kExtFedTicks  = 30;
+// External history with no sample for this many ticks is dropped; recipient runs end on their next native entry.
+constexpr int32_t  kExtStaleTicks = 60;
+constexpr uint32_t kMaxExternalOwners = 16;
 
 struct Params {
     bool enabled = false;          // `relay`
@@ -74,20 +73,26 @@ struct Counters {
     uint64_t removed = 0;          // pairs dropped on 0x2C / 0x38
     uint64_t nativeEntries = 0;
     uint64_t stopWhy[4] = { 0, 0, 0, 0 };   // stops by reason: 1 relay off, 2 nothing to send, 3 vehicle idle
-    uint64_t addonSamples = 0;     // addon poses put into a history (observe_addon accepted)
-    uint64_t addonNoTmpl = 0, addonIdle = 0, addonHeavy = 0, addonOld = 0;   // refused: no native template / idle / heavy body not 0 / not newer
-    uint64_t addonDropped = 0;     // addon-fed histories taken out (the addon's poses no longer used for the vehicle)
-    uint64_t addonGone = 0;        // addon-fed entries not added: the recipient got no native entry of the vehicle for > kMaxNativeGap
-    uint64_t addonStale = 0;       // addon-fed histories dropped: no addon sample for > kAddonStaleTicks (the Bridge stopped)
-    uint64_t addonHandback = 0;    // native entries that took a history back from the addon (restarted from that sample alone)
+    uint64_t extSamples = 0;
+    uint64_t extNoTmpl = 0, extIdle = 0, extHeavy = 0, extOld = 0;
+    uint64_t extDropped = 0, extGone = 0, extStale = 0, extHandback = 0;
     uint64_t emptyStops = 0;       // runs ended because their vehicle's history was emptied
 };
 
+struct ExternalCounters {
+    uint64_t samples = 0, noTemplate = 0, idle = 0, heavyNotZero = 0, old = 0;
+    uint64_t dropped = 0, gone = 0, stale = 0, handback = 0;
+};
+
 struct Src {                                                     // one vehicle, all peers' native samples
-    T18Dense hist;                                               // newest two real samples (own = false); the addon's when addon-fed
+    T18Dense hist;                                               // newest two real samples (own = false); the external source when externally fed
     bool idle = false;                                           // the newest native entry was an idle one
-    uint32_t addonTick = 0;                                      // tick of the newest addon sample in hist (0 = none)
-    bool addonFed(uint32_t tick) const { return addonTick != 0 && (int32_t)(tick - addonTick) <= kAddonFedTicks; }
+    uint32_t extTick = 0;                                        // tick of newest external sample in hist (0 = none)
+    uint32_t extOwner = 0;                                       // owner slot (1..16), or 0 when no external source is held
+    bool hasNative = false;
+    uint32_t nativeTick = 0;
+    uint16_t nativeBodyCount = 0, nativeHeavy = 0;
+    bool ext_fed(uint32_t tick) const { return extTick != 0 && (int32_t)(tick - extTick) <= kExtFedTicks; }
 };
 struct Pair {                                                    // one (recipient, vehicle)
     uint32_t vid = 0;
@@ -107,8 +112,12 @@ struct State {
     std::map<uint32_t, Src> srcs;
     std::map<uint64_t, PeerState> peers;
     Counters cnt;
+    ExternalCounters extOwnerCounters[kMaxExternalOwners + 1];
     uint32_t lastPrune = 0; bool pruneInit = false;
 };
+
+enum ExternalResult { kExternalAccepted, kExternalNoTemplate, kExternalIdle, kExternalHeavyNotZero,
+                      kExternalOld, kExternalConflict, kExternalInvalidOwner };
 
 // One entry of an appended message, as the test sees it.
 struct Added { uint32_t vid; uint16_t x; uint8_t flag; bool predicted; uint32_t bytes; int32_t age; };   // age: frame tick - newest real sample
@@ -182,7 +191,7 @@ inline bool moving(const T18Dense& d) {
     return false;
 }
 
-// Copies a native entry over the template of an addon-fed source, except the heavy body (the addon's pose): the header
+// Copies a native entry over the template of an external-fed source, except the heavy body (the external pose): the header
 // and the other bodies, which are relative to the heavy one. Same bodyCount / heavy / length (caller checks).
 inline void patch_template_nonheavy(std::vector<uint8_t>& tmpl, const uint8_t* body, const rec::Entry18& e) {
     const size_t heavyAt = 12, heavyLen = 40;                    // heavy body first after the 12-byte header: rot f32 x4 + pos f64 x3
@@ -199,56 +208,64 @@ inline void observe(State& st, uint64_t sid, uint32_t tick, const uint8_t* body,
         pr.vid = e.vehicleId; pr.hasNat = true; pr.natX = e.gap; pr.natTick = tick;
         st.cnt.nativeEntries++;
         Src& s = st.srcs[e.vehicleId];
+        if (!s.hasNative || (int32_t)(tick - s.nativeTick) > 0) {
+            s.hasNative = true; s.nativeTick = tick; s.nativeBodyCount = e.bodyCount; s.nativeHeavy = e.heavy;
+        }
         if (!usable_sample(e)) {                    // at rest: the motion so far is not to be extrapolated any more
             if (!s.idle) st.cnt.idleResets++;
-            s.idle = true; s.hist.n = 0; s.addonTick = 0;
+            s.idle = true; s.hist.n = 0; s.extTick = 0; s.extOwner = 0;
             continue;
         }
         s.idle = false;
-        if (s.addonFed(tick)) {
-            // The history stays the addon's (a native sample a tick away from an addon one would make a false velocity);
+        if (s.ext_fed(tick)) {
+            // The history stays external (a native sample a tick away would make a false velocity);
             // only the template's other bodies follow the native stream. A layout change goes back to the native stream.
             if (s.hist.n > 0 && s.hist.bodyCount == e.bodyCount && s.hist.heavy == e.heavy && s.hist.tmpl.size() == (size_t)e.len)
                 patch_template_nonheavy(s.hist.tmpl, body, e);
-            else { s.hist.n = 0; s.addonTick = 0; t18_dense_observe(s.hist, body, e, tick, false); }
+            else { s.hist.n = 0; s.extTick = 0; s.extOwner = 0; t18_dense_observe(s.hist, body, e, tick, false); }
         } else {
-            // Back from the addon: the newest sample in the history is the addon's, so the native one starts it over (a
-            // velocity across the two sources would mix a stale addon pose with a native one).
-            if (s.addonTick != 0) { s.hist.n = 0; s.addonTick = 0; st.cnt.addonHandback++; }
+            // Back from an external source: restart from native to avoid mixing source velocities.
+            if (s.extTick != 0) {
+                uint32_t owner = s.extOwner;
+                s.hist.n = 0; s.extTick = 0; s.extOwner = 0; st.cnt.extHandback++;
+                if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].handback++;
+            }
             if (s.hist.n == 0 || (int32_t)(tick - s.hist.s[1].tick) > 0) t18_dense_observe(s.hist, body, e, tick, false);
         }
     }
 }
 
-// One WebMap addon pose of vehicle `vid` at world tick `tick`: heavy body world position `pos`, quaternion `rot` (native
-// layout, already reordered by addon.h), `gap` = the addon's spacing for this vehicle. It becomes the newest real sample
-// (apply_type8 sends it to every recipient whose newest is older). Refused (counted) when the vehicle has no native
-// template, is idle, its heavy body is not body 0 (the addon's pose is body 0's), or it is not newer than the history.
-inline bool observe_addon(State& st, uint32_t vid, uint32_t tick, const double pos[3], const float rot[4], int gap) {
+// Accept one externally supplied pose as the newest real sample. Validation order matches the historical source path.
+inline ExternalResult observe_external(State& st, uint32_t owner, uint32_t vid, uint32_t tick,
+                                       const double pos[3], const float rot[4], int gap) {
+    if (owner == 0 || owner > kMaxExternalOwners) return kExternalInvalidOwner;
+    ExternalCounters& oc = st.extOwnerCounters[owner];
     auto it = st.srcs.find(vid);
-    if (it == st.srcs.end() || it->second.hist.n == 0 || it->second.hist.tmpl.empty()) { st.cnt.addonNoTmpl++; return false; }
+    if (it == st.srcs.end() || it->second.hist.n == 0 || it->second.hist.tmpl.empty()) {
+        st.cnt.extNoTmpl++; oc.noTemplate++; return kExternalNoTemplate;
+    }
     Src& s = it->second;
-    if (s.idle) { st.cnt.addonIdle++; return false; }
+    if (s.idle) { st.cnt.extIdle++; oc.idle++; return kExternalIdle; }
     T18Dense& h = s.hist;
-    if (h.heavy != 0) { st.cnt.addonHeavy++; return false; }
-    if ((int32_t)(tick - h.s[1].tick) <= 0) { st.cnt.addonOld++; return false; }
+    if (h.heavy != 0) { st.cnt.extHeavy++; oc.heavyNotZero++; return kExternalHeavyNotZero; }
+    if ((int32_t)(tick - h.s[1].tick) <= 0) { st.cnt.extOld++; oc.old++; return kExternalOld; }
+    if (s.extTick != 0 && s.extOwner != owner) return kExternalConflict;
     T18Sample smp = h.s[1];                                      // the other bodies as the newest sample had them
     smp.tick = tick; smp.gap = (uint16_t)(gap < 1 ? 1 : gap > 720 ? 720 : gap);
     for (int c = 0; c < 4; c++) smp.bodies[h.heavy].rot[c] = rot[c];
     for (int c = 0; c < 3; c++) smp.bodies[h.heavy].pos[c] = pos[c];
-    if (s.addonTick == 0) {                                      // the first addon sample: no velocity across the sources,
-        h.s[0] = smp; h.s[0].tick = tick - (uint32_t)smp.gap;   // it holds still until the next addon sample
+    if (s.extTick == 0) {                                        // first external sample: do not mix source velocities
+        h.s[0] = smp; h.s[0].tick = tick - (uint32_t)smp.gap;   // hold still until the next external sample
     } else h.s[0] = h.s[1];
     h.s[1] = smp; h.n = 2;
-    memcpy(h.tmpl.data() + 12, rot, 16);                         // template heavy body = the addon's pose
+    memcpy(h.tmpl.data() + 12, rot, 16);                         // template heavy body = the external pose
     memcpy(h.tmpl.data() + 28, pos, 24);
-    s.addonTick = tick;
-    st.cnt.addonSamples++;
-    return true;
+    s.extTick = tick; s.extOwner = owner;
+    st.cnt.extSamples++; oc.samples++;
+    return kExternalAccepted;
 }
 
-// The addon's poses of `vid` are no longer to be used (switched off, kind off, vehicle failed the check, K / ordering
-// changed): its history is emptied, so nothing is predicted from them; the next native entry starts it again.
+// The caller's external poses of `vid` are no longer to be used: empty the history so nothing is predicted from them.
 // The running pairs of `vid` end on their next native entry (its own X, flag=1 when far: the client's delay goes back to
 // the server's cadence at once). Called when the vehicle's history is emptied: without it a run would go on rewriting
 // the native X to gap with nothing to add between them, and the client would freeze and jump.
@@ -258,15 +275,20 @@ inline void stop_runs(State& st, uint32_t vid) {
         if (it != ps.pairs.end() && it->second.active && !it->second.stopPending) { it->second.stopPending = true; it->second.stopWhy = 2; }
     }
 }
-inline void drop_addon(State& st, uint32_t vid) {
+inline void drop_external(State& st, uint32_t owner, uint32_t vid) {
     auto it = st.srcs.find(vid);
-    if (it == st.srcs.end() || it->second.addonTick == 0) return;
-    it->second.hist.n = 0; it->second.addonTick = 0;
-    st.cnt.addonDropped++;
+    if (it == st.srcs.end() || it->second.extTick == 0 || it->second.extOwner != owner) return;
+    it->second.hist.n = 0; it->second.extTick = 0; it->second.extOwner = 0;
+    st.cnt.extDropped++;
+    if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].dropped++;
     stop_runs(st, vid);
 }
-inline void drop_all_addon(State& st) {
-    for (auto& [vid, s] : st.srcs) if (s.addonTick != 0) { s.hist.n = 0; s.addonTick = 0; st.cnt.addonDropped++; stop_runs(st, vid); }
+inline void drop_all_external(State& st, uint32_t owner) {
+    for (auto& [vid, s] : st.srcs) if (s.extTick != 0 && s.extOwner == owner) {
+        s.hist.n = 0; s.extTick = 0; s.extOwner = 0; st.cnt.extDropped++;
+        if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].dropped++;
+        stop_runs(st, vid);
+    }
 }
 
 // Drops idle pairs and sources once a minute, so the maps do not grow on a server with vehicle / player churn.
@@ -378,8 +400,10 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         if (since < g) continue;
         if (pr.natX <= g && since <= pr.natX) continue;     // the server's own cadence already meets gap and is not late
         auto sit = st.srcs.find(vid);
-        if (sit != st.srcs.end() && sit->second.addonTick != 0 && (int32_t)(tick - sit->second.addonTick) > kAddonStaleTicks) {
-            sit->second.hist.n = 0; sit->second.addonTick = 0; st.cnt.addonStale++;   // the Bridge stopped: no stale prediction
+        if (sit != st.srcs.end() && sit->second.extTick != 0 && (int32_t)(tick - sit->second.extTick) > kExtStaleTicks) {
+            uint32_t owner = sit->second.extOwner;
+            sit->second.hist.n = 0; sit->second.extTick = 0; sit->second.extOwner = 0; st.cnt.extStale++;
+            if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].stale++;
             stop_runs(st, vid);
         }
         if (sit == st.srcs.end() || sit->second.idle || sit->second.hist.n == 0) {
@@ -387,9 +411,14 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
             if (emptied && pr.active && !pr.stopPending) { pr.stopPending = true; pr.stopWhy = 2; st.cnt.emptyStops++; }
             continue;
         }
-        // The addon keeps a vehicle's samples fresh after the server stopped sending it to this recipient (0x2C missed):
+        // An external source can keep samples fresh after the server stopped sending to this recipient (0x2C missed):
         // no native entry for longer than the server's longest cadence means the recipient no longer has the vehicle.
-        if (sit->second.addonTick != 0 && (int32_t)(tick - pr.natTick) > kMaxNativeGap + kPredictAfter) { st.cnt.addonGone++; continue; }
+        if (sit->second.extTick != 0 && (int32_t)(tick - pr.natTick) > kMaxNativeGap + kPredictAfter) {
+            st.cnt.extGone++;
+            uint32_t owner = sit->second.extOwner;
+            if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].gone++;
+            continue;
+        }
         bool real = (int32_t)(sit->second.hist.s[1].tick - newest_of(pr)) > 0;
         if (!real && (since < kPredictAfter || !moving(sit->second.hist))) continue;   // a vehicle at rest stays put when frozen
         cands.push_back({ vid, since, !real });
