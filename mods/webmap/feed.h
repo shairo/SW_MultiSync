@@ -36,9 +36,8 @@ constexpr double kOkDist      = 0.5;    // verification: match when the poses ar
 constexpr double kOkDot       = 0.98;   // ... and some quaternion ordering has |dot| at least this
 constexpr double kBadDist     = 2.0;    // verification: mismatch when farther than this (m) ...
 constexpr double kBadDot      = 0.9;    // ... or every ordering has |dot| below this
-constexpr int    kTrustVehicles = 3;    // distinct vehicles that must match before the addon is trusted
-constexpr uint32_t kTrustTicks = 7500;  // ... within this many world ticks (2 min): trust lapses when the matching stops
-                                        // (the moving match that pins K counts for the whole K: fast vehicles may be rare)
+constexpr int    kRefuseVehicles = 2;   // the whole feed is refused when at least this many vehicles went bad ...
+constexpr uint32_t kRecentTicks = 7500; // ... within this many world ticks (2 min) and they outnumber the vehicles that matched
 constexpr double kQuatNormMin = 0.9, kQuatNormMax = 1.1;   // an addon quaternion outside this norm is refused (a failed read)
 constexpr double kPosMax      = 1e7;    // |x|, |y|, |z| above this (m) is refused
 constexpr int    kBadStreak   = 3;      // consecutive mismatches that switch one vehicle's addon feed off
@@ -76,6 +75,7 @@ struct State {
     // ---- vehicles ----
     std::unordered_map<uint32_t, Veh> veh;
     std::unordered_map<uint32_t, uint32_t> matched;                // vehicle -> world tick of its last match under the current K
+    std::unordered_map<uint32_t, uint32_t> badRecent;              // vehicle -> world tick it went bad (kBadStreak mismatches)
     std::unordered_map<uint32_t, uint32_t> matchedMoving;          // ... of a match while moving >= 2 x kOkDist per tick (a K one tick off would miss)
     uint32_t nowT = 0;                                             // newest world tick of a native pose seen (on_t18)
     std::unordered_map<uint32_t, uint8_t> kindOf; bool kindsKnown = false;
@@ -95,16 +95,19 @@ struct State {
     bool cfgSub = false, cfgAir = false, cfgOther = false;
 };
 
-// A vehicle at rest matches under any K, so trust also needs one match of a moving vehicle (it pins K to the tick).
-// Only matches within the last kTrustTicks count: once the vehicles that matched are gone and nothing matches any more,
-// the trust lapses (the next matches restore it). The moving match pins K, so it counts as long as K stays.
+// The feed is used as soon as K is known (the old vpos rule: the arrival K alone is enough; a moving vehicle's match
+// corrects K). The matching works on the refusing side: one vehicle that keeps missing (kBadStreak) is not fed, and the
+// whole feed is refused while the vehicles that went bad in the last kRecentTicks are at least kRefuseVehicles and
+// outnumber the vehicles that matched (the addon's ids / positions / orientation do not fit the game any more).
 inline size_t recent(const std::unordered_map<uint32_t, uint32_t>& m, uint32_t now) {
-    size_t n = 0; for (auto& [v, t] : m) if ((int32_t)(now - t) <= (int32_t)kTrustTicks) n++;
+    size_t n = 0; for (auto& [v, t] : m) if ((int32_t)(now - t) <= (int32_t)kRecentTicks) n++;
     return n;
 }
-inline bool trusted(const State& a) {
-    return a.kKnown && recent(a.matched, a.nowT) >= (size_t)kTrustVehicles && !a.matchedMoving.empty();
+inline bool refused(const State& a) {
+    size_t bad = recent(a.badRecent, a.nowT);
+    return bad >= (size_t)kRefuseVehicles && bad > recent(a.matched, a.nowT);
 }
+inline bool trusted(const State& a) { return a.kKnown && !refused(a); }
 inline const char* source_name(const State& a) {
     switch (a.src) { case 1: return "arrival"; case 2: return "matched"; case 3: return "matched-override"; }
     return "none";
@@ -121,7 +124,7 @@ inline void choose_offset(State& a) {
     } else {
         a.k = 0; a.kKnown = false; a.src = 0;
     }
-    if (a.kKnown != wasKnown || a.k != was) { a.matched.clear(); a.matchedMoving.clear(); a.dropFed = true; }   // trust is per offset: a new K starts over
+    if (a.kKnown != wasKnown || a.k != was) { a.matched.clear(); a.matchedMoving.clear(); a.badRecent.clear(); a.dropFed = true; }   // trust is per offset: a new K starts over
 }
 inline bool arrival_mode(const State& a, int64_t& mode, int& support) {
     mode = 0; support = 0;
@@ -158,7 +161,7 @@ inline void reset_offset(State& a) {
     a.kMatchKnown = false; a.kMatch = 0; a.nVotes = 0; a.voteHead = 0;
     a.kArrKnown = false; a.kArr = 0; a.nArr = 0; a.arrHead = 0;
     choose_offset(a);
-    a.veh.clear(); a.pending.clear(); a.matched.clear(); a.matchedMoving.clear();
+    a.veh.clear(); a.pending.clear(); a.matched.clear(); a.matchedMoving.clear(); a.badRecent.clear();
     a.dropFed = true;
     a.nDiag = 0; a.diagHead = 0;
     a.resets++;
@@ -268,13 +271,13 @@ inline bool verify(State& a, Veh& h, uint32_t V, uint32_t T, const double P[3], 
         if (clear) {
             a.quatHits[best]++;
             int top = 0; for (int o = 1; o < kQuatOrders; o++) if (a.quatHits[o] > a.quatHits[top]) top = o;
-            if (top != a.quatOrder) { a.quatOrder = top; a.dropFed = true; a.matched.clear(); a.matchedMoving.clear(); }
+            if (top != a.quatOrder) { a.quatOrder = top; a.dropFed = true; a.matched.clear(); a.matchedMoving.clear(); a.badRecent.clear(); }
         }
-        a.matched[V] = T; h.streak = 0; h.bad = false;
+        a.matched[V] = T; a.badRecent.erase(V); h.streak = 0; h.bad = false;
         if (step >= 2 * kOkDist) a.matchedMoving[V] = T;     // a K one tick off would be >= 2 x kOkDist away
     } else if (d > kBadDist || useDot < kBadDot) {
         a.matchBad++;
-        if (++h.streak >= kBadStreak) h.bad = true;
+        if (++h.streak >= kBadStreak) { h.bad = true; a.badRecent[V] = T; }
     } else {
         a.matchBand++;                                             // neither: the streak is left as it was
     }
@@ -455,6 +458,7 @@ inline void write_status(const State& a, const SwHostApi* host, void* hostContex
     WM_BOOL("offsetKnown", a.kKnown); WM_I64("offset", a.k); WM_TEXT("source", source_name(a));
     WM_U64("arrivalSamples", a.arrSamples); WM_U64("votes", a.voteCount);
     WM_BOOL("trusted", trusted(a)); WM_U64("vehMatched", recent(a.matched, a.nowT)); WM_U64("vehMatchedMoving", a.matchedMoving.size());
+    WM_U64("vehBadRecent", recent(a.badRecent, a.nowT));
     WM_I64("quatOrder", a.quatOrder);
     { uint64_t hits[kQuatOrders]; for (int i = 0; i < kQuatOrders; ++i) hits[i] = a.quatHits[i];
       SwValue v{}; v.size = sizeof v; v.type = SWMOD_VALUE_U64_ARRAY; v.u64_items = hits; v.count = kQuatOrders;

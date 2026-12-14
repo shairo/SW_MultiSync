@@ -134,8 +134,8 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 WebMap の `data{…}`：`batches`・`samples`（受け取った記録）・`fed`（中継に渡した数）・`bad`（読めなかった記録）・`badQuat`（四元数の長さが 0.9〜1.1 の外で捨てた記録。読み取りの失敗）・
 `ignored`（読み捨てた `bp` などの回数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、K は `offsetKnown` `offset` `source`
-（`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（K が決まり、3台以上の車両が照合に合い、うち1台以上は動いていた）・
-`vehMatched`（直近2分に照合が合った車両の数。3台を切ると使うのをやめる）・`vehMatchedMoving`（そのうち動いていた車両）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
+（`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（WebMap の位置を使っているか。K が決まればすぐ使う。直近2分に照合が合わなくなった車両が2台以上あり、合った車両より多いときだけ使わない）・
+`vehMatched`（直近2分に照合が合った車両の数）・`vehBadRecent`（直近2分に照合が3回続けて合わなくなった車両の数）・`vehMatchedMoving`（照合が合ったとき動いていた車両）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
 `dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindVehicles`（一覧の台数）・`kindUpdates`・`kindSkipped`、
 中継側で受け入れなかった数の `addonSamples`（受け入れた）・`addonNoTmpl`・`addonIdle`・`addonHeavy`・`addonOld`、
 `addonDropped`（使うのをやめて捨てた履歴）・`addonGone`（その人に車両が届かなくなって足さなかった数）・`addonStale`（1秒アドオンの位置が来ず捨てた履歴。Bridge が止まった）・

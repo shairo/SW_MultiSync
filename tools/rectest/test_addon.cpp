@@ -23,7 +23,9 @@
 //   --off-at T : addonPoses is switched off for batches arriving at world tick >= T: from then on no added entry may come
 //                from a history that still holds addon poses (relay18 drop_addon), and some history must have been dropped
 //   --fl1     : every batch fl = 1 (no arrival estimate: K must come from the matching alone)
-//   --corrupt : the synthetic addon positions are moved 20 m in x: the matching must refuse (trusted stays false, nothing fed)
+//   --corrupt : the synthetic addon positions are moved 20 m in x: the feed is used once K is known (the old vpos rule),
+//               then the matching must refuse it (vehicles go bad, the whole feed is refused, and nothing built from an
+//               addon pose is added after the refusal)
 // Build: cl /std:c++17 /O2 /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /Fe:build\test_addon.exe /Fo:build\ tools\rectest\test_addon.cpp
 // Exit code: 0 = all checks pass, 2 = a check fails (printed), 1 = usage / I/O error.
 #define WIN32_LEAN_AND_MEAN
@@ -250,6 +252,7 @@ int main(int argc, char** argv) {
     if (!other0 && host.set_config("webmap.addonOther", 1) != SWMOD_OK) { printf("could not set test default\n"); return 2; }
     uint64_t batchesOut = 0, recordsOut = 0, fedOut = 0, badOut = 0;
     bool knownSeen = false, trustSeen = false; uint32_t knownAt = 0, trustAt = 0; std::string knownSrc;
+    bool refuseSeen = false; uint32_t refuseAt = 0; uint64_t afterRefuse = 0, beforeRefuse = 0;   // --corrupt
     auto deliver = [&](const Batch& b) {
         if (stopAt && b.arrival >= stopAt) { if (!stopSeen) { stopSeen = true; stopTick = b.arrival; } return; }   // the Bridge stopped
         std::string line = build_line(b);
@@ -269,6 +272,7 @@ int main(int argc, char** argv) {
         bool isTrusted = boolean(st, "trusted");
         if (kKnown && !knownSeen) { knownSeen = true; knownAt = b.arrival; knownSrc = string_value(st, "source"); }
         if (isTrusted && !trustSeen) { trustSeen = true; trustAt = b.arrival; }
+        if (kKnown && !isTrusted && !refuseSeen) { refuseSeen = true; refuseAt = b.arrival; }
         if (g_dump) fprintf(g_dump, "B %u n=%d fed=%d known=%d k=%lld trusted=%d\n", b.arrival, n, fed, kKnown ? 1 : 0,
                             (long long)kValue, isTrusted ? 1 : 0);
     };
@@ -387,6 +391,7 @@ int main(int argc, char** argv) {
                 bool fed = sit != r.srcs.end() && sit->second.ext_fed(tick);
                 if (!fed || i >= (size_t)wm.entries) continue;
                 stat.addonAdds++; stat.addonVids.insert(ad.vid);
+                if (refuseSeen && (int32_t)(tick - refuseAt) > 10) afterRefuse++; else beforeRefuse++;
                 // position of the added entry (heavy body) against the near peer's own pose at the same world tick
                 int o = rec::t18_body_off(me[i], me[i].heavy);
                 double pp[3]; memcpy(pp, chk.data() + o + 16, 24);
@@ -482,11 +487,14 @@ int main(int argc, char** argv) {
         if (fedCount || stat.addonAdds) fail("addon poses used with no kind list and addonOther = 0");
         if (!kindSkipped) fail("no record skipped by kind");
     } else if (corrupt) {
-        if (trustedNow) fail("corrupt addon was trusted (matching does not refuse)");
-        if (stat.addonAdds) fail("corrupt addon still fed entries");
+        printf("  --corrupt: refused at %u (K known at %u), entries from addon-fed sources before it %llu, after it %llu\n",
+               refuseAt, knownAt, (unsigned long long)beforeRefuse, (unsigned long long)afterRefuse);
+        if (!refuseSeen || trustedNow) fail("corrupt addon not refused (matching does not refuse)");
+        if (afterRefuse) fail("corrupt addon still fed entries after it was refused");
     } else {
         if (!offsetKnown || offset != (int64_t)K) fail("K not found / not equal to the injected K");
-        if (!trustSeen) fail("addon never trusted");   // (it may lapse by the end: no match in the last kTrustTicks)
+        if (!trustSeen) fail("addon never used");
+        if (refuseSeen) fail("a correct addon was refused by the matching");
         if (!stat.addonAdds) fail("no entry added from an addon-fed source");
         if (offAt) {
             printf("  --off-at %u: switched off at %u, entries from addon-holding histories after it %llu, histories dropped %llu\n",

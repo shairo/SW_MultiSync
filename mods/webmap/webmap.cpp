@@ -78,8 +78,9 @@ void SWMOD_CALL status(void* p, SwWriteSink* sink) {
     SwText key = text("receive"), val = text(value); h->write_row(h->host_context, sink, &key, &val);
     snprintf(value, sizeof value, "%s; K=%lld (%s)", s.kKnown ? "known" : "unknown", (long long)s.k, webmap::source_name(s));
     key = text("alignment"); val = text(value); h->write_row(h->host_context, sink, &key, &val);
-    snprintf(value, sizeof value, "%s; %u matched, %zu moving", webmap::trusted(s) ? "trusted" : "not trusted",
-        (unsigned)webmap::recent(s.matched, s.nowT), s.matchedMoving.size());
+    snprintf(value, sizeof value, "%s; %u matched, %u bad, %zu moving",
+        webmap::trusted(s) ? "in use" : !s.kKnown ? "waiting for K" : "refused (vehicles do not match)",
+        (unsigned)webmap::recent(s.matched, s.nowT), (unsigned)webmap::recent(s.badRecent, s.nowT), s.matchedMoving.size());
     key = text("trust"); val = text(value); h->write_row(h->host_context, sink, &key, &val);
     snprintf(value, sizeof value, "%llu ok, %llu bad, %llu uncertain", (unsigned long long)s.matchOk,
         (unsigned long long)s.matchBad, (unsigned long long)s.matchBand);
