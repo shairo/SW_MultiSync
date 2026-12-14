@@ -32,15 +32,16 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 
 - `src/hook/` — the injected DLL (`swhook.dll`): DllMain, interface-pointer acquisition, vtable
   swap, SendMessageToUser thunk, logging, `rec.h` (record walker, port of `Records.cs`, + `walk18`),
-  `relay18.h` (the msgType 18 relay, design in 目的と設計.md §3.4), `config.h` (`Cfg` table, ini
+  `relay18.h` (the msgType 18 relay, design in 目的と設計.md §3.4), `appearance.h` (recipient-specific
+  appearance rules and transactional msgType 18 edits), `config.h` (`Cfg` table, ini
   load/save), `pluginhost.h` (plug-in ABI host, registration, callbacks and IPC/config/status bridge),
   `pluginloader.h` (runtime plug-in DLL discovery, dependency order and lifetime), `vehicles.h` (vehicle table for `vehicles.get`, fed from msgType 18), `stats.h`
   (per-peer counters), `tiles.h` (per-peer ledger of server tile load/unload + client acks, reported
   by `?unstuck`), `t18dbg.h` (`debug.t18` experiments), `ipc.h` (control-plane transport).
 - `src/common/` — `version.h` (single version string) and `json.h` (dependency-free writer +
   flat reader), shared by the DLL and the C++ clients.
-- `src/pluginapi/swplugin.h` — the only native plug-in ABI definition. `plugins/` contains independently built
-  plug-in DLLs; `plugins/webmap/` is the WebMap implementation and must not be linked into the hook DLL.
+- `src/pluginapi/swplugin.h` — the only native plug-in ABI definition. `plugins/webmap/` provides the WebMap server DLL and
+  `fake_orders` interface; `plugins/fakemissile/` consumes that interface. Both DLLs are independent and must not be linked into the hook DLL.
 - `src/inject/` — `injector.h` (shared LoadLibrary-via-CreateRemoteThread core) and the tiny
   `inject.exe` wrapper around it.
 - `src/swctl/` — `swctl.exe`, the CLI client: inject, status/peers/vehicles/watch, relay, capture,
@@ -51,7 +52,8 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
   directly via `config.h`; everything else goes through IPC.
 - `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` applies `rec.h` to real captures
   (type-8 and msgType 18 walk rates); `test_relay18` replays `relay18.h` over a capture and checks
-  every added / rewritten entry (must print `RESULT: ok`); `test_t18` checks `debug.t18` edits;
+  every added / rewritten entry (must print `RESULT: ok`); `test_appearance` covers transactional appearance edits;
+  `test_fakemissile` loads WebMap and FakeMissile DLLs and replays fake orders; `test_t18` checks `debug.t18` edits;
   `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring; `test_dist` pairs 0x81
   dETA with recipient-vehicle distance (old captures only, see protocol/sync.md). Build each from a
   vcvars64 shell: `cl /std:c++17 /O2 /EHsc /utf-8 /Fe:build\test_x.exe tools\rectest\test_x.cpp`.

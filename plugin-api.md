@@ -39,8 +39,29 @@ IPC の `status.plugins[]` と `stats.get.plugins[]` は有効項目を初期化
 
 診断値には最後に処理した束までの `receiveAgeMs`、Steam が受理した WebMap 由来の追記数 `sentEntries`、最後の受理からの `lastSentAgeMs` が含まれます。受信前の `receiveAgeMs` と未送信の `lastSentAgeMs` は省略されます。これらの計数は診断用で、中継判断には使いません。
 
-標準配布 ZIP に WebMap DLL は含まれません。必要な場合はプラグイン DLL を `plugins\` に配置してください。
+WebMap 製品版 **1.1.0** は `webmap.fake_orders` **1.0.0** の読み取り専用表を提供します。宣言は [fake_orders_api.h](plugins/webmap/fake_orders_api.h) にあります。受理した `addon.poses` 束から `al=[[F,T],…]`、`pk=[[F,S],…]`、`fk=[F,…]` を置き換えます。各 ID は `1..UINT32_MAX-1`、各一覧は128件、車両 ID の和集合も128件までです。省略は空として扱い、不正な fake 欄はその束の三一覧を空にします。位置データの受理結果は変えません。
+
+`plugins\fakemissile.dll` は製品版 **1.0.0** です。必須依存 `webmap >= 1.0.0` を宣言し、初期化時に `webmap.fake_orders` の版と表サイズを検査します。WebMap と同じ `plugins\` に置くと、受理済みの命令から `FOLLOW`、`SELF_OFFSET` の見え方ルールを登録します。優先順位は alias、park、standby です。WebMap の車種別位置投入設定と FakeMissile の `enabled` 設定は独立しています。FakeMissile の設定は `plugins\fakemissile.ini` に保存され、既定で有効です。
+
+標準配布 ZIP に WebMap / FakeMissile DLL は含まれません。必要な場合はそれぞれのプラグイン DLL を `plugins\` に配置してください。
+
+## 見え方ルール（サーバー ABI 1.1）
+
+要求 ABI 1.1 以上で `SWPLUGIN_CAP_APPEARANCE` を受け取った DLL は `set_appearance` を使えます。要求 ABI 1.0 の DLL は従来どおりこの CAP を受け取らず、呼び出しには `SWPLUGIN_E_UNSUPPORTED` が返ります。`BODY_POSE` は引き続き予約です。
+
+車両ごとに規則は一つで、登録したプラグインが所有します。`FOLLOW` は同じ受け手に届いた対象 T の姿勢から F の姿勢を作り、`WORLD` は指定した世界姿勢を使い、`SELF_OFFSET` は元の F の位置に世界座標オフセットを加えて回転を合成します。変更するのは F の heavy body の位置と回転、および X / flag です。ほかの body と構成は保持します。
+
+| モード | 姿勢 |
+|---|---|
+| `FOLLOW` | `pT + R(qT)·position_m + world_offset_m − trail_m·dir`、回転 `normalize(qT ⊗ qLocal)` |
+| `WORLD` | 指定した `position_m` と `qLocal` |
+| `SELF_OFFSET` | `pF + position_m`、回転 `normalize(qF ⊗ qLocal)` |
+| `CLEAR` | 規則を解除し、通常姿勢への復帰を要求 |
+
+登録はゲーム通知または IPC コールバック中に行います。`CLEAR` は設定コールバックからも呼べます。期限 `expires_tick` は同じワールド世代の排他的上限です。`SWPLUGIN_OK` は規則の受理を示し、受け手への反映には元の車両電文、対象姿勢、送信予算が必要です。
+
+位置・オフセットは有限値に限られます。絶対位置は各軸 ±10,000,000 m、相対位置と世界オフセットは各軸 ±10,000 m、`trail_m` は 0〜10,000 m、四元数は単位長から 0.001 以内です。FOLLOW の対象は自分自身や別の見え方規則で隠す車両にできません。登録は所有者あたり128件、全体512件までです。失敗コードは `SWPLUGIN_E_INVALID`（形式・範囲）、`SWPLUGIN_E_PHASE`（許可外の段階）、`SWPLUGIN_E_OLD`（期限・世代）、`SWPLUGIN_E_CONFLICT`（別所有者または追従制約）、`SWPLUGIN_E_LIMIT`（上限）、`SWPLUGIN_E_UNSUPPORTED`（ABI 1.0）です。
 
 ## ABI の互換性
 
-現在のサーバー ABI は **1.0** です。追加フィールドやコールバックは末尾に加えて ABI minor を上げます。既存フィールドの配置・意味・所有権・呼出段階・順序を変える場合は ABI major を上げます。削除した値や意味を再利用しないでください。ABI を変更した場合はこの文書と `ipc-protocol.md` を同時に更新してください。
+現在のサーバー ABI は **1.1** です。追加フィールドやコールバックは末尾に加えて ABI minor を上げます。既存フィールドの配置・意味・所有権・呼出段階・順序を変える場合は ABI major を上げます。削除した値や意味を再利用しないでください。ABI を変更した場合はこの文書と `ipc-protocol.md` を同時に更新してください。

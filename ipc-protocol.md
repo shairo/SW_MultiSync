@@ -1,4 +1,4 @@
-# swhook 制御コマンド（IPC）リファレンス — プロトコル v3
+# swhook 制御コマンド（IPC）リファレンス — プロトコル v4
 
 `swhook.dll` が受け付けるコマンドと、それぞれが返す内容の一覧です。同梱の GUI（SWMultiSync.exe）と
 `swctl.exe` も、ここにあるコマンドだけで動いています。ほかのツールから操作するときも同じものを使います。
@@ -12,11 +12,11 @@
 - 接続はつなぎっぱなしで使えます。空行は無視します。64 KB を超える行が来ると切断します。
 - `GET ` / `POST ` で始まる接続には HTTP の `501` を返します（将来の HTTP 対応のための予約）。
 - **数値**：カウンターは DLL を読み込んでからの**累計**です。秒あたりの値は、`nowMs`（ミリ秒の時刻）と一緒に2回取って差を取って求めてください。
-- **プロトコル番号**：`ping` の `protocol` です。要求や返事の形が変わると上がります（連携プラグインの導入で 3）。
+- **プロトコル番号**：`ping` の `protocol` です。要求や返事の形が変わると上がります（見え方状態と fake missile 命令で 4）。
 
 ```
 → {"cmd":"ping"}
-← {"ok":true,"version":"0.3.0","protocol":3,"pid":21236,"hooked":true}
+← {"ok":true,"version":"0.3.0","protocol":4,"pid":21236,"hooked":true}
 ```
 
 ## コマンド一覧
@@ -49,7 +49,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 ```
 → {"cmd":"ping"}
-← {"ok":true,"version":"0.3.0","protocol":3,"pid":21236,"hooked":true}
+← {"ok":true,"version":"0.3.0","protocol":4,"pid":21236,"hooked":true}
 ```
 
 | 項目 | 内容 |
@@ -65,7 +65,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 ```
 → {"cmd":"status"}
-← {"ok":true,"version":"0.3.0","protocol":3,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
+← {"ok":true,"version":"0.3.0","protocol":4,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
    "hooked":true,"hookError":"","host":"server64","sendResults":{"1":{"calls":460,"bytes":19089}},
    "relay":false,"capturing":false,"captureFile":"","captureBytes":0,
    "logFile":"C:\\...\\captures\\session_20261213_183839.log","walkFailFile":"",
@@ -128,12 +128,14 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 | `deferredSameTick` | 同じ tick にゲーム自身の位置が出ていたので1 tick 遅らせた数 |
 | `stopOff` `stopNoData` `stopIdle` | やめた理由ごとの数：OFF にした / 足すもの（本物も予測も）がなくなった / 車両が止まった |
 
+**`appearanceStats{…}`** — FakeMissile などの見え方ルールと、Steam が受け付けた変更の内訳です。`rules` は現在登録中、`appliedPairs` は受け手別に反映済み、`pendingReleasePairs` は通常姿勢への復帰待ちです。`rewritten`、`appended`、`snaps`、`restored`、`expired` は累計です。`skippedNoTemplate`、`skippedNoTarget`、`skippedBudget`、`skippedLimit`、`sendFailures` は送信できなかった理由別の累計です。
+
 **`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
 
 **`plugins[]`** は有効化順の項目、その後に失敗・隔離された候補が続く配列です。項目には `file`、取得できた場合は `id`・`name`・`version`・`abiMajor`・`abiMinor`、`state` と `reasonCode` があります。有効項目は登録済み `commands[]`、診断行 `rows:[{key,label,value}]`、プラグイン固有 `data{}`、設定ファイルの `{state,message}`、依存 `dependencies[]` を持ちます。`state` は `active`、`failed`、実行中に隔離した `disabled` です。失敗の機械判定は `reasonCode` を使います。`status.plugins[]` と `stats.get.plugins[]` の形は同じです。プラグインがない場合は空配列です。WebMap の診断値は `id:"webmap"` の要素にあります。
 
 WebMap の `data{…}`：`batches`・`samples`（受け取った記録）・`fed`（中継に渡した数）・`bad`（読めなかった記録）・`badQuat`（四元数の長さが 0.9〜1.1 の外で捨てた記録。読み取りの失敗）・
-`ignored`（読み捨てた `bp` などの回数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、K は `offsetKnown` `offset` `source`
+`ignored`（未使用の `bp` 欄を含む束の数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、`fakeOrdersBatches`（fake 命令欄を処理した束）・`fakeOrdersInvalid`（不正な fake 命令欄）・`fakeOrdersDespawn`（消滅により除いた命令数）、K は `offsetKnown` `offset` `source`
 （`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（WebMap の位置を使っているか。K が決まればすぐ使う。直近2分に照合が合わなくなった車両が2台以上あり、合った車両より多いときだけ使わない）・
 `vehMatched`（直近2分に照合が合った車両の数）・`vehBadRecent`（直近2分に照合が3回続けて合わなくなった車両の数）・`vehMatchedMoving`（照合が合ったとき動いていた車両）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
 `dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindVehicles`（一覧の台数）・`kindUpdates`・`kindSkipped`、
@@ -203,7 +205,7 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 | `feeds[]` | この車両の位置が届いている受け手 |
 
 `feeds[]` の中身：`steamId`、`gap`（その人への送信間隔＝距離の目安。16447 は停止中）、`tick`（その人への最後の位置の tick）、
-`relayed`（同期改善で中継中か）。すべての受け手から消えると、車両は一覧から消えます。
+`relayed`（同期改善で中継中か）。見え方規則が関係する場合は `appearanceState` が `pending` / `applied` / `releasing`、確定済みの送信 tick が `appearanceTick` に入ります。すべての受け手から消えると、車両は一覧から消えます。
 
 ## `addon.poses`
 
@@ -219,7 +221,7 @@ WebMap プラグインに登録された命令です（Bridge が送ります）
 - `ep`（任意）：アドオンの世代。変わると K を決め直します。`fl`（任意）：`0` = 送るものが溜まっていなかった（到着時刻から K を推定する材料）。
 - `records`：読めた車両の数。`fed`：中継に渡した数（K が決まり、照合が取れ、その車両の種類が ON で、照合が外れていない場合だけ）。
 - `offsetKnown` / `offset`：今の K。
-- `bp` `al` `fk` `pk` は今は読み捨てて `status.plugins[]` の WebMap `data.ignored` で数えるだけです。
+- `al` は alias の `[F,T]`、`pk` は船下待機の `[F,S]`、`fk` は自車下待機の `F` の配列です。受理した束ごとに三種類とも置き換え、省略は空として扱います。各配列は128件、F の和集合も128車両までです。範囲外 ID、要素数・型の不一致、自己 alias、同種同一 F の異なる対象があれば、その束の fake 命令だけを空にして `status.plugins[]` の WebMap `data.fakeOrdersInvalid` を加算します。`bp` は読み捨てです。FakeMissile が有効で、WebMap との依存が解決している場合、命令は alias → park → standby の順で選ばれます。WebMap の種類別位置投入設定とは独立しています。
 - 1行は 64 KB まで（おおむね 500 台分）。超えると接続を切られます。
 - 形式が違うと `{"ok":false,"error":"need tc and data[[id,x,y,z,qx,qy,qz,qw],...]"}`。
 

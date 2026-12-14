@@ -14,10 +14,13 @@ struct Probe {
     int64_t interfaceValue = 0;
     SwResult initInterfaceResult = SWPLUGIN_E_INTERNAL, visitorReentryResult = SWPLUGIN_E_INTERNAL;
     SwResult statusPhaseResult = SWPLUGIN_E_INTERNAL, externalResult = SWPLUGIN_E_INTERNAL;
+    SwResult appearanceResult = SWPLUGIN_E_INTERNAL, visitorAppearanceResult = SWPLUGIN_E_INTERNAL;
     uint32_t minInterfaceMajor = 1, minInterfaceMinor = 0, minInterfacePatch = 1;
     uint32_t minInterfaceBytes = sizeof(ProbeTable);
     double seenA = -1, seenB = -1;
-    bool throwOnPose = false, interfaceAttempt = false, addExternal = false;
+    uint64_t capabilities = 0;
+    bool throwOnPose = false, interfaceAttempt = false, addExternal = false, setAppearanceOnIpc = false;
+    bool clearAppearanceOnIpc = false;
 };
 struct VisitContext { Probe* probe; };
 Probe provider, dependent, independent, noDependency, optionalMissing, wrongVersion, shortTable;
@@ -64,6 +67,8 @@ SwResult visit_read(void* user, const SwInterfaceView* view) {
     VisitContext* c = static_cast<VisitContext*>(user); Probe* q = c->probe;
     SwWorldTick t{}; t.size = sizeof t;
     q->visitorReentryResult = q->host->get_world_tick(q->host->host_context, &t);
+    SwAppearance blocked{}; blocked.size = sizeof blocked; blocked.vehicle_id = 909; blocked.mode = SWPLUGIN_VIEW_CLEAR;
+    q->visitorAppearanceResult = q->host->set_appearance(q->host->host_context, &blocked);
     if (!view || view->size < sizeof(SwInterfaceView) || view->table_bytes < sizeof(ProbeTable) || !view->table)
         return SWPLUGIN_E_ABI;
     const ProbeTable* table = static_cast<const ProbeTable*>(view->table);
@@ -93,6 +98,16 @@ SwResult SWPLUGIN_CALL ipc_probe(void* p, const SwIpcRequest* req) {
         pose.position_m[0] = 12; pose.native_q[3] = 1;
         rc = q->host->put_external(q->host->host_context, &pose);
     }
+    if (q->setAppearanceOnIpc || q->clearAppearanceOnIpc) {
+        SwAppearance a{}; a.size = sizeof a; a.vehicle_id = 707;
+        if (q->clearAppearanceOnIpc) a.mode = SWPLUGIN_VIEW_CLEAR;
+        else {
+            a.mode = SWPLUGIN_VIEW_WORLD; a.expires_tick = 30; a.transform.size = sizeof(SwTransform);
+            a.transform.q_xyzw[3] = 1; a.transform.position_m[0] = 11;
+        }
+        q->appearanceResult = q->host->set_appearance(q->host->host_context, &a);
+        rc = q->appearanceResult;
+    }
     SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_I64; v.i64 = rc;
     SwText k = text("result"); return q->host->write_field(q->host->host_context, req->reply, &k, &v);
 }
@@ -115,7 +130,7 @@ SwResult init_provider(const SwHostApi* h, SwPluginApi* out) {
 }
 SwResult init_client(const SwHostApi* h, SwPluginApi* out) {
     if (!h || !out || out->size < sizeof(SwPluginApi) || !g_candidate) return SWPLUGIN_E_ABI;
-    Probe& q = *g_candidate; q.host = h;
+    Probe& q = *g_candidate; q.host = h; q.capabilities = h->capabilities;
     if (q.interfaceAttempt) {
         VisitContext user{ &q };
         q.initInterfaceResult = try_interface(h, "provider",
@@ -130,9 +145,14 @@ SwResult init_client(const SwHostApi* h, SwPluginApi* out) {
         SwStatusRow row{}; row.size = sizeof row; row.key = text("state"); row.label = text("状態");
         if ((r = h->register_status_row(h->host_context, &row)) != SWPLUGIN_OK) return r;
     }
+    if (q.setAppearanceOnIpc || q.clearAppearanceOnIpc) {
+        std::string commandName = "appearance." + q.id;
+        SwText command = text(commandName.c_str()); SwResult r = h->register_command(h->host_context, &command);
+        if (r != SWPLUGIN_OK) return r;
+    }
     SwPluginApi api{}; api.size = sizeof api; api.plugin_context = &q; api.shutdown = shutdown_probe;
     api.on_game_pose = pose_probe; api.on_config = config_probe; api.on_status = status_probe;
-    if (q.addExternal) api.on_ipc = ipc_probe;
+    if (q.addExternal || q.setAppearanceOnIpc || q.clearAppearanceOnIpc) api.on_ipc = ipc_probe;
     *out = api; return SWPLUGIN_OK;
 }
 void prime_native(relay18::State& relay, uint32_t tick) {
@@ -150,6 +170,35 @@ bool load(pluginhost::Host& host, const pluginhost::Metadata& m, Probe& q) {
 
 int main() {
     {
+        relay18::State relay; pluginhost::Host host(relay); host.set_world_tick(10, true, 1);
+        Probe legacy; legacy.id = "legacy10"; legacy.setAppearanceOnIpc = true;
+        pluginhost::Metadata m10 = metadata("legacy10"); m10.requiredMinor = 0;
+        check(load(host, m10, legacy), "ABI 1.0 plug-in initializes");
+        check((legacy.capabilities & SWPLUGIN_CAP_APPEARANCE) == 0,
+              "ABI 1.0 host table hides CAP_APPEARANCE");
+        std::string legacyReply = host.ipc("{\"cmd\":\"appearance.legacy10\"}");
+        check(legacy.appearanceResult == SWPLUGIN_E_UNSUPPORTED && relay.appearances.rules.empty(),
+              "ABI 1.0 appearance call keeps the reserved UNSUPPORTED behavior");
+
+        Probe modern; modern.id = "modern11"; modern.setAppearanceOnIpc = true;
+        pluginhost::Metadata m11 = metadata("modern11"); m11.requiredMinor = 1;
+        m11.requiredCapabilities = SWPLUGIN_CAP_APPEARANCE;
+        check(load(host, m11, modern), "ABI 1.1 plug-in initializes with appearance capability");
+        std::string modernReply = host.ipc("{\"cmd\":\"appearance.modern11\"}");
+        check((modern.capabilities & SWPLUGIN_CAP_APPEARANCE) != 0 && modern.appearanceResult == SWPLUGIN_OK &&
+              relay.appearances.rules.count(707) == 1,
+              "ABI 1.1 owner registers and stores an appearance rule");
+
+        Probe other; other.id = "other11"; other.clearAppearanceOnIpc = true;
+        pluginhost::Metadata mo = metadata("other11"); mo.requiredMinor = 1;
+        check(load(host, mo, other), "second ABI 1.1 owner initializes");
+        host.ipc("{\"cmd\":\"appearance.other11\"}");
+        check(other.appearanceResult == SWPLUGIN_E_CONFLICT && relay.appearances.rules.at(707).ownerId == "modern11",
+              "a different owner cannot replace or clear the rule");
+        (void)legacyReply; (void)modernReply;
+        host.shutdown_all();
+    }
+    {
         relay18::State relay; pluginhost::Host host(relay);
         pluginhost::Metadata p = metadata("provider");
         check(host.load(p, init_provider, L"build\\r1\\pluginhost_missing\\provider.ini") == SWPLUGIN_OK,
@@ -163,6 +212,8 @@ int main() {
         check(dependent.initInterfaceResult == SWPLUGIN_OK && dependent.interfaceValue == 42,
               "declared interface is borrowed and called during init");
         check(dependent.visitorReentryResult == SWPLUGIN_E_PHASE, "host API reentry from interface visitor is rejected");
+        check(dependent.visitorAppearanceResult == SWPLUGIN_E_PHASE,
+              "appearance mutation from interface visitor is rejected");
         check(dependent.configCalls == 2 && dependent.seenA == 0 && dependent.seenB == 0,
               "initial config callbacks see every registered value");
 

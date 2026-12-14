@@ -381,8 +381,8 @@ inline int on_batch(State& a, const SwHostApi* host, void* hostContext, const ch
     double fl;
     if (json::get_num(line, "fl", fl) && fl == 0 && nowTick > 0) add_arrival(a, (int64_t)nowTick - (int64_t)tc);
     else a.arrSkipped++;
-    // Parts of the batch this version does not use (turret / gun "bp", fake missiles "al" "fk" "pk"): counted only.
-    if (json::find_value(line, "bp") || json::find_value(line, "al") || json::find_value(line, "fk") || json::find_value(line, "pk")) a.ignored++;
+    // Turret / gun control (`bp`) is still unused. Fake-missile lists are parsed by webmap.cpp.
+    if (json::find_value(line, "bp")) a.ignored++;
     if (a.dropFed) { host->drop_all_external(hostContext); a.dropFed = false; }
     int parsed = 0;
     const bool tr = trusted(a);                                     // once per batch (it counts the recent matches)

@@ -28,6 +28,13 @@ cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWPLU
    /link /IMPLIB:"%OUT%\pluginobj\webmap.lib" kernel32.lib
 if errorlevel 1 exit /b 1
 
+echo === plugins\fakemissile.dll ===
+cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWPLUGIN_BUILD_DLL ^
+   /Fe:"%OUT%\plugins\fakemissile.dll" /Fo:"%OUT%\pluginobj\\" ^
+   "%ROOT%plugins\fakemissile\fakemissile.cpp" ^
+   /link /IMPLIB:"%OUT%\pluginobj\fakemissile.lib" kernel32.lib
+if errorlevel 1 exit /b 1
+
 echo === inject.exe ===
 rc /nologo /fo "%OUT%\inject.res" "/dRC_FILETYPE=VFT_APP" "/dRC_FILE_DESC=\"SW_MultiSync injector\"" "/dRC_ORIG_NAME=\"inject.exe\"" "%RCSRC%"
 if errorlevel 1 exit /b 1

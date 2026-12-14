@@ -6,4 +6,4 @@
 #define SWHOOK_VERSION_MINOR 3
 #define SWHOOK_VERSION_PATCH 0
 #define SWHOOK_VERSION      "0.3.0"
-#define SWHOOK_IPC_PROTOCOL 3        // bump when a command's request/response shape changes
+#define SWHOOK_IPC_PROTOCOL 4        // bump when a command's request/response shape changes

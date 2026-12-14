@@ -171,6 +171,7 @@ static void learn_name(uint64_t sid, stats::Peer& ps, const std::string& nm, con
 }
 static uint32_t g_worldTick = 0;                     // highest type=8 world tick sent to anyone
 static bool g_worldTickKnown = false;
+static uint64_t g_worldGeneration = 1;
 static uint64_t g_worldTickMs = 0;   // GetTickCount64 when g_worldTick last advanced (status serverTickMs)
 struct ChatLine { std::string text; uint32_t tick; };  // tick = g_worldTick when the line arrived
 static std::map<uint64_t, ChatLine> g_chatPending;   // sid -> its last chat line, awaiting the 0x01 echo
@@ -316,7 +317,8 @@ static void hold_end(std::map<uint64_t, Hold>::iterator it, const char* why) {
 }
 // Final delivery of one send: drop it (held peer) or pass it to the original.
 static int32_t deliver(void* self, const SteamNetworkingIdentity* id, uint64_t sid,
-                       const void* data, uint32_t cub, int32_t flags, int32_t ch) {
+                       const void* data, uint32_t cub, int32_t flags, int32_t ch, bool* calledSteam = nullptr) {
+    if (calledSteam) *calledSteam = false;
     EnterCriticalSection(&g_cs);
     auto it = g_hold.find(sid);
     if (id && it != g_hold.end()) {
@@ -328,6 +330,7 @@ static int32_t deliver(void* self, const SteamNetworkingIdentity* id, uint64_t s
         }
     }
     LeaveCriticalSection(&g_cs);
+    if (calledSteam) *calledSteam = true;
     return g_origSend(self, id, data, cub, flags, ch);
 }
 // Append `n` records (already laid out back to back in `recs`) to a type=8 message: patch the
@@ -359,21 +362,38 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     stats::Peer& ps = stats::touch(sid, GetTickCount64());
     // ch15 1-byte control: 0x01 session open, 0x02 close. Close marks the peer disconnected; any later
     // traffic re-marks it (stats::touch), so a rejoin shows up naturally.
-    if (ch == 15 && cub == 1 && b[0] == 0x02) { ps.connected = false; tiles::reset(sid, GetTickCount64()); relay18::reset_peer(g_r18, sid); vehs::reset_peer(sid); }
+    if (ch == 15 && cub == 1 && (b[0] == 0x01 || b[0] == 0x02)) {
+        if (b[0] == 0x02) ps.connected = false;
+        tiles::reset(sid, GetTickCount64()); relay18::reset_peer(g_r18, sid);
+        appearance::reset_peer(g_r18.appearances, sid); vehs::reset_peer(sid);
+    }
     bool full = false;
     if (type8) {
         ps.type8++;
         if (tick > ps.lastTick) ps.lastTick = tick;
-        if (!g_worldTickKnown || tick > g_worldTick) {
+        const int32_t worldDelta = g_worldTickKnown ? (int32_t)(tick - g_worldTick) : 1;
+        if (!g_worldTickKnown || worldDelta > 0) {
+            const uint32_t previousTick = g_worldTick;
+            const bool wrapped = g_worldTickKnown && tick < g_worldTick;
+            if (wrapped) {
+                ++g_worldGeneration;
+                relay18::reset_world(g_r18);
+                if (g_plugins) {
+                    SwWorldReset reset{}; reset.size = sizeof reset; reset.reason = SWPLUGIN_RESET_WRAP;
+                    reset.previous_tick = previousTick; reset.new_tick = tick; reset.generation = g_worldGeneration;
+                    g_plugins->host.dispatch_reset(reset);
+                } else appearance::reset_world(g_r18.appearances, g_worldGeneration);
+            }
             g_worldTickKnown = true; g_worldTick = tick; g_worldTickMs = GetTickCount64();
             if (g_plugins) {
-                SwWorldTick event{}; event.size = sizeof event; event.known = 1; event.tick = tick; event.generation = 1;
+                SwWorldTick event{}; event.size = sizeof event; event.known = 1; event.tick = tick; event.generation = g_worldGeneration;
                 g_plugins->host.dispatch_tick(event);
-            }
+            } else appearance::expire(g_r18.appearances, tick, g_worldGeneration);
         }
         rec::Walk w = selftest(body, blen);
         full = w.full;
         if (full) ps.walkFull++; else { ps.walkPartial++; tiles::on_gap(sid, GetTickCount64()); dump_walkfail(0, n, sid, ch, flags, w, data, cub); }
+        if (!full) appearance::note_partial(g_r18.appearances, sid);
         if (full) {
             vehs::on_type8(sid, body, blen);                          // spawn groups, removals (vehicles.get)
             relay18::on_type8(g_r18, sid, body, blen);                // removals end the relay's pairs
@@ -451,23 +471,47 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     // relay18: every ch2 msgType 18 frame that walks fully is observed (history, natX); the X of active pairs'
     // entries is rewritten on a COPY (r18ch2). Skipped for the rewrite while a debug.t18 dense run is armed for the peer.
     uint8_t* r18ch2 = nullptr; uint32_t r18ch2cub = 0;
+    appearance::Transaction appearanceTx{};
     if (t18) {
         static rec::Entry18 r18es[relay18::kMaxFrameEnt];             // under g_cs
         rec::Walk18 rw = rec::walk18(body, blen, r18es, relay18::kMaxFrameEnt);
         if (rw.full && rw.entries <= relay18::kMaxFrameEnt) {
             bool dense = false;
             for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
-            vehs::on_t18(sid, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);
-            if (g_plugins) g_plugins->host.dispatch_game_poses(sid, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);
+            const uint32_t ch2Tick = rec::U32(body, blen, 8);
+            vehs::on_t18(sid, ch2Tick, body, blen, r18es, rw.entries);
+            appearance::observe_templates(g_r18.appearances, sid, ch2Tick, body, blen, r18es, rw.entries);
+            if (g_plugins) g_plugins->host.dispatch_game_poses(sid, ch2Tick, body, blen, r18es, rw.entries);
             r18ch2 = relay18::on_ch2(g_r18, r18_params(), sid, b, cub, r18es, rw.entries, r18ch2cub, !dense);
+            bool appearancePaused = dense;
+            auto dbg = g_t18dbg.find(sid);
+            if (dbg != g_t18dbg.end()) {
+                if (dbg->second.kind == "dense" || dbg->second.kind == "dense8") appearancePaused = true;
+                else for (int i = 0; i < rw.entries; ++i) if (r18es[i].vehicleId == dbg->second.vid) { appearancePaused = true; break; }
+            }
+            if (!appearancePaused) {
+                const uint8_t* baseFrame = r18ch2 ? r18ch2 : b;
+                const uint32_t baseCub = r18ch2 ? r18ch2cub : cub;
+                uint32_t appearanceCub = 0;
+                appearance::Transaction tx{};
+                uint8_t* edited = appearance::prepare_ch2(g_r18.appearances, sid, ch2Tick, baseFrame, baseCub,
+                                                          (uint16_t)config::g_cfg.gap, n, tx, appearanceCub);
+                appearanceTx = std::move(tx);
+                if (edited) {
+                    if (r18ch2) free(r18ch2);
+                    r18ch2 = edited; r18ch2cub = appearanceCub;
+                }
+            }
         }
     }
     // relay18 type-8: decided here, applied after the buffer is picked (below). Not while a dense debug run is armed.
     bool r18type8 = false;
+    bool appearanceType8Paused = false;
     if (type8) {
         bool dense = false;
         for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
         r18type8 = !dense && g_relay;                              // off: runs end on their next native entry (on_ch2)
+        appearanceType8Paused = g_t18dbg.find(sid) != g_t18dbg.end();
     }
     // debug.t18: pick the armed edit if this frame carries the vehicle's entry (copy under the lock).
     T18Dbg t18d; rec::Entry18 t18e{}; bool t18hit = false;
@@ -581,9 +625,11 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         LeaveCriticalSection(&g_cs);
     }
     bool r18sent = false;
+    uint32_t relayBaseCub = outcub;
     if (r18type8) {                                                // relay18: one msgType 18 message on this type-8 frame
         uint32_t nc = 0;
         EnterCriticalSection(&g_cs);
+        relayBaseCub = outcub;
         uint64_t r18ent0 = g_r18.cnt.entriesAdded;
         uint8_t* s5 = relay18::apply_type8(g_r18, r18_params(), sid, tick, outp, outcub, nc);
         if (s5) {
@@ -599,6 +645,33 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
                      (unsigned long long)g_r18.cnt.msgs, (unsigned long long)g_r18.cnt.entriesAdded, (unsigned long long)g_r18.cnt.bytesAdded,
                      (unsigned long long)g_r18.cnt.pairsStarted, (unsigned long long)g_r18.cnt.pairsStopped, relay18::active_pairs(g_r18),
                      (unsigned long long)g_r18.cnt.refusedAppends, (unsigned long long)sid, tick);
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+    if (type8 && full && !appearanceType8Paused) {
+        EnterCriticalSection(&g_cs);
+        const bool hasAppearance = !g_r18.appearances.rules.empty() || appearance::pair_count(g_r18.appearances, true) != 0;
+        {
+            const uint32_t relayBytes = r18sent && outcub > relayBaseCub ? outcub - relayBaseCub : 0;
+            const uint32_t maxAppendBytes = relayBytes >= relay18::kMaxAppendBytes ? 0 : relay18::kMaxAppendBytes - relayBytes;
+            const uint64_t available = hasAppearance ? relay18::append_budget_available(g_r18, r18_params(), sid, tick) : UINT64_MAX;
+            uint32_t nc = 0; appearance::Transaction tx{};
+            uint8_t* s7 = appearance::prepare_type8(g_r18.appearances, sid, tick, outp, outcub,
+                r18sent ? (int)relayBaseCub : -1, (uint16_t)config::g_cfg.gap,
+                maxAppendBytes, available, (uint32_t)config::g_cfg.budgetWindow, n, tx, nc);
+            appearanceTx = std::move(tx);
+            if (s7) {
+                if (appearanceTx.reservedBudget && !relay18::reserve_appearance_budget(g_r18, r18_params(), sid, tick, appearanceTx.reservedBudget)) {
+                    free(s7);
+                    // prepare_type8 reserved the per-peer appearance slot; release it if the
+                    // shared relay budget refuses this reservation.
+                    appearance::commit(g_r18.appearances, appearanceTx, false);
+                    appearanceTx = appearance::Transaction{};
+                } else {
+                    if (owned) free(owned);
+                    owned = s7; outp = s7; outcub = nc;
+                }
+            }
         }
         LeaveCriticalSection(&g_cs);
     }
@@ -637,11 +710,18 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         }
         LeaveCriticalSection(&g_cs);
     }
-    int32_t rc = deliver(self, id, sid, outp, outcub, flags, ch);
+    bool calledSteam = false;
+    int32_t rc = deliver(self, id, sid, outp, outcub, flags, ch, &calledSteam);
     if (owned) free(owned);
     EnterCriticalSection(&g_cs);                                   // what Steam made of it (EResult, 1 = OK)
     stats::RcCount& rcc = stats::g_sendRc[rc]; rcc.calls++; rcc.bytes += cub;
-    if (r18sent && rc == 1) relay18::sent(g_r18, sid, tick, GetTickCount64());
+    if (appearanceTx.valid) {
+        const bool accepted = calledSteam && rc == 1;
+        appearance::commit(g_r18.appearances, appearanceTx, accepted);
+        if (!accepted && appearanceTx.reservedBudget)
+            relay18::rollback_appearance_budget(g_r18, r18_params(), sid, tick, appearanceTx.reservedBudget);
+    }
+    if (r18sent && calledSteam && rc == 1) relay18::sent(g_r18, sid, tick, GetTickCount64());
     else if (r18sent) relay18::rollback(g_r18, sid, tick);          // not sent: the start snap / stop must go out again
     if (rc != 1) {
         auto pit = stats::g_peers.find(sid);
@@ -810,6 +890,14 @@ static void write_status(json::JsonW& w) {
         .kv("noPrediction", g_r18.cnt.noPrediction).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
         .kv("idleResets", g_r18.cnt.idleResets).kv("removed", g_r18.cnt.removed).kv("nativeEntries", g_r18.cnt.nativeEntries)
         .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNoData", g_r18.cnt.stopWhy[2]).kv("stopIdle", g_r18.cnt.stopWhy[3]).end();
+    const appearance::Counters& ac = g_r18.appearances.counters;
+    w.key("appearanceStats").obj()
+        .kv("rules", appearance::rule_count(g_r18.appearances))
+        .kv("appliedPairs", appearance::pair_count(g_r18.appearances, false))
+        .kv("pendingReleasePairs", appearance::pair_count(g_r18.appearances, true))
+        .kv("rewritten", ac.rewritten).kv("appended", ac.appended).kv("snaps", ac.snaps).kv("restored", ac.restored)
+        .kv("expired", ac.expired).kv("skippedNoTemplate", ac.skippedNoTemplate).kv("skippedNoTarget", ac.skippedNoTarget)
+        .kv("skippedBudget", ac.skippedBudget).kv("skippedLimit", ac.skippedLimit).kv("sendFailures", ac.sendFailures).end();
     if (g_plugins) g_plugins->write_status_items(w);
     else w.key("plugins").arr().end();
     w.kv("seq", g_seq).kv("marks", g_markCount);
@@ -848,11 +936,34 @@ static void write_vehicles(json::JsonW& w) {
          .kv("srcGap", (unsigned)vehs::src_gap(v));   // finest recent X across peers (0 = idle everywhere / none lately)
         auto grp = vehs::g_group.find(vid);
         if (grp != vehs::g_group.end()) w.kv("group", (unsigned)grp->second);   // absent: spawned before we hooked
+        auto rule = g_r18.appearances.rules.find(vid);
+        if (rule != g_r18.appearances.rules.end()) {
+            const char* mode = rule->second.mode == SWPLUGIN_VIEW_FOLLOW ? "follow" :
+                rule->second.mode == SWPLUGIN_VIEW_WORLD ? "world" : "selfOffset";
+            w.key("appearance").obj().kv("owner", rule->second.ownerId).kv("mode", mode);
+            if (rule->second.mode == SWPLUGIN_VIEW_FOLLOW) w.kv("targetId", rule->second.target);
+            w.kv("expiresTick", rule->second.expiresTick).end();
+        }
         // which recipients have this vehicle, and how coarsely (their last native X; > 720 = idle)
         w.key("feeds").arr();
-        for (auto& [sid, f] : v.feeds)
+        for (auto& [sid, f] : v.feeds) {
+            auto peer = g_r18.appearances.peers.find(sid);
+            const appearance::PairState* pairState = nullptr;
+            if (peer != g_r18.appearances.peers.end()) {
+                auto pair = peer->second.pairs.find(vid);
+                if (pair != peer->second.pairs.end()) pairState = &pair->second;
+            }
+            const bool havePair = pairState != nullptr;
+            const bool activeRule = rule != g_r18.appearances.rules.end();
+            const char* state = nullptr;
+            if (havePair && pairState->releasePending) state = "releasing";
+            else if (activeRule) state = havePair && pairState->applied && pairState->revision == rule->second.revision ? "applied" : "pending";
             w.obj().kv("steamId", sid).kv("gap", (unsigned)f.x).kv("tick", (unsigned)f.tick)
-             .kvb("relayed", relay18::is_active(g_r18, sid, vid)).end();
+             .kvb("relayed", relay18::is_active(g_r18, sid, vid));
+            if (state) w.kv("appearanceState", state);
+            if (havePair && pairState->hasCommitted) w.kv("appearanceTick", pairState->outputTick);
+            w.end();
+        }
         w.end();
         w.end();
     }
@@ -1071,6 +1182,23 @@ static void* swap_slot(int index, void* repl);   // defined with the install cod
 // accepted for a development tool; players are not disconnected by this.
 static DWORD WINAPI UnloadThread(LPVOID) {
     Sleep(50);                                              // let the "ok" reply leave the socket
+    EnterCriticalSection(&g_cs);
+    appearance::close(g_r18.appearances);
+    LeaveCriticalSection(&g_cs);
+    ULONGLONG closeStart = GetTickCount64();
+    uint32_t pendingAppearance = 0;
+    do {
+        EnterCriticalSection(&g_cs);
+        pendingAppearance = appearance::pair_count(g_r18.appearances, true) + appearance::outstanding_count(g_r18.appearances);
+        LeaveCriticalSection(&g_cs);
+        if (!pendingAppearance || GetTickCount64() - closeStart >= 5000) break;
+        Sleep(10);
+    } while (true);
+    if (pendingAppearance) {
+        EnterCriticalSection(&g_cs);
+        logf("== unload: appearance restore pending=%u after 5s ==\n", pendingAppearance); logflush();
+        LeaveCriticalSection(&g_cs);
+    }
     if (g_hooked && g_vtable) {
         swap_slot(kVT_SendMessageToUser, (void*)g_origSend);
         swap_slot(kVT_ReceiveMessagesOnChannel, (void*)g_origRecv);

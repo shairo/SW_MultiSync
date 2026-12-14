@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define SWPLUGIN_ABI_MAJOR 1u
-#define SWPLUGIN_ABI_MINOR 0u
+#define SWPLUGIN_ABI_MINOR 1u
 
 typedef int32_t SwResult;
 #define SWPLUGIN_OK                 ((SwResult) 0)
@@ -207,8 +207,9 @@ typedef struct SwExternalCounters {
 } SwExternalCounters;
 
 /*
- * APPEARANCE/BODY_POSE は予約。1.0 の本体は CAP を立てず UNSUPPORTED を返す。
- * CAP 公開前の変換の意味は暫定。q_xyzw は Hamilton 積の単位四元数。
+ * APPEARANCE は要求 ABI 1.1 以上かつ CAP_APPEARANCE を受けた DLL で使用可。
+ * 要求 ABI 1.0 の DLL には従来の予約動作を返す。BODY_POSE は予約。
+ * q_xyzw は Hamilton 積の単位四元数。
  * R(q) はローカルから親座標への回転。位置はゲーム X/Y/Z、メートル。
  */
 typedef struct SwTransform {
@@ -223,11 +224,11 @@ typedef struct SwAppearance {
     uint32_t vehicle_id;
     uint32_t mode;              /* SWPLUGIN_VIEW_* */
     uint32_t target_id;         /* FOLLOW のみ、別の車両 */
-    uint32_t expires_tick;      /* 排他的期限。CLEAR では無視 */
+    uint32_t expires_tick;      /* 同じワールド世代の排他的期限。CLEAR では無視 */
     uint32_t reserved;
     SwTransform transform;     /* WORLD: 絶対姿勢。
                                  * FOLLOW: 対象のローカル座標での位置と相対回転。
-                                 * SELF_OFFSET: 世界座標での移動、元姿勢への相対回転。
+                                 * SELF_OFFSET: 世界座標での移動、元の回転に右から合成。
                                  * CLEAR: 無視。 */
     double world_offset_m[3];   /* FOLLOW のみ、ローカル位置の回転後に加算 */
     double trail_m;             /* FOLLOW のみ。進行方向と逆に引く距離、>= 0。
@@ -352,6 +353,9 @@ typedef struct SwHostApi {
     SwResult (SWPLUGIN_CALL *put_external)(void *, const SwExternalPose *);
     SwResult (SWPLUGIN_CALL *drop_external)(void *, uint32_t);
     SwResult (SWPLUGIN_CALL *drop_all_external)(void *);
+    /* 登録はゲーム通知/on_ipc。CLEAR は on_config でも使用可。
+     * 登録成功で呼出元が所有。CLEAR は所有分のみ。受け手への送信は非同期。
+     */
     SwResult (SWPLUGIN_CALL *set_appearance)(void *, const SwAppearance *);
     SwResult (SWPLUGIN_CALL *put_body_pose)(void *, const SwBodyPose *);
     SwResult (SWPLUGIN_CALL *clear_body_pose)(void *, uint32_t, uint16_t);

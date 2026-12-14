@@ -33,6 +33,7 @@
 #include <algorithm>
 #include "rec.h"
 #include "t18dbg.h"
+#include "appearance.h"
 
 namespace relay18 {
 
@@ -58,6 +59,10 @@ struct Params {
     int  capKbpsPerPeer = 2000;    // per-recipient bandwidth cap (kbit/s)
 };
 inline int gap_of(const Params& p) { return p.gap < 1 ? 1 : p.gap > kMaxGap ? kMaxGap : p.gap; }
+inline uint64_t budget_cap(const Params& p) {
+    const int window = p.budgetWindow < 1 ? 1 : p.budgetWindow;
+    return (uint64_t)(p.capKbpsPerPeer < 0 ? 0 : p.capKbpsPerPeer) * 1000 / 8 * (uint64_t)window / 60;
+}
 
 struct Counters {
     uint64_t pairsStarted = 0, pairsStopped = 0, snapsStart = 0, snapsStop = 0;
@@ -113,10 +118,43 @@ struct PeerState {
 struct State {
     std::map<uint32_t, Src> srcs;
     std::map<uint64_t, PeerState> peers;
+    appearance::State appearances;
     Counters cnt;
     ExternalCounters extOwnerCounters[kMaxExternalOwners + 1];
     uint32_t lastPrune = 0; bool pruneInit = false;
 };
+
+inline void reset_world(State& st) {
+    st.srcs.clear(); st.peers.clear(); st.lastPrune = 0; st.pruneInit = false;
+}
+
+// Appearance additions share the same recipient window as relay18. The hook holds g_cs
+// across reservation and transaction construction, so this does not need a second lock.
+inline uint64_t append_budget_available(State& st, const Params& p, uint64_t sid, uint32_t tick) {
+    PeerState& peer = st.peers[sid];
+    const uint32_t window = (uint32_t)(p.budgetWindow < 1 ? 1 : p.budgetWindow);
+    const uint32_t win = tick / window;
+    if (!peer.budgetInit || win != peer.budgetWin) { peer.budgetInit = true; peer.budgetWin = win; peer.budgetUsed = 0; }
+    const uint64_t cap = budget_cap(p);
+    return peer.budgetUsed >= cap ? 0 : cap - peer.budgetUsed;
+}
+inline bool reserve_appearance_budget(State& st, const Params& p, uint64_t sid, uint32_t tick, uint64_t bytes) {
+    PeerState& peer = st.peers[sid];
+    const uint32_t window = (uint32_t)(p.budgetWindow < 1 ? 1 : p.budgetWindow);
+    const uint32_t win = tick / window;
+    if (!peer.budgetInit || win != peer.budgetWin) { peer.budgetInit = true; peer.budgetWin = win; peer.budgetUsed = 0; }
+    const uint64_t cap = budget_cap(p);
+    if (peer.budgetUsed > cap || bytes > cap - peer.budgetUsed) return false;
+    peer.budgetUsed += bytes;
+    return true;
+}
+inline void rollback_appearance_budget(State& st, const Params& p, uint64_t sid, uint32_t tick, uint64_t bytes) {
+    auto it = st.peers.find(sid); if (it == st.peers.end()) return;
+    PeerState& peer = it->second;
+    const uint32_t window = (uint32_t)(p.budgetWindow < 1 ? 1 : p.budgetWindow);
+    if (!peer.budgetInit || peer.budgetWin != tick / window) return;
+    peer.budgetUsed = peer.budgetUsed >= bytes ? peer.budgetUsed - bytes : 0;
+}
 
 enum ExternalResult { kExternalAccepted, kExternalNoTemplate, kExternalIdle, kExternalHeavyNotZero,
                       kExternalOld, kExternalConflict, kExternalInvalidOwner };

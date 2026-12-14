@@ -379,6 +379,29 @@ int main(int argc, char** argv) {
               "optional cycle edge and unresolved optional dependency stay non-fatal");
     } else if (mode == "legacy") {
         run_webmap_tests(s);
+    } else if (mode == "fake_missing") {
+        const Plugin* fake = by_id(p, "fakemissile"); bool resolved = true; std::string reason;
+        bool dependency = fake && dependency_state(*fake, "webmap", resolved, reason);
+        check(fake && fake->reason == "missing_dependency" && dependency && !resolved && reason == "missing_dependency",
+              "FakeMissile stays disabled when WebMap is absent");
+    } else if (mode == "fake_legacy") {
+        const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile"); bool resolved = false; std::string reason;
+        bool dependency = fake && dependency_state(*fake, "webmap", resolved, reason);
+        check(webmap && webmap->state == "active" && fake && fake->reason == "missing_dependency" && dependency && resolved,
+              "product-compatible old WebMap without fake_orders fails FakeMissile initialization");
+    } else if (mode == "fake_mismatch") {
+        const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile"); bool resolved = false; std::string reason;
+        bool dependency = fake && dependency_state(*fake, "webmap", resolved, reason);
+        check(webmap && webmap->state == "active" && fake && fake->reason == "abi_mismatch" && dependency && resolved,
+              "incompatible webmap.fake_orders version is rejected");
+    } else if (mode == "fake_initfail") {
+        const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile");
+        check(webmap && webmap->state == "active" && fake && fake->reason == "init_failed",
+              "FakeMissile initialization failure leaves WebMap active");
+    } else if (mode == "fake_both" || mode == "fake_unload") {
+        const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile");
+        check(webmap && webmap->state == "active" && fake && fake->state == "active",
+              "WebMap and FakeMissile load together in dependency order");
     } else if (mode == "config") {
         check(by_id(p, "configtest") && by_id(p, "configtest")->state == "active" &&
               by_id(p, "sibling") && by_id(p, "sibling")->state == "active", "config test plugins are active");
@@ -398,6 +421,16 @@ int main(int argc, char** argv) {
             if (lines[i] == "shutdown:provider") sp = (int)i;
         }
         check(sd >= 0 && sp > sd, "dependent shutdown precedes provider shutdown");
+    }
+    if (mode == "fake_unload") {
+        std::vector<std::string> lines = read_lines(tracePath);
+        int fakeShutdown = -1, webmapShutdown = -1;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i] == "shutdown:fakemissile") fakeShutdown = (int)i;
+            if (lines[i] == "shutdown:webmap") webmapShutdown = (int)i;
+        }
+        check(fakeShutdown >= 0 && webmapShutdown > fakeShutdown,
+              "FakeMissile shutdown precedes its WebMap provider");
     }
     if (mode == "reload" || mode == "config") {
         check(start_host(hookPath.c_str(), port, hook, s), "same process reloads host after unload");
