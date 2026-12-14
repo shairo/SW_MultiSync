@@ -321,7 +321,9 @@ struct Host {
         std::string fields = sink.finish();
         if (fields.size() > SWPLUGIN_MAX_IPC_BYTES) return reply(false, "{}", "plugin reply too large");
         if (!s.active) return reply(false, "{}", "plugin disabled");
-        return reply(rc == SWPLUGIN_OK, fields, rc == SWPLUGIN_OK ? nullptr : "plugin command failed");
+        // a plug-in that wrote its own "error" keeps it as the only one (a second key would hide it from readers)
+        bool ownError = json::find_value(fields.c_str(), "error") != nullptr;
+        return reply(rc == SWPLUGIN_OK, fields, rc == SWPLUGIN_OK || ownError ? nullptr : "plugin command failed");
     }
 
     StatusOutput status(Slot& s) {

@@ -250,6 +250,31 @@ int run_config_tests(SOCKET s, const std::string& root, const std::string& iniPa
     r = call(s, "{\"cmd\":\"config.reload\"}");
     check(ok(r) && get_config_value(r, "configtest.enabled", 1) && get_config_value(r, "configtest.count", 7) &&
           get_config_value(r, "configtest.ratio", 0.75), "manual edits become active after config.reload");
+    {   // a hand edit not yet reloaded is not overwritten by a change to another key
+        const std::string handEdited = "enabled = 1\ncount = 9\nratio = 0.75\n";
+        write_bytes(configIni, handEdited);
+        r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.enabled\",\"value\":0}");
+        std::string code; json::get_str(r.c_str(), "error", code);
+        std::string q = call(s, "{\"cmd\":\"config.get\"}");
+        check(!ok(r) && code == "config_stale" && read_bytes(configIni) == handEdited &&
+              get_config_value(q, "configtest.enabled", 1) && get_config_value(q, "configtest.count", 7),
+              "config.set refuses to overwrite an unreloaded hand edit and keeps file and values");
+        r = call(s, "{\"cmd\":\"config.reload\"}");
+        check(ok(r) && get_config_value(r, "configtest.count", 9), "the hand edit applies after config.reload");
+    }
+    {   // a save that would grow the file past the 64 KiB read limit is refused before replacing it
+        const std::string keys = "enabled = 1\ncount = 9\n";   // ratio is missing, so a save appends it
+        std::string big = "# " + std::string(65536 - keys.size() - 3, 'x') + "\n" + keys;
+        write_bytes(configIni, big);
+        bool readable = ok(call(s, "{\"cmd\":\"config.reload\"}")) && reload_state("ok");
+        r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.count\",\"value\":8}");
+        std::string code; json::get_str(r.c_str(), "error", code);
+        check(big.size() == 65536 && readable && !ok(r) && code == "config_too_large" && read_bytes(configIni) == big &&
+              get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "configtest.count", 9) && temp_files(configIni) == 0,
+              "a save past 64 KiB is refused and leaves file and values unchanged");
+        write_bytes(configIni, "enabled = 1\ncount = 7\nratio = 0.75\n");
+        call(s, "{\"cmd\":\"config.reload\"}");
+    }
     r = call(s, "{\"cmd\":\"config.set\",\"plugin\":\"configtest\",\"defaults\":true}");
     check(ok(r) && get_config_value(r, "configtest.enabled", 0) && get_config_value(r, "configtest.count", 3) &&
           get_config_value(r, "configtest.ratio", 0.5) && read_bytes(configIni).find("enabled = 0") != std::string::npos,
@@ -280,6 +305,13 @@ int run_webmap_tests(SOCKET s) {
     r = call(s, "{\"cmd\":\"addon.poses\",\"tc\":1,\"data\":[]}");
     check(ok(r) && number(r.c_str(), "records") == 0 && number(r.c_str(), "fed") == 0,
           "addon.poses command and response remain compatible");
+    r = call(s, "{\"cmd\":\"addon.poses\",\"data\":[]}");
+    {   // a failing plug-in command carries the plug-in's reason once, not a second generic "error"
+        size_t errors = 0; for (size_t at = r.find("\"error\""); at != std::string::npos; at = r.find("\"error\"", at + 1)) ++errors;
+        std::string reason; json::get_str(r.c_str(), "error", reason);
+        check(!ok(r) && errors == 1 && reason.find("tc") != std::string::npos,
+              "failed plug-in command replies with one error key holding the plug-in's reason");
+    }
     r = call(s, "{\"cmd\":\"status\"}"); auto p = plugins(json::find_value(r.c_str(), "plugins"));
     const Plugin* webmap = by_id(p, "webmap");
     const char* data = webmap ? json::find_value(webmap->raw.c_str(), "data") : nullptr;

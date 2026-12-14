@@ -306,7 +306,7 @@ WebMap プラグインに登録された命令です。車両の種類の一覧�
 - `value` は数値です。型・範囲が合わない値は拒否されます。
 - 知らない項目名には `{"ok":false,"error":"unknown key"}`。
 - プラグインの全設定を既定値に戻すには `plugin` と `defaults:true` を指定します。
-- プラグインの設定はすぐ `plugins\<id>.ini` に保存されます。保存後の内容が 64 KiB を超える場合は `{"ok":false,"error":"config_too_large"}` を返し、ファイルと実効値を変えません。
+- プラグインの設定はすぐ `plugins\<id>.ini` に保存されます。保存後の内容が 64 KiB を超える場合は `{"ok":false,"error":"config_too_large"}` を返し、ファイルと実効値を変えません。変えるキー以外の値が、ファイルと実効値で食い違う(手で直して `config.reload` していない)ときは `config_stale` を返し、手で直した内容を上書きしません。`defaults:true` は確認せずに全部を既定に戻します。
 - **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi` `pluginsEnabled`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
   動いている間の同期改善と記録は `relay.set` / `capture.*` で切り替えます。ポートは入れ直しが必要です。
 

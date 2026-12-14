@@ -956,6 +956,15 @@ static std::string config_set_ipc(const std::string& line) {
         w.kv("error", document.state == pluginconfig::State::invalid ? "config_invalid" : "config_read_failed")
          .kv("message", document.message).end(); return w.out;
     }
+    if (!defaultsForm) {   // a hand edit of another key not yet reloaded: saving the running values would undo it
+        for (size_t i = 0; i < snapshot.fields.size(); ++i) {
+            if (i == selected) continue;
+            auto fv = document.values.find(snapshot.fields[i].key);
+            if (fv != document.values.end() && fv->second != snapshot.values[i]) {
+                w.kv("error", "config_stale").kv("message", "設定ファイルが手で変更されています。config.reload で読み直してから変更してください。").end(); return w.out;
+            }
+        }
+    }
     std::string bytes = pluginconfig::render(document, snapshot.fields, snapshot.values);
     if (bytes.size() > pluginconfig::kMaxBytes) {   // the next read would reject it: keep the file and the values
         w.kv("error", "config_too_large").kv("message", "設定ファイルが 64 KiB を超えるため保存できません。コメントなどを減らしてください。").end(); return w.out;
