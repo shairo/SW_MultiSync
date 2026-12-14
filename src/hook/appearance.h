@@ -503,7 +503,8 @@ inline uint8_t* prepare_ch2(State& s, uint64_t sid, uint32_t tick, const uint8_t
             }
             Pose base{}, desired{};
             if (!calculate(s, *p, rule, current, tick, base, desired)) { ++s.counters.skippedNoTarget; continue; }
-            bool snap = !old.applied || old.revision != rule.revision || old.snapNext;
+            bool snap = !old.applied || old.revision != rule.revision || old.snapNext ||
+                old.output.bodyCount != desired.bodyCount || old.output.heavy != desired.heavy;   // layout change: snap (design §2.5)
             if (old.applied && old.outputTick != tick) {
                 const int32_t dt = (int32_t)(tick - old.outputTick); double d2 = 0;
                 for (int i = 0; i < 3; ++i) { double d = desired.position[i] - old.output.position[i]; d2 += d*d; }
@@ -717,7 +718,8 @@ inline uint8_t* prepare_type8(State& s, uint64_t sid, uint32_t tick, const uint8
         const Rule& rule = ruleIt->second;
         if (!calculate(s, *peer, rule, current, tick, base, output)) { ++s.counters.skippedNoTarget; continue; }
         PairState old{}; auto pi = peer->pairs.find(c.vehicle); if (pi != peer->pairs.end()) old = pi->second;
-        bool snap = !old.applied || old.revision != rule.revision || old.snapNext;
+        bool snap = !old.applied || old.revision != rule.revision || old.snapNext ||
+            old.output.bodyCount != output.bodyCount || old.output.heavy != output.heavy;   // layout change: snap (design §2.5)
         if (old.applied && old.hasCommitted && old.outputTick != tick) {
             int32_t dt = (int32_t)(tick - old.outputTick); double d2 = 0;
             for (int k = 0; k < 3; ++k) { double d = output.position[k] - old.output.position[k]; d2 += d*d; }

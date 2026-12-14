@@ -450,10 +450,23 @@ void concurrent_overwrite_forces_snap(bool nativeCommitFirst) {
     if (raw4) std::free(raw4);
 }
 
+void layout_change_forces_snap() {
+    appearance::State s; appearance::set_world(s, 10, true, 1);
+    SwAppearance r = world_rule(40, 3000, 100); appearance::set_rule(s, 1, "fm", &r);
+    send_ch2(s, 8, 11, ch2(11, { entry(40, 50.0) }), 1);
+    auto steady = send_ch2(s, 8, 12, ch2(12, { entry(40, 50.0) }), 2);
+    check("layout case: same layout continues with flag=0", !steady.empty() && flag_of(steady, 40) == 0);
+    auto changed = send_ch2(s, 8, 13, ch2(13, { entry(40, 50.0, 0, 0, 2, 1) }), 3);
+    check("F's body layout changed: the output snaps (flag=1)", !changed.empty() && flag_of(changed, 40) == 1);
+    auto after = send_ch2(s, 8, 14, ch2(14, { entry(40, 50.0, 0, 0, 2, 1) }), 4);
+    check("after the layout snap, the new layout continues with flag=0", !after.empty() && flag_of(after, 40) == 0);
+}
+
 int main() {
     rule_validation(); ch2_rewrite_and_order(); follow_same_frame(); type8_append_and_merge(); lifecycle_and_limits();
     lost_target_releases_once(); held_idle_pose_outlives_746_ticks(); rejoin_discards_old_session_commit();
     concurrent_overwrite_forces_snap(true); concurrent_overwrite_forces_snap(false);
+    layout_change_forces_snap();
     if (failures) { std::printf("RESULT: FAIL (%d checks)\n", failures); return 2; }
     std::puts("RESULT: ok"); return 0;
 }
