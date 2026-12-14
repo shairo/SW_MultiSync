@@ -57,6 +57,8 @@ struct JsonW {
     JsonW& num(int64_t v)  { sep(); out += std::to_string(v); return *this; }
     JsonW& boolean(bool v) { sep(); out += v ? "true" : "false"; return *this; }
     JsonW& null()          { sep(); out += "null"; return *this; }
+    // Append a value from a separately validated JSON writer/sink.
+    JsonW& raw(const std::string& value) { sep(); out += value; return *this; }
     // Convenience: "key": value
     JsonW& kv(const char* k, const char* v)        { return key(k).str(v); }
     JsonW& kv(const char* k, const std::string& v) { return key(k).str(v); }

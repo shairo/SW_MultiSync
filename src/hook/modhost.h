@@ -1,6 +1,7 @@
 // modhost.h — shared ABI host for DLL and offline replay tools. No DLL loading here.
 #pragma once
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <cmath>
 #include <string>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include "../modapi/swmod.h"
 #include "../common/json.h"
+#include "config.h"
 #include "relay18.h"
 
 namespace modhost {
@@ -25,13 +27,14 @@ struct Slot {
     SwModApi api{};
     uint32_t owner = 0;
     bool initialized = false, active = false, registrationError = false;
-    std::string id, name, version;
+    std::string id, name, version, file;
     std::vector<std::string> commands;
     std::vector<ConfigValue> configs;
     std::vector<std::string> rows;
     std::unordered_set<std::string> rowSet;
+    std::unordered_map<std::string, std::string> rowLabelEn, rowLabelJa;
 };
-struct StatusOutput { std::string data = "{}", rows = "{}"; };
+struct StatusOutput { std::string data = "{}", rows = "{}"; std::unordered_map<std::string, std::string> rowValues; };
 
 } // namespace modhost
 
@@ -58,6 +61,7 @@ struct Host {
     std::unordered_map<std::string, std::pair<Slot*, size_t>> configs;
     std::unordered_map<std::string, Slot*> legacyKeys;
     void (*logger)(uint32_t, const char*) = nullptr;
+    bool deferInitialConfig = false;
 
     explicit Host(relay18::State& r, void (*logfn)(uint32_t, const char*) = nullptr) : relay(r), logger(logfn) {
         world.size = sizeof world;
@@ -93,7 +97,8 @@ struct Host {
         current = previous;
         if (rc != SWMOD_OK) return rc;
         s.initialized = true;
-        if (s.api.size < sizeof(SwModApi) || s.api.size > sizeof(SwModApi) ||
+        const uint32_t minApiSize = (uint32_t)(offsetof(SwModApi, shutdown) + sizeof(s.api.shutdown));
+        if (s.api.size < minApiSize || s.api.size > sizeof(SwModApi) ||
             s.api.required_major != SWMOD_ABI_MAJOR || s.api.required_minor > SWMOD_ABI_MINOR) return SWMOD_E_ABI;
         if (s.api.reserved != 0 || s.registrationError || !s.api.shutdown || (s.commands.size() && !s.api.on_ipc)) {
             call_shutdown(s); return s.registrationError ? SWMOD_E_INVALID : SWMOD_E_ABI;
@@ -104,11 +109,13 @@ struct Host {
             call_shutdown(s); return SWMOD_E_INVALID;
         }
         for (const auto& q : slots) if (q->active && q->id == s.id) { call_shutdown(s); return SWMOD_E_CONFLICT; }
-        for (const std::string& c : s.commands) if (commands.count(c)) { call_shutdown(s); return SWMOD_E_CONFLICT; }
+        for (const std::string& c : s.commands) if (commands.count(c) || configs.count(c)) { call_shutdown(s); return SWMOD_E_CONFLICT; }
         for (const ConfigValue& c : s.configs) {
             std::string full = s.id + "." + c.key;
             if (configs.count(full) || (!c.legacy.empty() && legacyKeys.count(c.legacy)) ||
-                commands.count(full)) { call_shutdown(s); return SWMOD_E_CONFLICT; }
+                commands.count(full) || (!c.legacy.empty() && config::find_field(c.legacy.c_str()))) {
+                call_shutdown(s); return SWMOD_E_CONFLICT;
+            }
         }
         Slot* raw = p.get(); slots.push_back(std::move(p)); raw->active = true;
         for (const std::string& c : raw->commands) commands[c] = raw;
@@ -117,27 +124,68 @@ struct Host {
             configs[raw->id + "." + c.key] = { raw, i };
             if (!c.legacy.empty()) legacyKeys[c.legacy] = raw;
         }
-        for (ConfigValue& c : raw->configs) {
-            if (!raw->api.on_config) continue;
-            SwConfigChange change{}; change.size = sizeof change; change.reason = SWMOD_CFG_INITIAL;
-            change.key = text(c.key); change.value = c.value;
-            invoke(*raw, Phase::runtime, [&] { raw->api.on_config(raw->api.mod_context, &change); });
-        }
+        if (!deferInitialConfig) notify_initial_config(*raw);
         return SWMOD_OK;
+    }
+
+    void notify_initial_configs() { for (auto& p : slots) if (p->active) notify_initial_config(*p); }
+
+    int load_config_file(const std::string& path, bool initial) {
+        bool opened = false; auto entries = config::read_ini(path, opened); if (!opened) return -1;
+        struct Pending { Slot* slot; ConfigValue* config; double value; bool changed; };
+        std::vector<Pending> pending; int applied = 0;
+        for (auto& p : slots) if (p->active) for (ConfigValue& c : p->configs) {
+            bool found = false, official = false; double value = c.value;
+            auto valid_value = [&](double candidate, double& normalized) {
+                if (!std::isfinite(candidate)) return false;
+                if (c.def.type == SWMOD_CFG_BOOL) { normalized = std::trunc(candidate + 0.5) != 0 ? 1 : 0; return true; }
+                if (candidate < c.def.min_value || candidate > c.def.max_value ||
+                    (c.def.type == SWMOD_CFG_I32 && std::floor(candidate) != candidate)) return false;
+                normalized = candidate; return true;
+            };
+            for (const auto& e : entries) {
+                double parsed = 0;
+                if (e.section.empty() && !c.legacy.empty() && e.key == c.legacy && !official && valid_value(e.value, parsed)) {
+                    value = parsed; found = true;
+                }
+                if (e.section == "mod." + p->id && e.key == c.key && valid_value(e.value, parsed)) {
+                    value = parsed; found = true; official = true;
+                }
+            }
+            if (!found) continue;
+            bool changed = c.value != value; c.value = value; pending.push_back({ p.get(), &c, value, changed }); ++applied;
+        }
+        if (!initial) for (const Pending& q : pending) if (q.changed && q.slot->active && q.slot->api.on_config) {
+            SwConfigChange change{}; change.size = sizeof change; change.reason = SWMOD_CFG_RELOAD;
+            change.key = text(q.config->key); change.value = q.value;
+            invoke(*q.slot, Phase::runtime, [&] { q.slot->api.on_config(q.slot->api.mod_context, &change); });
+        }
+        return applied;
+    }
+
+    std::vector<config::IniValue> ini_values() const {
+        std::vector<config::IniValue> out;
+        for (const auto& p : slots) if (p->active) for (const auto& c : p->configs)
+            out.push_back({ "mod." + p->id, c.key, c.value, c.helpEn });
+        return out;
     }
 
     SwResult set_config(const std::string& fullName, double value, uint32_t reason = SWMOD_CFG_SET) {
         auto it = configs.find(fullName);
         if (it == configs.end() || !it->second.first->active) return SWMOD_E_NOT_FOUND;
-        if (!std::isfinite(value) || (reason != SWMOD_CFG_SET && reason != SWMOD_CFG_RELOAD)) return SWMOD_E_INVALID;
+        if (!std::isfinite(value) || (reason != SWMOD_CFG_SET && reason != SWMOD_CFG_RELOAD && reason != SWMOD_CFG_INITIAL)) return SWMOD_E_INVALID;
         Slot& s = *it->second.first; ConfigValue& c = s.configs[it->second.second];
         if (value < c.def.min_value || value > c.def.max_value) return SWMOD_E_INVALID;
         if (c.def.type == SWMOD_CFG_BOOL && value != 0 && value != 1) return SWMOD_E_INVALID;
         if (c.def.type == SWMOD_CFG_I32 && (std::floor(value) != value || value < INT32_MIN || value > INT32_MAX)) return SWMOD_E_INVALID;
-        c.value = value;
+        double normalized = value;
+        if (c.def.type == SWMOD_CFG_BOOL) normalized = value != 0 ? 1 : 0;
+        else if (c.def.type == SWMOD_CFG_I32) normalized = (int32_t)value;
+        if (c.value == normalized && reason != SWMOD_CFG_INITIAL) return SWMOD_OK;
+        c.value = normalized;
         if (s.api.on_config) {
             SwConfigChange change{}; change.size = sizeof change; change.reason = reason;
-            change.key = text(c.key); change.value = value;
+            change.key = text(c.key); change.value = normalized;
             invoke(s, Phase::runtime, [&] { s.api.on_config(s.api.mod_context, &change); });
         }
         return SWMOD_OK;
@@ -146,6 +194,20 @@ struct Host {
     SwResult dispatch_game_pose(const SwGamePose& pose) {
         for (auto& p : slots) if (p->active && p->api.on_game_pose)
             invoke(*p, Phase::runtime, [&] { p->api.on_game_pose(p->api.mod_context, &pose); });
+        return SWMOD_OK;
+    }
+    SwResult dispatch_game_poses(uint64_t peer, uint32_t tick, const uint8_t* body, int bodyBytes,
+                                 const rec::Entry18* entries, int count) {
+        for (int i = 0; i < count; ++i) {
+            const rec::Entry18& e = entries[i]; int off = rec::t18_body_off(e, e.heavy);
+            if (off < 0 || off + 40 > bodyBytes) continue;
+            SwGamePose p{}; p.size = sizeof p; p.vehicle_id = e.vehicleId; p.peer_id = peer; p.tick = tick;
+            p.x_ticks = e.gap; p.body_count = e.bodyCount; p.heavy_index = e.heavy; p.flag = e.flag;
+            p.idle = e.gap >= 1 && e.gap <= 720 ? 0 : 1;
+            memcpy(p.native_q, body + off, sizeof p.native_q);
+            memcpy(p.position_m, body + off + 16, sizeof p.position_m);
+            dispatch_game_pose(p);
+        }
         return SWMOD_OK;
     }
     SwResult dispatch_removed(const SwVehicleRemoved& event) {
@@ -166,21 +228,10 @@ struct Host {
     }
 
     std::string ipc(const char* line) {
-        std::string requestIdText; double requestIdNumber = 0; uint64_t requestIdU64 = 0;
-        bool hasRequestId = false, requestIdIsText = false, requestIdIsU64 = false;
-        const char* idValue = json::find_value(line, "id");
-        if (idValue) {
-            if (*idValue == '"' && json::get_str(line, "id", requestIdText)) { hasRequestId = true; requestIdIsText = true; }
-            else if (*idValue >= '0' && *idValue <= '9' && json::get_u64(line, "id", requestIdU64)) { hasRequestId = true; requestIdIsU64 = true; }
-            else if (json::get_num(line, "id", requestIdNumber) && std::isfinite(requestIdNumber)) hasRequestId = true;
-        }
+        std::string requestIdText; bool hasRequestId = json::get_str(line, "id", requestIdText);
         auto makeReply = [&](bool ok, const std::string& fields, const char* error = nullptr) {
             json::JsonW w; w.obj().kvb("ok", ok);
-            if (hasRequestId) {
-                if (requestIdIsText) w.kv("id", requestIdText);
-                else if (requestIdIsU64) w.kv("id", requestIdU64);
-                else w.key("id").num(requestIdNumber);
-            }
+            if (hasRequestId) w.kv("id", requestIdText);
             if (error) w.kv("error", error);
             if (fields.size() > 2) w.out += "," + fields.substr(1, fields.size() - 2);
             w.end(); return w.out;
@@ -212,7 +263,7 @@ struct Host {
         for (const std::string& key : s->rows) {
             auto it = sink.rowValues.find(key); if (it != sink.rowValues.end()) rows.kv(key.c_str(), it->second);
         }
-        rows.end(); if (rows.out.size() > 8192) return StatusOutput{}; result.rows = rows.out;
+        rows.end(); if (rows.out.size() > 8192) return StatusOutput{}; result.rows = rows.out; result.rowValues = std::move(sink.rowValues);
         return result;
     }
     std::string status_data(const std::string& id) { return status(id).data; }
@@ -223,6 +274,33 @@ struct Host {
     }
     double config_value(const std::string& fullName, double fallback = 0) const {
         auto it = configs.find(fullName); return it == configs.end() ? fallback : it->second.first->configs[it->second.second].value;
+    }
+
+    bool has_command(const std::string& name) const { auto it = commands.find(name); return it != commands.end() && it->second->active; }
+
+    void write_status_items(json::JsonW& w) {
+        w.key("mods").arr();
+        for (auto& p : slots) {
+            Slot& s = *p; StatusOutput q = status(s.id);
+            w.obj().kv("file", s.file).kv("id", s.id).kv("name", s.name).kv("version", s.version)
+             .kv("abiMajor", s.api.required_major).kv("abiMinor", s.api.required_minor)
+             .kv("state", s.active ? "active" : "disabled");
+            w.key("commands").arr(); for (const auto& c : s.commands) w.str(c); w.end();
+            w.key("rows").arr();
+            for (const auto& key : s.rows) {
+                w.obj().kv("key", key).kv("label", s.rowLabelEn[key]).kv("labelJa", s.rowLabelJa[key]);
+                auto value = q.rowValues.find(key); if (value != q.rowValues.end()) w.kv("value", value->second);
+                w.end();
+            }
+            w.end().key("data").raw(q.data).end();
+        }
+    }
+
+    void shutdown_all() {
+        for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
+            Slot& s = **it;
+            if (s.active) { relay18::drop_all_external(relay, s.owner); call_shutdown(s); s.active = false; }
+        }
     }
 
 private:
@@ -275,6 +353,22 @@ private:
         }
         return s.back() != '.';
     }
+    static bool reserved_command(const std::string& s) {
+        static const char* names[] = { "ping", "version", "status", "stats.get", "peers.get", "vehicles.get",
+            "relay.set", "capture.start", "capture.stop", "capture.mark", "config.get", "config.set",
+            "config.reload", "config.save", "debug.hold", "debug.release", "debug.nudge", "unload" };
+        for (const char* n : names) if (s == n) return true;
+        return false;
+    }
+    void notify_initial_config(Slot& s) {
+        if (!s.api.on_config) return;
+        for (ConfigValue& c : s.configs) {
+            if (!s.active) break;
+            SwConfigChange change{}; change.size = sizeof change; change.reason = SWMOD_CFG_INITIAL;
+            change.key = text(c.key); change.value = c.value;
+            invoke(s, Phase::runtime, [&] { s.api.on_config(s.api.mod_context, &change); });
+        }
+    }
     template<class F> void invoke(Slot& s, Phase phase, F fn) {
         Execution prev = current; current = { this, &s, phase };
         try { fn(); } catch (...) { isolate(s); }
@@ -316,6 +410,7 @@ private:
     static SwResult SWMOD_CALL register_command(void* p, const SwText* t) {
         SwResult rc; ApiContext* c = context(p, Phase::init, rc); if (!c) return rc;
         std::string name; if (!read_text(t, 63, name) || !valid_command(name)) { c->slot->registrationError = true; return SWMOD_E_INVALID; }
+        if (reserved_command(name)) { c->slot->registrationError = true; return SWMOD_E_CONFLICT; }
         if (c->slot->commands.size() >= SWMOD_MAX_COMMANDS) { c->slot->registrationError = true; return SWMOD_E_LIMIT; }
         if (std::find(c->slot->commands.begin(), c->slot->commands.end(), name) != c->slot->commands.end()) { c->slot->registrationError = true; return SWMOD_E_CONFLICT; }
         c->slot->commands.push_back(name); return SWMOD_OK;
@@ -356,7 +451,8 @@ private:
         std::string key, en, ja;
         if (!read_text(&d->key, 63, key) || !valid_key(key) || !read_text(&d->label_en, 128, en) ||
             !read_text(&d->label_ja, 128, ja) || c->slot->rowSet.count(key)) { c->slot->registrationError = true; return SWMOD_E_INVALID; }
-        c->slot->rows.push_back(key); c->slot->rowSet.insert(key); return SWMOD_OK;
+        c->slot->rows.push_back(key); c->slot->rowSet.insert(key);
+        c->slot->rowLabelEn[key] = en; c->slot->rowLabelJa[key] = ja; return SWMOD_OK;
     }
     static SwResult SWMOD_CALL get_world_tick(void* p, SwWorldTick* out) {
         SwResult rc; ApiContext* c = context(p, Phase::none, rc); if (!c) return rc;

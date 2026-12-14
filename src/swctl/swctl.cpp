@@ -88,6 +88,11 @@ static void print_status(const std::string& r) {
     printf("walk: %.0f/%.0f type8 fully decoded (%.2f%%), %.0f dumped\n", full, t8, t8 ? 100.0 * full / t8 : 0, walk ? N(walk, "dumped") : 0);
     if (inj) printf("inject: %.0f sends, %.0f appended, %.0f rewritten, %s extra\n",
                     N(inj, "sends"), N(inj, "appended"), N(inj, "rewritten"), fmt_bytes(N(inj, "bytes")).c_str());
+    json::for_each_elem(json::find_value(o, "mods"), [&](const char* m) {
+        std::string name = S(m, "id"); if (name.empty()) name = S(m, "file");
+        printf("MOD %-24s %s%s%s\n", name.c_str(), S(m, "state").c_str(),
+               S(m, "error").empty() ? "" : ": ", S(m, "error").c_str());
+    });
 }
 
 // Rates need two samples: (steamId -> previous counters). Used by `watch`.

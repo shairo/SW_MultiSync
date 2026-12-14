@@ -42,6 +42,7 @@ static std::wstring g_lastErr;
 
 // last polled snapshot (raw JSON kept; parsed on render)
 static std::string g_status, g_peersJson, g_vehJson, g_cfgJson;
+static std::vector<std::string> g_modIds;
 static bool g_dllUp = false, g_hooked = false, g_relay = false, g_capturing = false;
 static bool g_showVeh = false;      // vehicle table is a debug aid (can be hundreds of rows): off unless toggled
 static std::wstring g_lastCap;      // most recent capture file path: stays shown after stop so it can be copied
@@ -68,17 +69,16 @@ enum {
     // settings tab
     ID_CFG_LV, ID_CFG_NAME, ID_CFG_EDIT, ID_CFG_APPLY, ID_CFG_HELP, ID_CFG_SAVE, ID_CFG_RELOAD, ID_CFG_NOTE, ID_CFG_DEFAULT,
     // startup tab (edits swhook.ini directly; no DLL needed)
-    ID_ST_NOTE, ID_ST_DLL, ID_ST_PORT_LBL, ID_ST_PORT, ID_ST_RELAY, ID_ST_SAVE, ID_ST_INI,
+    ID_ST_NOTE, ID_ST_DLL, ID_ST_PORT_LBL, ID_ST_PORT, ID_ST_RELAY, ID_ST_MODS, ID_ST_SAVE, ID_ST_INI,
     // log tab
     ID_LOGPKT_CHK, ID_DUMPWF_CHK, ID_CAP_AUTO, ID_DUMPMAX_LBL, ID_DUMPMAX, ID_DUMPMAX_APPLY, ID_CAP_TXT, ID_CAP_START, ID_CAP_STOP, ID_CAP_MARK, ID_CAP_COPY, ID_OPEN_DIR, ID_LOG_TXT, ID_LOG_NOTE,
-    // WebMap tab (WebMap addon poses as a relay source, per-kind switches)
-    ID_WM_NOTE, ID_WM_POSES, ID_WM_STATE_TXT, ID_WM_MATCH_TXT, ID_WM_SRC_TXT, ID_WM_KIND_LBL,
-    ID_WM_MISSILE, ID_WM_SHIP, ID_WM_TANK, ID_WM_SUB, ID_WM_AIR, ID_WM_OTHER, ID_WM_KINDS_TXT, ID_WM_FOOT,
+    // Generic MOD page
+    ID_MOD_SELECT, ID_MOD_STATE, ID_MOD_ROWS, ID_MOD_LV, ID_MOD_NAME, ID_MOD_EDIT, ID_MOD_APPLY, ID_MOD_HELP, ID_MOD_NOTE,
     // startup tab: developer switch; debug tab (shown only with debugUi=1 in swhook.ini)
     ID_ST_DEBUG, ID_DBG_NOTE, ID_DBG_LV, ID_DBG_LBL, ID_DBG_HOLD_LBL, ID_DBG_HOLD_MS, ID_DBG_HOLD, ID_DBG_RELEASE, ID_DBG_NUDGE_LBL, ID_DBG_NUDGE_TP, ID_DBG_NUDGE_TILE, ID_DBG_NUDGE_UNLOAD, ID_DBG_NUDGE_RELOAD, ID_DBG_DLL_UNLOAD, ID_DBG_RESULT, ID_DBG_HELP,
 };
 static const int kTabs = 6;                  // the last page is the debug tab, present in the tab control only when g_debugUi
-static const int kWebMapTab = 4;
+static const int kModTab = 4;
 static const int kDebugTab = 5;
 static bool g_debugUi = false;
 static std::vector<HWND> g_tabCtl[kTabs];    // controls per tab page
@@ -156,15 +156,6 @@ static bool ipc_ok(const std::string& r) { return !r.empty() && B(r.c_str(), "ok
 // its field table gives names/help for both paths.
 static bool is_log_key(const std::string& n) { return n == "log" || n == "dumpWalkFail" || n == "dumpWalkFailMax"; }
 
-// WebMap tab checkboxes: one config key each (docs/progress/webmap-vpos.md)
-struct WmCheck { int id; const char* key; int config::Cfg::*field; };
-static const WmCheck kWmChecks[] = {
-    { ID_WM_POSES, "addonPoses", &config::Cfg::addonPoses },
-    { ID_WM_MISSILE, "addonMissile", &config::Cfg::addonMissile }, { ID_WM_SHIP, "addonShip", &config::Cfg::addonShip },
-    { ID_WM_TANK, "addonTank", &config::Cfg::addonTank },          { ID_WM_SUB, "addonSub", &config::Cfg::addonSub },
-    { ID_WM_AIR, "addonAir", &config::Cfg::addonAir },             { ID_WM_OTHER, "addonOther", &config::Cfg::addonOther },
-};
-
 static void refresh_config() {
     if (g_dllUp) {
         std::string r = ipc("config.get");
@@ -184,7 +175,6 @@ static void refresh_config() {
     }
     lv_fill(H(ID_CFG_LV), rows);
     CheckDlgButton(g_wnd, ID_LOGPKT_CHK, config::g_cfg.log ? BST_CHECKED : BST_UNCHECKED);
-    for (const WmCheck& c : kWmChecks) CheckDlgButton(g_wnd, c.id, config::g_cfg.*c.field ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_wnd, ID_DUMPWF_CHK, config::g_cfg.dumpWalkFail ? BST_CHECKED : BST_UNCHECKED);
     if (GetFocus() != H(ID_DUMPMAX)) SetWindowTextW(H(ID_DUMPMAX), fmtw(L"%d", config::g_cfg.dumpWalkFailMax).c_str());
     set(ID_CFG_NOTE, g_dllUp
@@ -230,6 +220,7 @@ static void startup_load() {
     g_autoInject = config::g_cfg.autoInject != 0;
     CheckDlgButton(g_wnd, ID_AUTO_CHK, g_autoInject ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_wnd, ID_ST_DEBUG, config::g_cfg.debugUi ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_wnd, ID_ST_MODS, config::g_cfg.modsEnabled ? BST_CHECKED : BST_UNCHECKED);
     set_debug_ui(config::g_cfg.debugUi != 0);
     CheckDlgButton(g_wnd, ID_ST_RELAY, config::g_cfg.relay ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_wnd, ID_CAP_AUTO, config::g_cfg.capture ? BST_CHECKED : BST_UNCHECKED);
@@ -244,6 +235,7 @@ static void startup_save() {
     wchar_t pw[16]; GetWindowTextW(H(ID_ST_PORT), pw, 16);
     config::set_cfg("ipcPort", _wtoi(pw));
     config::set_cfg("relay",      IsDlgButtonChecked(g_wnd, ID_ST_RELAY) == BST_CHECKED ? 1 : 0);
+    config::set_cfg("modsEnabled", IsDlgButtonChecked(g_wnd, ID_ST_MODS) == BST_CHECKED ? 1 : 0);
     bool ok = config::save_config_file(g_iniPath);
     if (!ok) { MessageBoxW(g_wnd, L"swhook.ini の保存に失敗しました。", L"SWMultiSync", MB_ICONWARNING); return; }
     bool portChanged = config::g_cfg.ipcPort != g_port;
@@ -298,45 +290,49 @@ static void render_chips() {
     row_sel(1, !live ? -1 : g_capturing ? 1 : 0);
 }
 
-// WebMap tab: status.addon (addon.h write_status). Rates from the cumulative counters.
-static void render_webmap() {
-    const char* ad = g_dllUp ? json::find_value(g_status.c_str(), "addon") : nullptr;
-    if (!ad) {
-        set(ID_WM_STATE_TXT, g_dllUp ? L"アドオン: この DLL は WebMap に対応していません" : L"アドオン: —（DLL 未接続）");
-        set(ID_WM_MATCH_TXT, L""); set(ID_WM_SRC_TXT, L""); set(ID_WM_KINDS_TXT, L"");
-        return;
+static void render_mod_tab() {
+    std::string keep; int old = (int)SendMessageW(H(ID_MOD_SELECT), CB_GETCURSEL, 0, 0);
+    if (old >= 0 && old < (int)g_modIds.size()) keep = g_modIds[old];
+    SendMessageW(H(ID_MOD_SELECT), CB_RESETCONTENT, 0, 0); g_modIds.clear();
+    const char* mods = g_dllUp ? json::find_value(g_status.c_str(), "mods") : nullptr;
+    json::for_each_elem(mods, [&](const char* m) {
+        std::string id = Sx(m, "id"), name = Sx(m, "name"), file = Sx(m, "file"), state = Sx(m, "state");
+        std::wstring label = W(id.empty() ? file : id + " — " + name);
+        if (!state.empty()) label += L" [" + W(state) + L"]";
+        int index = (int)SendMessageW(H(ID_MOD_SELECT), CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        SendMessageW(H(ID_MOD_SELECT), CB_SETITEMDATA, index, (LPARAM)g_modIds.size());
+        g_modIds.push_back(id.empty() ? file : id);
+    });
+    int sel = -1; for (int i = 0; i < (int)g_modIds.size(); ++i) if (g_modIds[i] == keep) { sel = i; break; }
+    if (sel < 0 && !g_modIds.empty()) sel = 0;
+    SendMessageW(H(ID_MOD_SELECT), CB_SETCURSEL, sel, 0);
+    std::string selected = sel >= 0 ? g_modIds[sel] : ""; const char* item = nullptr;
+    json::for_each_elem(mods, [&](const char* m) { if (selected == Sx(m, "id") || selected == Sx(m, "file")) item = m; });
+    if (!item) {
+        set(ID_MOD_STATE, g_dllUp ? (g_modIds.empty() ? L"読み込まれた MOD はありません。" : L"状態を取得できません。") : L"DLL 未接続");
+        lv_fill(H(ID_MOD_LV), {}); set(ID_MOD_ROWS, L""); return;
     }
-    static double prevMs = 0, prevBatches = 0, prevFed = 0, rateBatches = 0, rateFed = 0;
-    double now = (double)GetTickCount64(), batches = N(ad, "batches"), fed = N(ad, "fed");
-    if (prevMs > 0 && now - prevMs >= 900 && batches >= prevBatches) {
-        double dt = (now - prevMs) / 1000.0;
-        rateBatches = (batches - prevBatches) / dt; rateFed = (fed - prevFed) / dt;
-        prevMs = now; prevBatches = batches; prevFed = fed;
-    } else if (prevMs == 0 || batches < prevBatches) { prevMs = now; prevBatches = batches; prevFed = fed; rateBatches = rateFed = 0; }
-    if (batches == 0) {
-        set(ID_WM_STATE_TXT, L"アドオン: 未受信（WebMapBridge から addon.poses が届いていません）");
-    } else {
-        std::string src = Sx(ad, "source");
-        const wchar_t* how = src == "arrival" ? L"到着で推定" : src == "matched" ? L"位置で確認済み"
-                           : src == "matched-override" ? L"位置で上書き" : L"推定中";
-        std::wstring k = B(ad, "offsetKnown") ? fmtw(L"%.0f", N(ad, "offset")) : std::wstring(L"未確定");
-        set(ID_WM_STATE_TXT, fmtw(L"アドオン: 受信 %.1f 回/s  中継に使用 %.0f 件/s   tick補正 %s（%s）   受信 %.0f 回・不正 %.0f・未対応の項目 %.0f",
-            rateBatches, rateFed, k.c_str(), how, batches, N(ad, "bad"), N(ad, "ignored")));
-    }
-    double qh[4] = { 0, 0, 0, 0 }; json::arr_nums(json::find_value(ad, "quatHits"), qh, 4);
-    static const wchar_t* kQuat[4] = { L"xyzw", L"wxyz", L"-xyz,w", L"w,-xyz" };
-    int qo = (int)N(ad, "quatOrder"); if (qo < 0 || qo > 3) qo = 0;
-    set(ID_WM_MATCH_TXT, fmtw(L"照合: %s   一致した車両 %.0f（動いている %.0f）   距離の中央値 %.3f m   一致 %.0f / 不一致 %.0f / 中間 %.0f   外した車両 %.0f   四元数 %s（%.0f/%.0f/%.0f/%.0f）",
-        B(ad, "trusted") ? L"信頼済み" : L"未確定（3台の一致と、動いている車両1台の一致が必要）",
-        N(ad, "vehMatched"), N(ad, "vehMatchedMoving"), N(ad, "dMedian"), N(ad, "matchOk"), N(ad, "matchBad"), N(ad, "matchBand"),
-        N(ad, "vehBad"), kQuat[qo], qh[0], qh[1], qh[2], qh[3]));
-    set(ID_WM_SRC_TXT, fmtw(L"中継の元データに入れた位置 %.0f 件   入れなかった: ひな形なし %.0f・停止中 %.0f・heavy≠0 %.0f・古い %.0f",
-        N(ad, "addonSamples"), N(ad, "addonNoTmpl"), N(ad, "addonIdle"), N(ad, "addonHeavy"), N(ad, "addonOld")));
-    if (!B(ad, "kindsKnown"))
-        set(ID_WM_KINDS_TXT, L"種類の一覧: MapViewer から未受信（届くまでは、全部の車両を「そのほか」として扱います）");
-    else
-        set(ID_WM_KINDS_TXT, fmtw(L"種類の一覧: %.0f 台（更新 %.0f 回）   チェックなしで使わなかった位置 %.0f 件",
-            N(ad, "kindVehicles"), N(ad, "kindUpdates"), N(ad, "kindSkipped")));
+    std::string state = Sx(item, "state"), error = Sx(item, "error");
+    set(ID_MOD_STATE, W(state + (error.empty() ? "" : ": " + error)));
+    std::wstring rowText;
+    json::for_each_elem(json::find_value(item, "rows"), [&](const char* row) {
+        std::string label = Sx(row, "labelJa"); if (label.empty()) label = Sx(row, "label");
+        std::string value = Sx(row, "value"); if (!rowText.empty()) rowText += L"\r\n";
+        rowText += W(label + ": " + value);
+    });
+    set(ID_MOD_ROWS, rowText);
+    std::vector<std::vector<std::wstring>> rows; const char* fields = json::find_value(g_cfgJson.c_str(), "fields");
+    const char* cfg = json::find_value(g_cfgJson.c_str(), "config");
+    json::for_each_elem(fields, [&](const char* f) {
+        if (Sx(f, "mod") != Sx(item, "id")) return;
+        bool gui = false; json::get_bool(f, "gui", gui); if (!gui) return;
+        std::string key = Sx(f, "name"); double val = 0; json::get_num(cfg, key.c_str(), val);
+        std::string typeText = Sx(f, "type");
+        std::string label = Sx(f, "labelJa"); if (label.empty()) label = Sx(f, "label");
+        char v[64]; snprintf(v, sizeof v, "%g", val);
+        rows.push_back({ W(key), W(v), W(typeText), W(label) });
+    });
+    lv_fill(H(ID_MOD_LV), rows);
 }
 
 static void render_status() {
@@ -345,7 +341,7 @@ static void render_status() {
     render_chips();
     EnableWindow(H(ID_RELAY_BTN), up && g_hooked);
     set(ID_RELAY_BTN, !up ? L"同期改善を開始" : g_relay ? L"同期改善を停止" : L"同期改善を開始");
-    render_webmap();
+    render_mod_tab();
     if (!up) { set(ID_TRAFFIC_TXT, L"通信量: —"); set(ID_WALK_TXT, L"解析率: —"); return; }
     const char* walk = json::find_value(o, "walk"); const char* inj = json::find_value(o, "inject");
     double t8 = walk ? N(walk, "type8") : 0, full = walk ? N(walk, "full") : 0;
@@ -497,6 +493,7 @@ static void poll() {
         g_status = st;
         g_hooked = B(st.c_str(), "hooked"); g_relay = B(st.c_str(), "relay"); g_capturing = B(st.c_str(), "capturing");
         g_dllVersion = Sx(st.c_str(), "version");
+        std::string cf = ipc("config.get"); if (ipc_ok(cf)) g_cfgJson = cf;
         std::string p = ipc("peers.get"); if (ipc_ok(p)) g_peersJson = p;
         if (g_showVeh) { std::string v = ipc("vehicles.get"); if (ipc_ok(v)) g_vehJson = v; }
         if (!wasUp) refresh_config();          // came up: switch the settings view to live values
@@ -530,7 +527,7 @@ static void set_debug_ui(bool on) {
 static void build_ui() {
     // header
     g_tab = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, 12, 10, 888, 610, ID_TAB);
-    const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・キャプチャ", L"WebMap" };
+    const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・キャプチャ", L"MOD" };
     for (int i = 0; i < kTabs - 1; i++) { TCITEMW it{}; it.mask = TCIF_TEXT; it.pszText = (LPWSTR)names[i]; SendMessageW(g_tab, TCM_INSERTITEMW, i, (LPARAM)&it); }
     const int X = 24, Y = 42, WID = 864;   // page area
 
@@ -586,25 +583,19 @@ static void build_ui() {
     mk(L"STATIC", L"", 0, X, Y + 138, WID, 18, ID_ST_DLL, 2);
     mk(L"STATIC", L"", 0, X, Y + 158, WID, 18, ID_ST_INI, 2);
     mk(L"BUTTON", L"開発者向け「デバッグ」タブを表示する (debugUi) — 通信遮断・テレポート等の実験操作。通常利用では OFF", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 200, WID, 22, ID_ST_DEBUG, 2);
+    mk(L"BUTTON", L"起動時に mods\\ の MOD DLL を読み込む (modsEnabled)", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 230, WID, 22, ID_ST_MODS, 2);
 
-    // --- WebMap tab (WebMap addon -> WebMapBridge -> addon.poses / addon.kinds)
-    mk(L"STATIC", L"WebMap（アドオン → WebMapBridge）から受け取った車両の位置を、遠くの車両の同期改善の元データに使います。近くにだれもいない車両も滑らかになります。変更はその場で効き、「設定」タブの「iniに保存」で次回以降にも残ります。",
-       0, X, Y, WID, 36, ID_WM_NOTE, kWebMapTab);
-    mk(L"BUTTON", L"WebMap の位置を使う (addonPoses) — 同期改善（状態タブ）が ON のときに効きます", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 42, WID, 22, ID_WM_POSES, kWebMapTab);
-    mk(L"STATIC", L"", 0, X + 16, Y + 70, WID - 16, 18, ID_WM_STATE_TXT, kWebMapTab);
-    mk(L"STATIC", L"", 0, X + 16, Y + 92, WID - 16, 36, ID_WM_MATCH_TXT, kWebMapTab);
-    mk(L"STATIC", L"", 0, X + 16, Y + 130, WID - 16, 18, ID_WM_SRC_TXT, kWebMapTab);
-    mk(L"STATIC", L"WebMap の位置を使う車両の種類（種類は MapViewer の Type。ミサイル以外はまだ確かめていないので、既定では外しています）",
-       0, X, Y + 164, WID, 18, ID_WM_KIND_LBL, kWebMapTab);
-    mk(L"BUTTON", L"ミサイル (addonMissile)", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 188, 260, 22, ID_WM_MISSILE, kWebMapTab);
-    mk(L"BUTTON", L"船 (addonShip)", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 212, 260, 22, ID_WM_SHIP, kWebMapTab);
-    mk(L"BUTTON", L"戦車 (addonTank) — 車体だけ", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 236, 400, 22, ID_WM_TANK, kWebMapTab);
-    mk(L"BUTTON", L"潜水艦 (addonSub)", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 260, 260, 22, ID_WM_SUB, kWebMapTab);
-    mk(L"BUTTON", L"航空機 (addonAir)", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 284, 260, 22, ID_WM_AIR, kWebMapTab);
-    mk(L"BUTTON", L"そのほか (addonOther) — Torpedo・Bullet・Type なし。種類の一覧が無いときは全部の車両", WS_TABSTOP | BS_AUTOCHECKBOX, X + 16, Y + 308, 400, 22, ID_WM_OTHER, kWebMapTab);
-    mk(L"STATIC", L"", 0, X + 16, Y + 336, WID - 16, 18, ID_WM_KINDS_TXT, kWebMapTab);
-    mk(L"STATIC", L"種類の一覧が届いていないあいだ（MapViewer なしなど）は、全部の車両を「そのほか」として扱います。MapViewer なしで使うときは「そのほか」にチェックを入れてください。チェックを外した種類は、WebMap の位置が来なくなり、少しあとでゲーム本来の同期に戻ります。砲塔・砲（?bs）と fake_missile は、この版ではまだ使いません。",
-       0, X, Y + 372, WID, 54, ID_WM_FOOT, kWebMapTab);
+    // --- generic MOD page. The GUI only reads metadata and state over IPC.
+    mk(L"STATIC", L"ロード済み MOD の設定と診断を表示します。設定変更は即時反映され、保存すると swhook.ini の [mod.<id>] に記録されます。", 0, X, Y, WID, 24, ID_MOD_NOTE, kModTab);
+    mk(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, X, Y + 30, 360, 180, ID_MOD_SELECT, kModTab);
+    mk(L"STATIC", L"", 0, X + 380, Y + 32, WID - 380, 20, ID_MOD_STATE, kModTab);
+    mk(L"STATIC", L"", 0, X, Y + 62, WID, 42, ID_MOD_ROWS, kModTab);
+    HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 112, WID, 300, ID_MOD_LV, kModTab, WS_EX_CLIENTEDGE);
+    lv_cols(ml, { {L"設定キー", 220}, {L"値", 100}, {L"型", 80}, {L"説明", 440} });
+    mk(L"STATIC", L"（設定を選択）", 0, X, Y + 424, 220, 22, ID_MOD_NAME, kModTab);
+    mk(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, X + 228, Y + 421, 150, 24, ID_MOD_EDIT, kModTab, WS_EX_CLIENTEDGE);
+    mk(L"BUTTON", L"適用", WS_TABSTOP | BS_PUSHBUTTON, X + 388, Y + 420, 80, 26, ID_MOD_APPLY, kModTab);
+    mk(L"STATIC", L"", 0, X, Y + 456, WID, 30, ID_MOD_HELP, kModTab);
 
     // --- debug tab (developer only; the page always exists, its tab item only while debugUi=1)
     mk(L"STATIC", L"フリーズ調査用の実験操作です。実プレイヤーの受信内容を変えるので、了解を得た相手にだけ使ってください。操作はすべて captures\\*.log に記録されます。",
@@ -652,9 +643,10 @@ static void on_command(int id) {
         if (r == injector::Failed) MessageBoxW(g_wnd, (L"注入に失敗しました:\n" + W(err)).c_str(), L"SWMultiSync", MB_ICONERROR);
         poll(); break; }
     case ID_RELAY_BTN: ipc("relay.set", g_relay ? "\"enabled\":false" : "\"enabled\":true"); poll(); break;
-    case ID_WM_POSES: case ID_WM_MISSILE: case ID_WM_SHIP: case ID_WM_TANK: case ID_WM_SUB: case ID_WM_AIR: case ID_WM_OTHER:
-        for (const WmCheck& c : kWmChecks) if (c.id == id) cfg_set(c.key, IsDlgButtonChecked(g_wnd, id) == BST_CHECKED ? 1 : 0);
-        poll(); break;
+    case ID_MOD_APPLY: {
+        wchar_t key[128], value[64]; GetWindowTextW(H(ID_MOD_NAME), key, 128); GetWindowTextW(H(ID_MOD_EDIT), value, 64);
+        if (key[0] && value[0]) { char k8[256]; WideCharToMultiByte(CP_UTF8, 0, key, -1, k8, sizeof k8, nullptr, nullptr); cfg_set(k8, _wtof(value)); poll(); }
+        break; }
     case ID_VEH_CHK: g_showVeh = IsDlgButtonChecked(g_wnd, ID_VEH_CHK) == BST_CHECKED; g_vehJson.clear(); poll(); break;
     case ID_CFG_APPLY: {
         wchar_t name[64], val[64]; GetWindowTextW(H(ID_CFG_NAME), name, 64); GetWindowTextW(H(ID_CFG_EDIT), val, 64);
@@ -711,6 +703,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 lv_get(n->hwndFrom, i, 0, name, 64); lv_get(n->hwndFrom, i, 1, val, 64); lv_get(n->hwndFrom, i, 2, def, 64); lv_get(n->hwndFrom, i, 3, help, 512);
                 SetWindowTextW(H(ID_CFG_NAME), name); SetWindowTextW(H(ID_CFG_EDIT), val);
                 SetWindowTextW(H(ID_CFG_HELP), (std::wstring(help) + L"（初期値 " + def + L"）").c_str());
+            }
+        }
+        if (n->idFrom == ID_MOD_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) {
+            int i = ListView_GetNextItem(n->hwndFrom, -1, LVNI_SELECTED);
+            if (i >= 0) {
+                wchar_t key[128], val[64], type[64], help[512];
+                lv_get(n->hwndFrom, i, 0, key, 128); lv_get(n->hwndFrom, i, 1, val, 64);
+                lv_get(n->hwndFrom, i, 2, type, 64); lv_get(n->hwndFrom, i, 3, help, 512);
+                SetWindowTextW(H(ID_MOD_NAME), key); SetWindowTextW(H(ID_MOD_EDIT), val);
+                set(ID_MOD_HELP, fmtw(L"%s（%s）", help, type));
             }
         }
         return 0; }

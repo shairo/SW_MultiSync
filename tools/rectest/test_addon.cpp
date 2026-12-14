@@ -120,15 +120,8 @@ bool external_fed(const relay18::State& r, uint32_t vid, uint32_t tick) {
     auto it = r.srcs.find(vid); return it != r.srcs.end() && it->second.extTick != 0 && it->second.ext_fed(tick);
 }
 void notify_native(modhost::Host& host, uint64_t sid, uint32_t tick, const uint8_t* body,
-                   const rec::Entry18* es, int n) {
-    for (int i = 0; i < n; ++i) {
-        const rec::Entry18& e = es[i]; int o = rec::t18_body_off(e, e.heavy);
-        SwGamePose p{}; p.size = sizeof p; p.vehicle_id = e.vehicleId; p.peer_id = sid; p.tick = tick;
-        p.x_ticks = e.gap; p.body_count = e.bodyCount; p.heavy_index = e.heavy; p.flag = e.flag;
-        p.idle = e.gap >= 1 && e.gap <= 720 ? 0 : 1;
-        memcpy(p.native_q, body + o, sizeof p.native_q); memcpy(p.position_m, body + o + 16, sizeof p.position_m);
-        host.dispatch_game_pose(p);
-    }
+                   int bodyBytes, const rec::Entry18* es, int n) {
+    host.dispatch_game_poses(sid, tick, body, bodyBytes, es, n);
 }
 
 } // namespace
@@ -315,7 +308,7 @@ int main(int argc, char** argv) {
                 far2++;
                 for (int i = 0; i < w.entries; i++)                // the native X before any rewrite
                     if (relay18::usable_sample(es[i])) natOrig[Key(e.sid, es[i].vehicleId)] = es[i].gap;
-                notify_native(host, e.sid, ftick, buf + 8, es.data(), w.entries);
+                notify_native(host, e.sid, ftick, buf + 8, (int)stored - 8, es.data(), w.entries);
                 uint32_t nc = 0; uint8_t* c = relay18::on_ch2(r, p, e.sid, buf, stored, es.data(), w.entries, nc);
                 if (c) {
                     rewriteEdited++;

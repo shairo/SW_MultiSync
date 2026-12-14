@@ -72,7 +72,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
    "ipcPort":28215,"ipcClients":1,"ipcRequests":3,"serverTick":959341,"serverTickMs":99054359,"peerCount":1,"vehicleCount":0,
    "walk":{"type8":460,"full":460,"partial":0,"dumped":0},
    "inject":{"sends":0,"appended":0,"rewritten":0,"bytes":0},
-   "relayStats":{"on":false,"activePairs":0, ...},
+   "relayStats":{"on":false,"activePairs":0, ...},"mods":[],
    "seq":921,"marks":0,
    "config":{"gap":5,"budgetWindow":60, ...}}
 ```
@@ -130,7 +130,9 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 **`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
 
-`addon` の塊（WebMap アドオンの元データ）：`batches`・`samples`（受け取った記録）・`fed`（中継に渡した数）・`bad`（読めなかった記録）・`badQuat`（四元数の長さが 0.9〜1.1 の外で捨てた記録。読み取りの失敗）・
+**`mods[]`** はロード順の配列です。成功した MOD は `file`、`id`、`name`、`version`、`abiMajor`、`abiMinor`、`state:"active"`、登録した `commands[]`、GUI の `rows[]`、MOD 固有の `data{}` を持ちます。ロードに失敗した候補は `file`、`state:"failed"`、`error` を持ちます。コールバック障害で無効になった MOD は `state:"disabled"` です。MOD がない場合は空配列です。WebMap の診断値は `id:"webmap"` の要素の `data` にあります。トップレベルの `status.addon` はありません。
+
+WebMap の `data{…}`：`batches`・`samples`（受け取った記録）・`fed`（中継に渡した数）・`bad`（読めなかった記録）・`badQuat`（四元数の長さが 0.9〜1.1 の外で捨てた記録。読み取りの失敗）・
 `ignored`（読み捨てた `bp` などの回数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、K は `offsetKnown` `offset` `source`
 （`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（K が決まり、3台以上の車両が照合に合い、うち1台以上は動いていた）・
 `vehMatched`（直近2分に照合が合った車両の数。3台を切ると使うのをやめる）・`vehMatchedMoving`（そのうち動いていた車両）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
@@ -205,8 +207,8 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 
 ## `addon.poses`
 
-WebMap アドオンの車両の姿勢を受け取ります（Bridge が送ります）。K（アドオンの tc からワールド tick への差）が決まり、
-ゲームの送る位置と照合が取れた後は、遠くの車両の中継の元データになります（設定 `addonPoses`）。
+WebMap MOD に登録された命令です（Bridge が送ります）。WebMap MOD がロードされていると車両の姿勢を受け取り、K（Bridge の tc からワールド tick への差）が決まり、
+ゲームの送る位置と照合が取れた後は、遠くの車両の中継の元データになります（設定 `webmap.addonPoses`）。WebMap MOD がなければ通常の unknown-command 応答です。
 
 ```
 → {"cmd":"addon.poses","ep":3,"tc":12000,"fl":0,"data":[[16,4011.7,9.6,-5934.8,0,0.7,0,0.7]]}
@@ -217,21 +219,21 @@ WebMap アドオンの車両の姿勢を受け取ります（Bridge が送りま
 - `ep`（任意）：アドオンの世代。変わると K を決め直します。`fl`（任意）：`0` = 送るものが溜まっていなかった（到着時刻から K を推定する材料）。
 - `records`：読めた車両の数。`fed`：中継に渡した数（K が決まり、照合が取れ、その車両の種類が ON で、照合が外れていない場合だけ）。
 - `offsetKnown` / `offset`：今の K。
-- `bp` `al` `fk` `pk` は今は読み捨てて `status.addon.ignored` で数えるだけです。
+- `bp` `al` `fk` `pk` は今は読み捨てて `status.mods[]` の WebMap `data.ignored` で数えるだけです。
 - 1行は 64 KB まで（おおむね 500 台分）。超えると接続を切られます。
 - 形式が違うと `{"ok":false,"error":"need tc and data[[id,x,y,z,qx,qy,qz,qw],...]"}`。
 
 ## `addon.kinds`
 
-車両の種類の一覧です（MapViewer 由来、Bridge が送ります）。一覧は毎回まるごと置き換えます。一覧にない車両は「Other」です。
-一度も来ていないときは、すべての車両が「Other」です（`addonOther` が ON のときだけ使います）。
+WebMap MOD に登録された命令です。車両の種類の一覧（MapViewer 由来、Bridge が送ります）を毎回まるごと置き換えます。一覧にない車両は「Other」です。
+一度も来ていないときは、すべての車両が「Other」です（`webmap.addonOther` が ON のときだけ使います）。
 
 ```
 → {"cmd":"addon.kinds","Missile":[16,17],"Ship":[3],"Tank":[],"SubMarine":[],"AirCraft":[9]}
 ← {"ok":true,"vehicles":4}
 ```
 
-種類ごとの ON / OFF は設定 `addonMissile` `addonShip` `addonTank` `addonSub` `addonAir` `addonOther` で決めます（既定はミサイルだけ ON）。
+種類ごとの ON / OFF は設定 `webmap.addonMissile` `webmap.addonShip` `webmap.addonTank` `webmap.addonSub` `webmap.addonAir` `webmap.addonOther` で決めます（既定はミサイルだけ ON）。
 
 ## `relay.set`
 
@@ -280,6 +282,11 @@ WebMap アドオンの車両の姿勢を受け取ります（Bridge が送りま
 | `fields[].startupOnly` | `true` の項目は DLL を入れたときにだけ使われます（下の注意） |
 | `fields[].default` | 初期値（ini に書いていないときの値） |
 | `fields[].help` | 説明（英語） |
+| `fields[].mod` | MOD が所有する設定の場合の MOD ID。基底設定では省略 |
+| `fields[].label` `labelJa` | MOD 設定の表示名（英語・日本語） |
+| `fields[].min` `max` `gui` | MOD 設定の範囲と GUI 表示の有無 |
+
+MOD 設定の `config` キーは `webmap.addonTank` のような `<mod-id>.<key>` です。WebMap の設定は `swhook.ini` の `[mod.webmap]` 節に保存されます。節のない旧 `addonTank=1` などは読み込み時の予備として受け付け、正式な節に同じキーがあれば節の値を優先します。
 
 各項目の意味は [swhook.ini](swhook.ini) のコメントにもあります。
 
@@ -290,11 +297,13 @@ WebMap アドオンの車両の姿勢を受け取ります（Bridge が送りま
 ```
 → {"cmd":"config.set","key":"gap","value":4}
 ← {"ok":true,"key":"gap","value":4,"startupOnly":false}
+→ {"cmd":"config.set","key":"webmap.addonTank","value":1}
+← {"ok":true,"key":"webmap.addonTank","value":1,"startupOnly":false}
 ```
 
 - `value` は数値です。範囲外の値は丸められ、返事の `value` に実際に入った値が返ります。
 - 知らない項目名には `{"ok":false,"error":"unknown key"}`。
-- **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
+- **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi` `modsEnabled`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
   動いている間の同期改善と記録は `relay.set` / `capture.*` で切り替えます。ポートは入れ直しが必要です。
 
 ## `config.reload` / `config.save`
@@ -307,7 +316,7 @@ WebMap アドオンの車両の姿勢を受け取ります（Bridge が送りま
 ```
 
 - `config.reload`：swhook.ini を読み直してすぐ反映します。`keys` は読み込んだ項目の数。ファイルがなければ `"error":"swhook.ini not found"`。
-- `config.save`：今の値を swhook.ini に書きます。コメントや並びはそのまま残し、値だけ書き換えます。失敗すると `"error":"write failed"`。
+- `config.save`：今の値を swhook.ini に書きます。コメントや並びを保ち、本体の値とロード済み MOD の値をそれぞれの節に書きます。失敗すると `"error":"write failed"`。
 
 ## `say`
 

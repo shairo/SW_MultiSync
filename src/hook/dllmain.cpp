@@ -12,6 +12,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <string>
+#include <memory>
 
 #include <vector>
 #include "../common/version.h"
@@ -25,7 +26,7 @@
 #include "tiles.h"
 #include "t18dbg.h"
 #include "relay18.h"
-#include "addon.h"
+#include "modloader.h"
 #include "ipc.h"
 
 // Base directory = the folder swhook.dll lives in (resolved at load from the DLL's own path), so the
@@ -40,6 +41,13 @@ static const char* BaseDir() {
     if (g_hmod) strncpy_s(g_base, u8path::module_dir(g_hmod).c_str(), _TRUNCATE);
     if (!g_base[0]) strcpy_s(g_base, ".\\");   // last-resort: current dir
     return g_base;
+}
+static std::wstring BaseDirW() {
+    wchar_t path[32768] = {};
+    DWORD n = g_hmod ? GetModuleFileNameW(g_hmod, path, (DWORD)(sizeof(path) / sizeof(path[0]))) : 0;
+    if (!n || n >= sizeof(path) / sizeof(path[0])) return L".";
+    wchar_t* slash = wcsrchr(path, L'\\'); if (slash) slash[1] = 0;
+    return path;
 }
 // Build "<basedir><suffix>" into caller buffer. suffix uses '\' separators.
 static const char* BasePath(char* buf, size_t n, const char* suffix) {
@@ -131,6 +139,10 @@ static void logf(const char* fmt, ...) {
     va_list ap; va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap);
 }
 static void logflush() { if (g_log) fflush(g_log); }
+static void mod_log(uint32_t level, const char* message) {
+    logf("== MOD %s: %s ==\n", level == SWMOD_LOG_ERROR ? "ERROR" : level == SWMOD_LOG_WARNING ? "WARN" : "INFO", message ? message : "");
+    logflush();
+}
 
 static uint64_t peer_id(const SteamNetworkingIdentity* id) {
     return (id && id->m_eType == kIdentityType_SteamID) ? id->m_steamID64 : 0;
@@ -156,6 +168,7 @@ static void learn_name(uint64_t sid, stats::Peer& ps, const std::string& nm, con
     ps.name = nm;
 }
 static uint32_t g_worldTick = 0;                     // highest type=8 world tick sent to anyone
+static bool g_worldTickKnown = false;
 static uint64_t g_worldTickMs = 0;   // GetTickCount64 when g_worldTick last advanced (status serverTickMs)
 struct ChatLine { std::string text; uint32_t tick; };  // tick = g_worldTick when the line arrived
 static std::map<uint64_t, ChatLine> g_chatPending;   // sid -> its last chat line, awaiting the 0x01 echo
@@ -247,7 +260,7 @@ static std::map<uint64_t, T18Dbg> g_t18dbg;                   // under g_cs
 static std::map<uint64_t, T18Dense> g_t18dense;               // under g_cs; dense samples of the armed vehicle, per peer
 static std::map<uint64_t, std::vector<std::string>> g_say;     // under g_cs; IPC `say`: chat lines waiting for an empty heartbeat
 static relay18::State g_r18;                                  // under g_cs; msgType 18 relay (config relay18)
-static addon::State g_addon;                                  // under g_cs; WebMap addon poses (IPC addon.poses) as a relay18 source
+static std::unique_ptr<modloader::Manager> g_mods;
 // relay18 parameters from the live config (under g_cs). Switched with `relay` (the 0x81 relay does nothing on game
 // v1.15.28+, so one switch serves both). Off still observes the streams (cheap, no bytes change).
 static relay18::Params r18_params() {
@@ -349,13 +362,33 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     if (type8) {
         ps.type8++;
         if (tick > ps.lastTick) ps.lastTick = tick;
-        if (tick > g_worldTick) { g_worldTick = tick; g_worldTickMs = GetTickCount64(); }
+        if (!g_worldTickKnown || tick > g_worldTick) {
+            g_worldTickKnown = true; g_worldTick = tick; g_worldTickMs = GetTickCount64();
+            if (g_mods) {
+                SwWorldTick event{}; event.size = sizeof event; event.known = 1; event.tick = tick; event.generation = 1;
+                g_mods->host.dispatch_tick(event);
+            }
+        }
         rec::Walk w = selftest(body, blen);
         full = w.full;
         if (full) ps.walkFull++; else { ps.walkPartial++; tiles::on_gap(sid, GetTickCount64()); dump_walkfail(0, n, sid, ch, flags, w, data, cub); }
         if (full) {
             vehs::on_type8(sid, body, blen);                          // spawn groups, removals (vehicles.get)
             relay18::on_type8(g_r18, sid, body, blen);                // removals end the relay's pairs
+            if (g_mods) {
+                for (int i = 0, off = 20, cnt = (int)rec::U32(body, blen, 16); i < cnt && off < blen; ++i) {
+                    uint32_t tag = rec::server_tag(rec::U32(body, blen, off));
+                    int L = rec::decode_len(body, blen, off); if (L <= 0) break;
+                    if (tag == 0x2C || tag == 0x38) {
+                        SwVehicleRemoved removed{}; removed.size = sizeof removed;
+                        removed.vehicle_id = rec::U32(body, blen, off + 4);
+                        removed.scope = tag == 0x2C ? SWMOD_REMOVE_PEER : SWMOD_REMOVE_WORLD;
+                        removed.tick = tick; removed.peer_id = sid;
+                        g_mods->host.dispatch_removed(removed);
+                    }
+                    off += L;
+                }
+            }
             for (int i = 0, off = 20, cnt = (int)rec::U32(body, blen, 16); i < cnt && off < blen; i++) {
                 int L = rec::decode_len(body, blen, off); if (L <= 0) break;
                 if (rec::U32(body, blen, off) == 0x45) {   // tile load: i32 x · i32 z · u8 purchased
@@ -423,7 +456,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
             bool dense = false;
             for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
             vehs::on_t18(sid, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);
-            addon::on_t18(g_addon, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);   // K / trust (addon.h)
+            if (g_mods) g_mods->host.dispatch_game_poses(sid, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);
             r18ch2 = relay18::on_ch2(g_r18, r18_params(), sid, b, cub, r18es, rw.entries, r18ch2cub, !dense);
         }
     }
@@ -734,6 +767,22 @@ static int load_relay_config() {
 static void write_config(json::JsonW& w) {
     w.key("config").obj();
     for (const config::CfgField& f : config::kCfgFields) w.kv(f.name, config::get_cfg(f));
+    if (g_mods) for (const auto& p : g_mods->host.slots) if (p->active)
+        for (const auto& c : p->configs) w.kv((p->id + "." + c.key).c_str(), c.value);
+    w.end();
+}
+static void write_config_fields(json::JsonW& w) {
+    w.key("fields").arr();
+    for (const config::CfgField& f : config::kCfgFields)
+        w.obj().kv("name", f.name).kv("type", f.isInt ? "int" : "double")
+         .kvb("startupOnly", f.startupOnly).kv("default", config::default_cfg(f)).kv("help", f.help).end();
+    if (g_mods) for (const auto& p : g_mods->host.slots) if (p->active) for (const auto& c : p->configs) {
+        const char* type = c.def.type == SWMOD_CFG_BOOL ? "bool" : c.def.type == SWMOD_CFG_I32 ? "int" : "double";
+        w.obj().kv("mod", p->id).kv("name", p->id + "." + c.key).kv("type", type)
+         .kv("default", c.def.default_value).kv("min", c.def.min_value).kv("max", c.def.max_value)
+         .kv("label", c.labelEn).kv("labelJa", c.labelJa).kv("help", c.helpEn).kv("helpJa", c.helpJa)
+         .kvb("gui", (c.def.flags & SWMOD_CFG_SHOW) != 0).kvb("startupOnly", false).end();
+    }
     w.end();
 }
 static void write_status(json::JsonW& w) {
@@ -767,7 +816,8 @@ static void write_status(json::JsonW& w) {
         .kv("noPrediction", g_r18.cnt.noPrediction).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
         .kv("idleResets", g_r18.cnt.idleResets).kv("removed", g_r18.cnt.removed).kv("nativeEntries", g_r18.cnt.nativeEntries)
         .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNoData", g_r18.cnt.stopWhy[2]).kv("stopIdle", g_r18.cnt.stopWhy[3]).end();
-    addon::write_status(w, g_addon, g_r18.cnt);
+    if (g_mods) { g_mods->host.write_status_items(w); g_mods->write_failed(w); w.end(); }
+    else w.key("mods").arr().end();
     w.kv("seq", g_seq).kv("marks", g_markCount);
 }
 static void write_peers(json::JsonW& w) {
@@ -839,6 +889,8 @@ static DWORD WINAPI UnloadThread(LPVOID) {
     bool workerDone = !g_workerThread || WaitForSingleObject(g_workerThread, 3000) == WAIT_OBJECT_0;
     if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = nullptr; }
     EnterCriticalSection(&g_cs);
+    bool safeToUnload = ipcClean && workerDone && g_inflight == 0;
+    if (safeToUnload && g_mods) g_mods->shutdown();   // reverse initialization order; still under g_cs
     logf("== unload: hooks restored, inflight=%ld, ipc %s, worker %s ==\n", g_inflight,
          ipcClean ? "stopped" : "TIMEOUT (leaking DLL)", workerDone ? "exited" : "STUCK (leaking DLL)");
     logflush();
@@ -847,7 +899,8 @@ static DWORD WINAPI UnloadThread(LPVOID) {
     if (g_log) { fclose(g_log); g_log = nullptr; }
     LeaveCriticalSection(&g_cs);
     if (g_instMutex) { CloseHandle(g_instMutex); g_instMutex = nullptr; }
-    if (!ipcClean || !workerDone || g_inflight > 0) return 0;   // a thread may still run our code: stay mapped
+    if (!safeToUnload) return 0;   // a thread may still run our code: keep both host and MODs mapped
+    if (g_mods) { g_mods->unload(); g_mods.reset(); }  // FreeLibrary outside g_cs, reverse initialization order
     DeleteCriticalSection(&g_cs);
     FreeLibraryAndExitThread(g_hmod, 0);
 }
@@ -891,35 +944,29 @@ static std::string ipc_handle(const std::string& line) {
         w.kvb("ok", m != 0).kv("mark", m);
         if (!m) w.kv("error", "not capturing");
     } else if (cmd == "config.get") {
-        w.kvb("ok", true); write_config(w);
-        w.key("fields").arr();
-        for (const config::CfgField& f : config::kCfgFields)
-            w.obj().kv("name", f.name).kv("type", f.isInt ? "int" : "double").kvb("startupOnly", f.startupOnly).kv("default", config::default_cfg(f)).kv("help", f.help).end();
-        w.end();
+        w.kvb("ok", true); write_config(w); write_config_fields(w);
     } else if (cmd == "config.set") {
         std::string key; double val;
         if (!json::get_str(line.c_str(), "key", key) || !json::get_num(line.c_str(), "value", val))
             w.kvb("ok", false).kv("error", "need key and value");
-        else if (!config::set_cfg(key.c_str(), val))
-            w.kvb("ok", false).kv("error", "unknown key");
         else {
             const config::CfgField* f = config::find_field(key.c_str());
-            double eff = f ? config::get_cfg(*f) : val;
+            bool ok = f ? config::set_cfg(key.c_str(), val) : (g_mods && g_mods->host.set_config(key, val) == SWMOD_OK);
+            if (!ok) { w.kvb("ok", false).kv("error", "unknown key or invalid value"); }
+            else {
+            double eff = f ? config::get_cfg(*f) : g_mods->host.config_value(key, val);
             logf("== config.set %s=%g (ipc) ==\n", key.c_str(), eff); logflush();
             w.kvb("ok", true).kv("key", key).kv("value", eff).kvb("startupOnly", f ? f->startupOnly : false);
+            }
         }
     } else if (cmd == "config.reload") {
         int n = load_relay_config();
+        if (g_mods) { char ini[kPathMax]; int m = g_mods->host.load_config_file(BasePath(ini, kPathMax, "swhook.ini"), false); if (m > 0 && n >= 0) n += m; }
         w.kvb("ok", n >= 0).kv("keys", n); write_config(w);
         if (n < 0) w.kv("error", "swhook.ini not found");
-    } else if (cmd == "addon.poses") {                          // WebMap addon batch (addon.h); the reply is the batch's own numbers
-        int fed = 0;
-        int n = addon::on_batch(g_addon, g_r18, r18_params(), config::g_cfg, line.c_str(), g_worldTick, fed);
-        if (n < 0) w.kvb("ok", false).kv("error", "need tc and data[[id,x,y,z,qx,qy,qz,qw],...]");
-        else w.kvb("ok", true).kv("records", n).kv("fed", fed).kvb("offsetKnown", g_addon.kKnown).kv("offset", (int64_t)g_addon.k);
-    } else if (cmd == "addon.kinds") {                          // {"Missile":[ids],"Ship":[ids],...}: replaces the whole list
-        int n = addon::on_kinds(g_addon, line.c_str());
-        w.kvb("ok", true).kv("vehicles", n);
+    } else if (g_mods && g_mods->host.has_command(cmd)) {
+        std::string reply = g_mods->host.ipc(line.c_str());
+        LeaveCriticalSection(&g_cs); return reply;
     } else if (cmd == "debug.hold" || cmd == "debug.release") {
         uint64_t sid = 0; double ms = 5000;
         if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }
@@ -1050,7 +1097,7 @@ static std::string ipc_handle(const std::string& line) {
         else w.kvb("ok", false).kv("error", "CreateThread failed");
     } else if (cmd == "config.save") {
         char ini[kPathMax];
-        bool ok = config::save_config_file(BasePath(ini, kPathMax, "swhook.ini"));
+        bool ok = config::save_config_file(BasePath(ini, kPathMax, "swhook.ini"), g_mods ? g_mods->host.ini_values() : std::vector<config::IniValue>{});
         logf("== config.save -> %s: %s ==\n", ini, ok ? "ok" : "FAILED"); logflush();
         w.kvb("ok", ok).kv("path", ini);
         if (!ok) w.kv("error", "write failed");
@@ -1124,6 +1171,18 @@ static DWORD WINAPI Worker(LPVOID) {
     logf("== startup: host=%s relay=%s capture=%s ==\n", g_hostKind,
          g_relay ? "ON" : "OFF", g_capturing ? "ON" : "OFF");
     LeaveCriticalSection(&g_cs);
+
+    // Enumerate and initialize MODs after config/log are ready and before IPC starts. All MOD
+    // callbacks are serialized with game hooks under g_cs; LoadLibrary itself stays out of DllMain.
+    {
+        EnterCriticalSection(&g_cs);
+        char ini[kPathMax]; BasePath(ini, kPathMax, "swhook.ini");
+        g_mods.reset(new modloader::Manager(g_r18, mod_log));
+        g_mods->load(BaseDirW(), config::g_cfg.modsEnabled != 0, ini);
+        logf("== mods: %s, loaded=%zu, failed=%zu ==\n", config::g_cfg.modsEnabled ? "enabled" : "disabled", g_mods->modules.size(), g_mods->failed.size());
+        logflush();
+        LeaveCriticalSection(&g_cs);
+    }
 
     // Control plane up BEFORE the (possibly long) wait for Steam, so a GUI can already see status.
     int ie = ipc::start(config::g_cfg.ipcPort, ipc_handle);

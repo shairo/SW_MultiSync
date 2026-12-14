@@ -12,3 +12,4 @@ captures/
 *.zip
 build.log
 build.out
+mods/*.dll
