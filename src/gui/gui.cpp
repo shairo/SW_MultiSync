@@ -616,6 +616,8 @@ static void render_plugin_tab() {
     const bool pageAvailable = g_dllUp && g_pluginSnapshotReady;
     std::wstring emptyText;
     if (!g_dllUp) emptyText = L"DLL 未接続です。状態の再取得を待っています。";
+    else if (!g_pluginSnapshotReady && g_instance.empty())   // DLL older than IPC protocol 4: no "instance" to scope requests
+        emptyText = L"注入されている DLL が古いため、連携プラグインの画面を使えません。サーバーを再起動して、この版の DLL を注入してください。";
     else if (!g_pluginSnapshotReady) emptyText = L"状態を取得できません。設定と診断の操作を停止しています。";
     else if (!pluginsEnabled && g_pluginPages.empty()) emptyText = L"起動設定で連携プラグインの読み込みが無効です。";
     else if (g_pluginPages.empty()) emptyText = L"読み込まれた連携プラグインはありません。";
