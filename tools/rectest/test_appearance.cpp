@@ -320,8 +320,140 @@ void lifecycle_and_limits() {
 }
 }
 
+// ---- review round: T loss, held idle pose, rejoin, concurrent overwrite ----
+namespace {
+SwAppearance follow_rule(uint32_t f, uint32_t t, uint32_t expiry) {
+    SwAppearance a{}; a.size = sizeof a; a.vehicle_id = f; a.mode = SWPLUGIN_VIEW_FOLLOW; a.target_id = t; a.expires_tick = expiry;
+    a.transform.size = sizeof(SwTransform); a.transform.q_xyzw[3] = 1; return a;
+}
+// Flag of entry `id` in a ch2 frame (-1 when the frame is empty, i.e. no edit was made).
+int flag_of(const std::vector<uint8_t>& f, uint32_t id) {
+    if (f.size() < 28) return -1;
+    auto es = walk_entries(f); const rec::Entry18* e = find_entry(es, id);
+    return e ? e->flag : -1;
+}
+}
+
+void lost_target_releases_once() {
+    appearance::State s; appearance::set_world(s, 10, true, 1);
+    SwAppearance rule = follow_rule(20, 21, 3000); appearance::set_rule(s, 1, "fm", &rule);
+    auto both = [](uint32_t tick) { return ch2(tick, { entry(21, 100.0), entry(20, 50.0) }); };
+    auto onlyF = [](uint32_t tick) { return ch2(tick, { entry(20, 50.0) }); };
+    auto s1 = send_ch2(s, 1, 11, both(11), 1);
+    auto s2 = send_ch2(s, 2, 11, both(11), 2);
+    check("start snap on both recipients while T is present", flag_of(s1, 20) == 1 && flag_of(s2, 20) == 1 &&
+        s.peers[1].pairs[20].applied && s.peers[2].pairs[20].applied);
+    appearance::remove_peer_vehicle(s, 1, 21);   // 0x2C(T,1): recipient 1 no longer has T
+    auto s1b = send_ch2(s, 1, 12, onlyF(12), 3);
+    check("lost T: next native F goes out with flag=1 and the pair stops being applied",
+          flag_of(s1b, 20) == 1 && !s.peers[1].pairs[20].applied);
+    check("the rule stays for the other recipient, whose pair keeps following", s.rules.count(20) == 1 &&
+          flag_of(send_ch2(s, 2, 12, both(12), 4), 20) == 0 && s.peers[2].pairs[20].applied);
+    auto s1c = send_ch2(s, 1, 13, both(13), 5);
+    check("T returns: recipient 1 restarts following with flag=1", flag_of(s1c, 20) == 1 && s.peers[1].pairs[20].applied);
+    // Stale T (no removal event): T's last observation is 747 ticks old when F is next sent.
+    auto t3 = send_ch2(s, 3, 20, both(20), 6);
+    check("stale T on recipient 3 starts following at tick 20", flag_of(t3, 20) == 1 && s.peers[3].pairs[20].applied);
+    auto s3 = send_ch2(s, 3, 767, onlyF(767), 7);
+    check("stale T (747 ticks old): F goes out with flag=1 and the pair stops being applied",
+          flag_of(s3, 20) == 1 && !s.peers[3].pairs[20].applied);
+}
+
+void held_idle_pose_outlives_746_ticks() {
+    // The original idle entry (X=16447, flag=1) is observed and accepted by recipient 5 before the rule exists.
+    auto idleFrame = ch2(10, { entry(90, 12, 2, 4, 1, 0, 16447, 1) });
+    appearance::State s; appearance::set_world(s, 10, true, 1);
+    send_ch2(s, 5, 10, idleFrame, 1);
+    SwAppearance r = world_rule(90, 3000, 100); appearance::set_rule(s, 1, "idle", &r);
+    uint32_t nc = 0; appearance::Transaction tx{};
+    uint8_t* raw = appearance::prepare_type8(s, 5, 11, type8(11).data(), 20, -1, 5, 4096, 4096, 60, 2, tx, nc);
+    const bool startEdited = raw != nullptr;
+    if (raw) std::free(raw);
+    appearance::commit(s, tx, true);
+    check("idle start appends the rule's pose on recipient 5", startEdited);
+    // Static F, no native output and no partial walk: keepalive output must continue past 746 ticks.
+    appearance::set_world(s, 800, true, 1);
+    raw = appearance::prepare_type8(s, 5, 800, type8(800).data(), 20, -1, 5, 4096, 4096, 60, 3, tx, nc);
+    std::vector<uint8_t> keep; if (raw) { keep.assign(raw, raw + nc); std::free(raw); }
+    std::vector<rec::Entry18> ke; bool keepWalk = message_walk(keep, 20, ke);
+    check("held idle pose keeps the rule alive past 746 ticks (26-tick keepalive)", keepWalk && find_entry(ke, 90) != nullptr);
+    appearance::commit(s, tx, true);
+    // Rule released: the idle original is re-sent once with flag=1 and its own X.
+    SwAppearance clear{}; clear.size = sizeof clear; clear.vehicle_id = 90; clear.mode = SWPLUGIN_VIEW_CLEAR;
+    appearance::set_rule(s, 1, "idle", &clear);
+    appearance::set_world(s, 801, true, 1);
+    raw = appearance::prepare_type8(s, 5, 801, type8(801).data(), 20, -1, 5, 4096, 4096, 60, 4, tx, nc);
+    std::vector<uint8_t> back; if (raw) { back.assign(raw, raw + nc); std::free(raw); }
+    std::vector<rec::Entry18> be; bool backWalk = message_walk(back, 20, be);
+    check("released held idle pose restores once with original idle X and flag=1",
+          backWalk && be.size() == 1 && be[0].gap == 16447 && be[0].flag == 1);
+    appearance::commit(s, tx, true);
+
+    // Guard: a partial walk after the idle original cancels the extension (passes before and after the fix).
+    appearance::State g; appearance::set_world(g, 10, true, 1);
+    send_ch2(g, 5, 10, idleFrame, 1);
+    SwAppearance gr = world_rule(90, 3000, 100); appearance::set_rule(g, 1, "idle", &gr);
+    raw = appearance::prepare_type8(g, 5, 11, type8(11).data(), 20, -1, 5, 4096, 4096, 60, 2, tx, nc);
+    appearance::commit(g, tx, true); if (raw) std::free(raw);
+    appearance::note_partial(g, 5);
+    appearance::set_world(g, 800, true, 1);
+    raw = appearance::prepare_type8(g, 5, 800, type8(800).data(), 20, -1, 5, 4096, 4096, 60, 3, tx, nc);
+    check("guard: after a partial walk the idle pose is not extended past 746 ticks", raw == nullptr);
+    if (raw) std::free(raw);
+}
+
+void rejoin_discards_old_session_commit() {
+    appearance::State s; appearance::set_world(s, 10, true, 1);
+    SwAppearance r = world_rule(30, 3000, 100); appearance::set_rule(s, 1, "fm", &r);
+    auto f = ch2(11, { entry(30, 50.0) });
+    native_observe(s, 7, f);
+    uint32_t cub = 0; appearance::Transaction old{};
+    uint8_t* raw = appearance::prepare_ch2(s, 7, 11, f.data(), (uint32_t)f.size(), 5, 1, old, cub);
+    check("old session prepares an edited frame", raw != nullptr && old.valid);
+    appearance::reset_peer(s, 7);                       // join request while the old frame is in flight
+    native_observe(s, 7, ch2(12, { entry(30, 50.0) })); // the new session starts
+    appearance::commit(s, old, true);                   // the old frame is accepted late
+    if (raw) std::free(raw);
+    auto pit = s.peers.find(7);
+    check("late commit of the old session does not enter the new session",
+          pit != s.peers.end() && !pit->second.hasIntervention && pit->second.normal.empty() &&
+          (!pit->second.pairs.count(30) || !pit->second.pairs.at(30).applied));
+}
+
+void concurrent_overwrite_forces_snap(bool nativeCommitFirst) {
+    appearance::State s; appearance::set_world(s, 10, true, 1);
+    SwAppearance r = world_rule(40, 3000, 100); appearance::set_rule(s, 1, "fm", &r);
+    send_ch2(s, 8, 11, ch2(11, { entry(40, 50.0) }), 1);
+    check("concurrent case starts applied at tick 11", s.peers[8].pairs[40].applied);
+    auto f12 = ch2(12, { entry(40, 50.0) });
+    uint32_t c1 = 0; appearance::Transaction inflight{};
+    uint8_t* raw1 = appearance::prepare_ch2(s, 8, 12, f12.data(), (uint32_t)f12.size(), 5, 2, inflight, c1);
+    check("in-flight edited copy holds the recipient", raw1 != nullptr && s.peers[8].hasPendingAppearance);
+    auto f13 = ch2(13, { entry(40, 50.0) });
+    uint32_t c2 = 0; appearance::Transaction native{};
+    uint8_t* raw2 = appearance::prepare_ch2(s, 8, 13, f13.data(), (uint32_t)f13.size(), 5, 3, native, c2);
+    check("second send cannot intervene and goes out native", raw2 == nullptr && native.valid);
+    if (nativeCommitFirst) { appearance::commit(s, native, true); appearance::commit(s, inflight, true); }
+    else { appearance::commit(s, inflight, true); appearance::commit(s, native, true); }
+    if (raw1) std::free(raw1);
+    auto f14 = ch2(14, { entry(40, 50.0) });
+    uint32_t c3 = 0; appearance::Transaction next{};
+    uint8_t* raw3 = appearance::prepare_ch2(s, 8, 14, f14.data(), (uint32_t)f14.size(), 5, 4, next, c3);
+    const int snapFlag = raw3 ? flag_of(std::vector<uint8_t>(raw3, raw3 + c3), 40) : -1;
+    check(nativeCommitFirst ? "native-first commit order: next output is snapped (flag=1)"
+                            : "in-flight-first commit order: next output is snapped (flag=1)", snapFlag == 1);
+    appearance::commit(s, next, true); if (raw3) std::free(raw3);
+    auto f15 = ch2(15, { entry(40, 50.0) });
+    uint32_t c4 = 0; appearance::Transaction after{};
+    uint8_t* raw4 = appearance::prepare_ch2(s, 8, 15, f15.data(), (uint32_t)f15.size(), 5, 5, after, c4);
+    check("the snap is consumed once it is committed", raw4 != nullptr && flag_of(std::vector<uint8_t>(raw4, raw4 + c4), 40) == 0);
+    if (raw4) std::free(raw4);
+}
+
 int main() {
     rule_validation(); ch2_rewrite_and_order(); follow_same_frame(); type8_append_and_merge(); lifecycle_and_limits();
+    lost_target_releases_once(); held_idle_pose_outlives_746_ticks(); rejoin_discards_old_session_commit();
+    concurrent_overwrite_forces_snap(true); concurrent_overwrite_forces_snap(false);
     if (failures) { std::printf("RESULT: FAIL (%d checks)\n", failures); return 2; }
     std::puts("RESULT: ok"); return 0;
 }

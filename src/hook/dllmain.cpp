@@ -492,6 +492,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     if (t18) {
         static rec::Entry18 r18es[relay18::kMaxFrameEnt];             // under g_cs
         rec::Walk18 rw = rec::walk18(body, blen, r18es, relay18::kMaxFrameEnt);
+        if (!rw.full) appearance::note_partial(g_r18.appearances, sid);   // a partial walk cancels the held idle poses (as for type-8)
         if (rw.full && rw.entries <= relay18::kMaxFrameEnt) {
             bool dense = false;
             for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
@@ -776,6 +777,7 @@ static int32_t Hooked_Recv(void* self, int32_t ch, SteamNetworkingMessage_t** pp
                     if (n > 0 && n <= 64 && 10 + n <= blen) learn_name(sid, ps, clean_name(body + 10, n), "join");
                     tiles::reset(sid, now);                  // new client session: its tile set starts empty
                     relay18::reset_peer(g_r18, sid);         // ... and it has seen no relay18 start snap (timeouts send no ch15 close)
+                    appearance::reset_peer(g_r18.appearances, sid); // ... and no vehicle appearance state from the old session
                     vehs::reset_peer(sid);                   // ... and has no vehicles yet
                 }
                 if (rec::U32(body, blen, 0) == 1 && rec::U32(body, blen, 4) == 3) {

@@ -57,6 +57,7 @@ struct Template {
     Pose pose{};
     uint64_t generation = 0;
     bool idle = false;
+    uint32_t epoch = 0;         // Peer::gapEpoch when the template was observed (a partial walk since then cancels the idle hold)
 };
 struct PairState {
     uint64_t revision = 0;
@@ -66,11 +67,14 @@ struct PairState {
     bool releasePending = false;
     uint8_t releaseReason = 0;
     bool hasCommitted = false;
+    bool snapNext = false;     // a native F with the normal pose was accepted while the pair was applied: next output snaps
+    uint32_t snapAfter = 0;    // world tick of that native F; only an output after it clears snapNext
 };
 struct TrackCommit { uint32_t vehicle = 0; Pose pose{}; };
 struct PairCommit { uint32_t vehicle = 0; uint64_t revision = 0; Pose pose{}; bool release = false, snap = false; };
 struct Transaction {
     uint64_t peer = 0, sequence = 0, generation = 0;
+    uint64_t session = 0;      // Peer::session at prepare time; a commit for another session is dropped
     uint32_t tick = 0, channelKind = 0;
     uint32_t interventionCount = 0, snapCount = 0, restoredCount = 0, appendedCount = 0;
     uint64_t reservedBudget = 0;
@@ -78,6 +82,7 @@ struct Transaction {
     bool valid = false, busy = false, intervened = false;
     std::vector<TrackCommit> tracks;
     std::vector<PairCommit> pairs;
+    std::vector<uint32_t> normalRules; // applied F sent with its normal pose while a send was in flight (could not intervene)
 };
 struct Peer {
     std::map<uint32_t, Template> templates;
@@ -87,6 +92,8 @@ struct Peer {
     uint32_t lastCh2Tick = 0, lastType8Tick = 0, lastInterventionTick = 0;
     bool hasIntervention = false;
     bool inputGap = false;
+    uint32_t gapEpoch = 0;    // bumped by every partial walk
+    uint64_t session = 0;     // assigned when the peer entry is created
     bool hasPendingAppearance = false;
     uint64_t pendingSequence = 0;
     size_t templateBytes = 0;
@@ -103,6 +110,7 @@ struct State {
     uint32_t tick = 0;
     uint64_t worldGeneration = 0;
     uint64_t nextRevision = 0;
+    uint64_t nextSession = 0;
     uint32_t lastOwnerExpired = 0;
     size_t templateBytes = 0;
     bool tickKnown = false;
@@ -257,7 +265,8 @@ inline void close(State& s) {
 }
 
 inline void note_partial(State& s, uint64_t sid) {
-    auto it = s.peers.find(sid); if (it != s.peers.end()) it->second.inputGap = true;
+    auto it = s.peers.find(sid);
+    if (it != s.peers.end()) { it->second.inputGap = true; ++it->second.gapEpoch; }
 }
 inline Pose read_pose(const uint8_t* body, int bodyBytes, const rec::Entry18& e, uint32_t tick) {
     Pose p{}; p.tick = tick; p.x = e.gap; p.flag = e.flag; p.bodyCount = e.bodyCount; p.heavy = e.heavy;
@@ -288,6 +297,16 @@ inline bool fresh(const State& s, const Pose& p, uint32_t tick) {
     const int32_t age = (int32_t)(tick - p.tick);
     return s.tickKnown && age >= 0 && age <= (int32_t)kObservationFreshTicks;
 }
+// A static (idle) vehicle whose original idle entry was accepted for this recipient, and no partial walk
+// has happened since it was observed. Its pose is then usable beyond the 746-tick limit.
+inline bool held_idle(const State& s, const Peer& peer, uint32_t id) {
+    auto t = peer.templates.find(id); if (t == peer.templates.end()) return false;
+    const Template& tp = t->second;
+    if (!tp.idle || tp.generation != s.worldGeneration || tp.epoch != peer.gapEpoch) return false;
+    auto n = peer.normal.find(id);
+    return n != peer.normal.end() && n->second.count > 0 && n->second.generation == s.worldGeneration &&
+        n->second.newest.tick == tp.pose.tick;
+}
 inline bool direction(const State& s, const Peer& peer, uint32_t target, const Pose* current, uint32_t tick, double out[3]) {
     const Track* track = nullptr;
     auto it = peer.normal.find(target); if (it != peer.normal.end()) track = &it->second;
@@ -305,15 +324,24 @@ inline bool direction(const State& s, const Peer& peer, uint32_t target, const P
     for (int i = 0; i < 3; ++i) out[i] = delta[i] / n;
     (void)tick; return true;
 }
+// Pose of vehicle `id` as recipient `peer` sees it at `tick`: this frame's entry, else the last accepted normal pose.
+inline bool lookup_pose(const State& s, const Peer& peer, const std::map<uint32_t, Pose>& current,
+                        uint32_t id, uint32_t tick, Pose& p) {
+    auto now = current.find(id);
+    if (now != current.end()) { p = now->second; return fresh(s, p, tick); }
+    auto old = peer.normal.find(id);
+    if (old == peer.normal.end() || old->second.count == 0 || old->second.generation != s.worldGeneration) return false;
+    p = old->second.newest; return fresh(s, p, tick) || held_idle(s, peer, id);
+}
+// True when a FOLLOW rule has no usable target for this recipient (the T history was removed or went stale).
+inline bool target_lost(const State& s, const Peer& peer, const Rule& rule,
+                        const std::map<uint32_t, Pose>& current, uint32_t tick) {
+    if (rule.mode != SWPLUGIN_VIEW_FOLLOW) return false;
+    Pose t{}; return !lookup_pose(s, peer, current, rule.target, tick, t);
+}
 inline bool calculate(const State& s, const Peer& peer, const Rule& rule,
                       const std::map<uint32_t, Pose>& current, uint32_t tick, Pose& base, Pose& result) {
-    auto lookup = [&](uint32_t id, Pose& p) -> bool {
-        auto now = current.find(id);
-        if (now != current.end()) { p = now->second; return fresh(s, p, tick); }
-        auto old = peer.normal.find(id);
-        if (old == peer.normal.end() || old->second.count == 0 || old->second.generation != s.worldGeneration) return false;
-        p = old->second.newest; return fresh(s, p, tick);
-    };
+    auto lookup = [&](uint32_t id, Pose& p) -> bool { return lookup_pose(s, peer, current, id, tick, p); };
     if (!lookup(rule.vehicle, base)) return false;
     result = base;
     if (rule.mode == SWPLUGIN_VIEW_WORLD) {
@@ -351,7 +379,9 @@ inline Peer* find_peer(State& s, uint64_t sid) {
         s.templateBytes -= (std::min)(s.templateBytes, victim->second.templateBytes);
         s.peers.erase(victim);
     }
-    return &s.peers[sid];
+    Peer& created = s.peers[sid];
+    created.session = ++s.nextSession;
+    return &created;
 }
 inline bool template_needed(const State& s, const Peer& p, uint32_t vehicle) {
     auto pair = p.pairs.find(vehicle);
@@ -392,7 +422,7 @@ inline void observe_templates(State& s, uint64_t sid, uint32_t tick, const uint8
             ++s.counters.skippedLimit; continue;
         }
         Template t{}; t.bytes.assign(body + e.off, body + e.off + e.len); t.pose = pose;
-        t.generation = s.worldGeneration; t.idle = !(e.gap >= 1 && e.gap <= 720);
+        t.generation = s.worldGeneration; t.idle = !(e.gap >= 1 && e.gap <= 720); t.epoch = p->gapEpoch;
         if (old != p->templates.end()) {
             p->templateBytes -= (std::min)(p->templateBytes, oldBytes); s.templateBytes -= (std::min)(s.templateBytes, oldBytes);
         }
@@ -435,7 +465,7 @@ inline uint8_t* prepare_ch2(State& s, uint64_t sid, uint32_t tick, const uint8_t
     rec::Walk18 w = rec::walk18(frame + 8, (int)cub - 8, entries, kEntriesMax);
     if (!w.full || w.entries > kEntriesMax) return nullptr;
     Peer* p = find_peer(s, sid); if (!p) { ++s.counters.skippedLimit; return nullptr; }
-    tx.valid = true;
+    tx.valid = true; tx.session = p->session;
     std::map<uint32_t, Pose> current;
     std::map<uint32_t, int> index;
     for (int i = 0; i < w.entries; ++i) { current[entries[i].vehicleId] = read_pose(frame + 8, (int)cub - 8, entries[i], tick); index[entries[i].vehicleId] = i; }
@@ -445,15 +475,35 @@ inline uint8_t* prepare_ch2(State& s, uint64_t sid, uint32_t tick, const uint8_t
     const bool canIntervene = ordered && !p->hasPendingAppearance &&
         (!p->hasIntervention || (int32_t)(tick - p->lastInterventionTick) > 0);
     std::vector<std::pair<int, std::pair<uint32_t, PairCommit>>> edits;
+    if (ordered && p->hasPendingAppearance) {
+        // Another send to this recipient is in flight, so this frame cannot be edited. If it carries an applied
+        // F with the normal pose, that pose may overwrite the display when Steam accepts it.
+        for (const auto& kv : s.rules) {
+            auto ps = p->pairs.find(kv.first);
+            if (index.count(kv.first) && ps != p->pairs.end() && ps->second.applied) tx.normalRules.push_back(kv.first);
+        }
+    }
     if (canIntervene) {
         for (const auto& kv : s.rules) {
             const uint32_t vehicle = kv.first; const Rule& rule = kv.second;
             auto fi = index.find(vehicle); if (fi == index.end()) { ++s.counters.skippedNoTemplate; continue; }
             PairState& old = p->pairs[vehicle];
             if (old.hasCommitted && (int32_t)(tick - old.outputTick) <= 0) continue;
+            if (old.applied && (target_lost(s, *p, rule, current, tick) || (old.releasePending && old.releaseReason == 2))) {
+                // The FOLLOW target is gone for this recipient: its next native F goes out with flag=1, and the rule
+                // keeps driving the other recipients. A later T restarts the pair with snap.
+                rec::Entry18& e = entries[fi->second];
+                if (e.flag == 1) {
+                    tx.pairs.push_back(PairCommit{ vehicle, 0, read_pose(frame + 8, (int)cub - 8, e, tick), true, false });
+                    tx.intervened = true; ++tx.restoredCount;
+                } else {
+                    edits.push_back({ fi->second, { vehicle, PairCommit{ vehicle, 0, read_pose(frame + 8, (int)cub - 8, e, tick), true, false } } });
+                }
+                continue;
+            }
             Pose base{}, desired{};
             if (!calculate(s, *p, rule, current, tick, base, desired)) { ++s.counters.skippedNoTarget; continue; }
-            bool snap = !old.applied || old.revision != rule.revision;
+            bool snap = !old.applied || old.revision != rule.revision || old.snapNext;
             if (old.applied && old.outputTick != tick) {
                 const int32_t dt = (int32_t)(tick - old.outputTick); double d2 = 0;
                 for (int i = 0; i < 3; ++i) { double d = desired.position[i] - old.output.position[i]; d2 += d*d; }
@@ -563,7 +613,7 @@ inline uint8_t* prepare_type8(State& s, uint64_t sid, uint32_t tick, const uint8
     if (!frame || cub < 12 || rec::U32(frame, (int)cub, 0) != 0 || rec::U32(frame, (int)cub, 4) != cub - 8)
         return nullptr;
     Peer* peer = find_peer(s, sid); if (!peer) { ++s.counters.skippedLimit; return nullptr; }
-    tx.valid = true;
+    tx.valid = true; tx.session = peer->session;
     std::vector<uint8_t> oldMessage;
     std::vector<rec::Entry18> oldEntries;
     const bool hasRelayMessage = appendedMessageOffset >= 0 &&
@@ -588,7 +638,15 @@ inline uint8_t* prepare_type8(State& s, uint64_t sid, uint32_t tick, const uint8
     for (const auto& kv : current) if (!s.rules.count(kv.first)) tx.tracks.push_back({ kv.first, kv.second });
     const bool canIntervene = ordered && !peer->hasPendingAppearance &&
         (!peer->hasIntervention || (int32_t)(tick - peer->lastInterventionTick) > 0);
-    if (!canIntervene) return nullptr;
+    if (!canIntervene) {
+        if (peer->hasPendingAppearance) {   // same as prepare_ch2: a native applied F may overwrite the display
+            for (const auto& kv : s.rules) {
+                auto ps = peer->pairs.find(kv.first);
+                if (msgEntryIndex.count(kv.first) && ps != peer->pairs.end() && ps->second.applied) tx.normalRules.push_back(kv.first);
+            }
+        }
+        return nullptr;
+    }
     struct Candidate { uint32_t vehicle; bool release; bool urgent; int32_t waited; };
     std::vector<Candidate> candidates;
     for (const auto& kv : s.rules) {
@@ -597,12 +655,17 @@ inline uint8_t* prepare_type8(State& s, uint64_t sid, uint32_t tick, const uint8
         const PairState blank{}; const PairState& state = old == peer->pairs.end() ? blank : old->second;
         const int32_t waited = state.hasCommitted ? (int32_t)(tick - state.outputTick) : INT32_MAX;
         if (waited <= 0 && state.hasCommitted) continue;
+        if (state.applied && (target_lost(s, *peer, rule, current, tick) || (state.releasePending && state.releaseReason == 2))) {
+            // FOLLOW target gone for this recipient: restore F's normal pose with flag=1 (release candidate).
+            candidates.push_back({ vehicle, true, true, waited });
+            continue;
+        }
         bool update = false;
         const uint32_t source = rule.mode == SWPLUGIN_VIEW_FOLLOW ? rule.target : vehicle;
         auto now = current.find(source); auto last = peer->normal.find(source);
         if (now != current.end() && (last == peer->normal.end() || last->second.count == 0 ||
             (int32_t)(now->second.tick - last->second.newest.tick) > 0)) update = true;
-        bool urgent = !state.applied || state.revision != rule.revision;
+        bool urgent = !state.applied || state.revision != rule.revision || state.snapNext;
         if (urgent || (update && waited >= gap) || waited >= (int32_t)kKeepaliveTicks)
             candidates.push_back({ vehicle, false, urgent, waited });
     }
@@ -642,7 +705,7 @@ inline uint8_t* prepare_type8(State& s, uint64_t sid, uint32_t tick, const uint8
                     continue;
                 }
             }
-            if (!tpl->second.idle || peer->inputGap || !fresh(s, tpl->second.pose, tick)) continue;
+            if (!tpl->second.idle || peer->inputGap || !(fresh(s, tpl->second.pose, tick) || held_idle(s, *peer, c.vehicle))) continue;
             std::vector<uint8_t> entry = tpl->second.bytes; entry[7] = 1;
             const uint32_t bytes = (uint32_t)entry.size();
             if (usedBytes + bytes > maxAppendBytes || usedBudget + bytes > budgetAvailable) { ++s.counters.skippedBudget; continue; }
@@ -654,7 +717,7 @@ inline uint8_t* prepare_type8(State& s, uint64_t sid, uint32_t tick, const uint8
         const Rule& rule = ruleIt->second;
         if (!calculate(s, *peer, rule, current, tick, base, output)) { ++s.counters.skippedNoTarget; continue; }
         PairState old{}; auto pi = peer->pairs.find(c.vehicle); if (pi != peer->pairs.end()) old = pi->second;
-        bool snap = !old.applied || old.revision != rule.revision;
+        bool snap = !old.applied || old.revision != rule.revision || old.snapNext;
         if (old.applied && old.hasCommitted && old.outputTick != tick) {
             int32_t dt = (int32_t)(tick - old.outputTick); double d2 = 0;
             for (int k = 0; k < 3; ++k) { double d = output.position[k] - old.output.position[k]; d2 += d*d; }
@@ -732,6 +795,10 @@ inline void commit(State& s, Transaction& tx, bool accepted) {
     auto pi = s.peers.find(tx.peer);
     if (pi == s.peers.end()) { if (!accepted && tx.intervened) ++s.counters.sendFailures; return; }
     Peer& p = pi->second;
+    if (p.session != tx.session) {   // a join or disconnect reset this recipient after the frame was prepared
+        if (!accepted && tx.intervened) ++s.counters.sendFailures;
+        return;
+    }
     if (tx.busy && p.hasPendingAppearance && p.pendingSequence == tx.sequence) p.hasPendingAppearance = false;
     if (!accepted || tx.generation != s.worldGeneration) {
         if (!accepted && tx.intervened) ++s.counters.sendFailures;
@@ -743,6 +810,13 @@ inline void commit(State& s, Transaction& tx, bool accepted) {
     } else if (!p.hasType8Tick || (int32_t)(tx.tick - p.lastType8Tick) > 0) {
         p.hasType8Tick = true; p.lastType8Tick = tx.tick;
     }
+    // An accepted native frame carried an applied F's normal pose: the recipient's display is no longer ours.
+    for (uint32_t v : tx.normalRules) {
+        auto ps = p.pairs.find(v); if (ps == p.pairs.end() || !ps->second.applied) continue;
+        PairState& pair = ps->second;
+        if (!pair.snapNext || (int32_t)(tx.tick - pair.snapAfter) > 0) pair.snapAfter = tx.tick;
+        pair.snapNext = true;
+    }
     if (!tx.intervened) return;
     p.hasIntervention = true; p.lastInterventionTick = tx.tick;
     for (const PairCommit& q : tx.pairs) {
@@ -750,16 +824,18 @@ inline void commit(State& s, Transaction& tx, bool accepted) {
         PairState& pair = p.pairs[q.vehicle];
         if (q.release) {
             if (rule == s.rules.end()) {
-                pair.applied = false; pair.releasePending = false; pair.revision = 0;
+                pair.applied = false; pair.releasePending = false; pair.revision = 0; pair.snapNext = false;
                 pair.outputTick = tx.tick; pair.output = q.pose; pair.hasCommitted = true;
                 ++s.counters.restored;
             } else {
-                pair.applied = false; pair.releasePending = false; pair.revision = 0;
+                pair.applied = false; pair.releasePending = false; pair.revision = 0; pair.snapNext = false;
                 pair.outputTick = tx.tick; pair.output = q.pose; pair.hasCommitted = true;
             }
         } else {
             pair.applied = true; pair.releasePending = rule == s.rules.end(); pair.revision = q.revision;
             pair.outputTick = tx.tick; pair.output = q.pose; pair.hasCommitted = true;
+            // Only an output sent after the native overwrite (and carrying the snap) consumes the pending snap.
+            if (pair.snapNext && q.snap && (int32_t)(tx.tick - pair.snapAfter) > 0) pair.snapNext = false;
             ++s.counters.rewritten; if (q.snap) ++s.counters.snaps;
         }
     }
