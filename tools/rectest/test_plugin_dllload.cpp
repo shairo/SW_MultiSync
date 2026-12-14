@@ -377,6 +377,10 @@ int main(int argc, char** argv) {
               ((!ar && ae == "optional_cycle") || (!br && be == "optional_cycle")) &&
               missing && missing->state == "active" && mh && !mr && me == "missing_dependency",
               "optional cycle edge and unresolved optional dependency stay non-fatal");
+        const Plugin* low = by_id(p, "optional_low"); bool lr = true; std::string le;
+        bool lh = low && dependency_state(*low, "provider", lr, le);
+        check(low && low->state == "active" && lh && !lr && le == "dependency_version",
+              "an optional provider below the minimum version stays unresolved even if it initialized first");
     } else if (mode == "legacy") {
         run_webmap_tests(s);
     } else if (mode == "config") {

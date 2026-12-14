@@ -261,7 +261,18 @@ int main(int argc, char** argv) {
             if (!g_json) printf("%s = %g%s\n", key.c_str(), N(r.c_str(), "value"), so ? "  (startup-only: takes effect after restart; use 'config save')" : "");
             return 0;
         }
-        if (v == "reload") { r = run("config.reload"); if (r.empty() || !ok_of(r)) return 1; if (!g_json) printf("reloaded %.0f keys\n", N(r.c_str(), "keys")); return 0; }
+        if (v == "reload") {
+            r = run("config.reload"); if (r.empty() || !ok_of(r)) return 1;
+            int bad = 0;   // a plug-in whose file could not be applied keeps its previous values
+            json::for_each_elem(json::find_value(r.c_str(), "pluginResults"), [&](const char* p) {
+                std::string st = S(p, "state"), err = S(p, "error");
+                if (st == "ok" || st == "missing") return;
+                bad++;
+                if (!g_json) fprintf(stderr, "plugin %s: %s%s%s (previous values kept)\n", S(p, "id").c_str(), st.c_str(), err.empty() ? "" : ": ", err.c_str());
+            });
+            if (!g_json) printf("reloaded %.0f keys%s\n", N(r.c_str(), "keys"), bad ? "; some plug-in files were not applied" : "");
+            return bad ? 2 : 0;
+        }
         if (v == "save")   { r = run("config.save");   if (r.empty() || !ok_of(r)) return 1; if (!g_json) printf("saved %s\n", S(r.c_str(), "path").c_str()); return 0; }
         usage(); return 1;
     }

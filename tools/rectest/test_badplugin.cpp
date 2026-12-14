@@ -118,6 +118,12 @@
 #define DEP_ID nullptr
 #define DEP_OPTIONAL 0
 #define DEP_MAJOR 1
+#elif TEST_PLUGIN_KIND == 23
+#define PLUGIN_ID "optional_low"
+#define PLUGIN_NAME "Optional too-old provider"
+#define DEP_ID "provider"
+#define DEP_OPTIONAL 1
+#define DEP_MAJOR 2
 #elif TEST_PLUGIN_KIND == 22
 #define PLUGIN_ID "sibling"
 #define PLUGIN_NAME "Sibling config"

@@ -957,6 +957,9 @@ static std::string config_set_ipc(const std::string& line) {
          .kv("message", document.message).end(); return w.out;
     }
     std::string bytes = pluginconfig::render(document, snapshot.fields, snapshot.values);
+    if (bytes.size() > pluginconfig::kMaxBytes) {   // the next read would reject it: keep the file and the values
+        w.kv("error", "config_too_large").kv("message", "設定ファイルが 64 KiB を超えるため保存できません。コメントなどを減らしてください。").end(); return w.out;
+    }
     std::wstring tempPath; DWORD error = ERROR_SUCCESS;
     if (!pluginconfig::atomic_write(snapshot.path, bytes, tempPath, error)) {
         w.kv("error", "config_write_failed").kv("message", "設定ファイルの一時保存に失敗しました (" + std::to_string(error) + ")。").end(); return w.out;
@@ -1052,6 +1055,7 @@ static std::string config_reload_ipc(const std::string& line) {
         bool changed = !plan.changed.empty();
         w.obj().kv("id", plan.snapshot.id).kv("state", plan.state).kvb("changed", changed);
         if (!plan.error.empty()) w.kv("error", plan.error);
+        else if (!plan.document.message.empty() && plan.state != "ok" && plan.state != "missing") w.kv("error", plan.document.message);
         w.end();
     }
     w.end();

@@ -50,6 +50,7 @@ call :fixture duplicate_b 17 || exit /b 1
 call :fixture dependent_initfail 18 || exit /b 1
 call :fixture configtest 21 || exit /b 1
 call :fixture sibling 22 || exit /b 1
+call :fixture optional_low 23 || exit /b 1
 call :fixture no_describe 3 /DTEST_MISSING_DESCRIBE || exit /b 1
 call :fixture no_init 3 /DTEST_MISSING_INIT || exit /b 1
 
@@ -178,6 +179,9 @@ call :begin optional 28410 1
 copy /y "%OUT%\obj\optional_a.dll" "%D%\plugins\optional_a.dll" >nul
 copy /y "%OUT%\obj\optional_b.dll" "%D%\plugins\optional_b.dll" >nul
 copy /y "%OUT%\obj\optional_missing.dll" "%D%\plugins\optional_missing.dll" >nul
+rem the too-old optional provider sorts first, so it is already active when optional_low initializes
+copy /y "%OUT%\obj\provider.dll" "%D%\plugins\00_provider.dll" >nul
+copy /y "%OUT%\obj\optional_low.dll" "%D%\plugins\01_optional_low.dll" >nul
 call :run optional 28410
 exit /b %ERRORLEVEL%
 

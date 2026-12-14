@@ -306,6 +306,7 @@ WebMap プラグインに登録された命令です。車両の種類の一覧�
 - `value` は数値です。型・範囲が合わない値は拒否されます。
 - 知らない項目名には `{"ok":false,"error":"unknown key"}`。
 - プラグインの全設定を既定値に戻すには `plugin` と `defaults:true` を指定します。
+- プラグインの設定はすぐ `plugins\<id>.ini` に保存されます。保存後の内容が 64 KiB を超える場合は `{"ok":false,"error":"config_too_large"}` を返し、ファイルと実効値を変えません。
 - **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi` `pluginsEnabled`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
   動いている間の同期改善と記録は `relay.set` / `capture.*` で切り替えます。ポートは入れ直しが必要です。
 
@@ -318,7 +319,7 @@ WebMap プラグインに登録された命令です。車両の種類の一覧�
 ← {"ok":true,"path":"C:\\...\\swhook.ini"}
 ```
 
-- `config.reload`：swhook.ini と有効な全プラグインの ini を読み直します。返事の `pluginResults` に各プラグインの `id,state,changed,error?` が入ります。問題のあるプラグインは直前の実効値を維持し、他の設定とプラグインは反映します。
+- `config.reload`：swhook.ini と有効な全プラグインの ini を読み直します。返事の `pluginResults` に各プラグインの `id,state,changed,error?` が入ります。問題のあるプラグインは直前の実効値を維持し、他の設定とプラグインは反映します(全体の `ok` は真のまま)。`state` が `ok`・`missing` 以外のものが失敗で、`error` に理由が入ります。`swctl config reload` は失敗したプラグインを標準エラーに出し、終了コード 2 を返します。
 - `config.save`：今の本体設定だけを swhook.ini に書きます。プラグイン設定には触れません。コメントや未知の行は保たれます。
 
 ## `say`

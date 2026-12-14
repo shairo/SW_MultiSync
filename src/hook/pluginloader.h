@@ -305,7 +305,9 @@ struct Manager {
             for (pluginhost::Dependency& d : c.meta.dependencies) {
                 int p = unique_provider(d.id);
                 if (d.optional) {
-                    if (p >= 0 && candidates[(size_t)p].active && candidates[(size_t)p].reasonCode.empty()) {
+                    // only an edge accepted above (reason cleared) may resolve; a too-old or cycle-cut provider
+                    // that happens to be active already keeps its reason
+                    if (d.reasonCode.empty() && p >= 0 && candidates[(size_t)p].active && candidates[(size_t)p].reasonCode.empty()) {
                         d.resolved = true; d.reasonCode.clear();
                     } else if (d.reasonCode.empty()) d.reasonCode = "dependency_failed";
                 } else if (p < 0 || !candidates[(size_t)p].active) {
