@@ -11,6 +11,7 @@
 #include "../inject/injector.h"
 #include "../common/version.h"
 #include "../hook/config.h"     // header-only: Cfg table + ini load/save, used for the startup tab
+#include "ui_dispatch.h"
 #include "plugin_gui_host.h"
 #include <commctrl.h>
 #include <shellapi.h>
@@ -507,6 +508,10 @@ static void render_plugin_page(PluginPage& page, bool editable) {
     if (!editable || rows.empty()) {
         SetWindowTextW(H(ID_PLUGIN_NAME), L"（設定を選択）"); SetWindowTextW(H(ID_PLUGIN_EDIT), L"");
         set(ID_PLUGIN_HELP, rows.empty() ? L"表示できる設定項目はありません。" : L"このプラグインの設定は現在変更できません。");
+    } else {
+        // editable again: drop the "cannot change" note left by an earlier render (a row's own help stays)
+        wchar_t name[128]; GetWindowTextW(H(ID_PLUGIN_NAME), name, 128);
+        if (name[0] == L'（') set(ID_PLUGIN_HELP, L"");
     }
 }
 
@@ -1051,6 +1056,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             int selected = (int)SendMessageW(H(ID_PLUGIN_TABS), TCM_GETCURSEL, 0, 0);
             if (selected >= 0 && selected < (int)g_pluginPages.size())
                 g_selectedPluginKey = g_pluginPages[(size_t)selected]->key;
+            // a row picked on the previous plug-in's page must not carry over to this one
+            SetWindowTextW(H(ID_PLUGIN_NAME), L"（設定を選択）"); SetWindowTextW(H(ID_PLUGIN_EDIT), L""); set(ID_PLUGIN_HELP, L"");
             render_plugin_tab();
         }
         if (n->idFrom == ID_DBG_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) render_debug();
@@ -1178,14 +1185,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     ShowWindow(g_wnd, SW_SHOW);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (!IsDialogMessageW(g_wnd, &msg)) {
-            TranslateMessage(&msg);
-            bool input = (msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST) ||
-                (msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST) || msg.message == WM_COMMAND || msg.message == WM_NOTIFY;
-            g_uiInputDispatch = input;
-            DispatchMessageW(&msg);
-            g_uiInputDispatch = false;
-        }
+        ui_dispatch::dispatch(g_wnd, msg, g_uiInputDispatch);
     }
     return 0;
 }

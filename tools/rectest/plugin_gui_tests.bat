@@ -33,6 +33,12 @@ if errorlevel 1 exit /b 1
 "%OUT%\test_webmap_gui.exe"
 if errorlevel 1 exit /b 1
 
+echo === GUI message loop ===
+cl %CL_OPT% /Fo:"%OUT%\obj\test_gui_dispatch.obj" /Fe:"%OUT%\test_gui_dispatch.exe" "%ROOT%\tools\rectest\test_gui_dispatch.cpp" user32.lib
+if errorlevel 1 exit /b 1
+"%OUT%\test_gui_dispatch.exe"
+if errorlevel 1 exit /b 1
+
 echo === GUI fixture DLLs ===
 cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_VARIANT=0 /c /Fo:"%OUT%\obj\fixture.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
 if errorlevel 1 exit /b 1
