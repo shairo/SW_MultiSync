@@ -1,4 +1,5 @@
 #include "../../src/pluginapi/swplugin.h"
+#include "../../plugins/webmap/fake_orders_api.h"
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
@@ -118,7 +119,7 @@
 #define DEP_ID nullptr
 #define DEP_OPTIONAL 0
 #define DEP_MAJOR 1
-#elif TEST_PLUGIN_KIND == 23
+#elif TEST_PLUGIN_KIND == 25
 #define PLUGIN_ID "optional_low"
 #define PLUGIN_NAME "Optional too-old provider"
 #define DEP_ID "provider"
@@ -127,6 +128,18 @@
 #elif TEST_PLUGIN_KIND == 22
 #define PLUGIN_ID "sibling"
 #define PLUGIN_NAME "Sibling config"
+#define DEP_ID nullptr
+#define DEP_OPTIONAL 0
+#define DEP_MAJOR 1
+#elif TEST_PLUGIN_KIND == 23
+#define PLUGIN_ID "webmap"
+#define PLUGIN_NAME "Legacy WebMap"
+#define DEP_ID nullptr
+#define DEP_OPTIONAL 0
+#define DEP_MAJOR 1
+#elif TEST_PLUGIN_KIND == 24
+#define PLUGIN_ID "webmap"
+#define PLUGIN_NAME "Mismatched WebMap"
 #define DEP_ID nullptr
 #define DEP_OPTIONAL 0
 #define DEP_MAJOR 1
@@ -142,6 +155,10 @@ void trace(const char* event) {
     std::fprintf(f, "%s:%s\n", event, PLUGIN_ID); std::fclose(f);
 }
 SwPluginDependency g_dependency{};
+SwResult SWPLUGIN_CALL fake_orders_read(void*, uint64_t, WmFakeOrdersSnapshotV1*, WmFakeOrderV1*, uint32_t) {
+    return SWPLUGIN_E_INTERNAL;
+}
+WmFakeOrdersApiV1 g_badFakeOrders{ sizeof(WmFakeOrdersApiV1), 0, fake_orders_read };
 void setup_dependency() {
     g_dependency = SwPluginDependency{}; g_dependency.size = sizeof g_dependency;
     g_dependency.flags = DEP_OPTIONAL ? SWPLUGIN_DEP_OPTIONAL : 0;
@@ -188,6 +205,8 @@ SwResult describe_impl(SwPluginInfo* out) {
     setup_dependency(); trace("describe");
     SwPluginInfo info{}; info.size = sizeof info; info.required_major = SWPLUGIN_ABI_MAJOR;
     info.required_minor = SWPLUGIN_ABI_MINOR; info.version = SwVersion{ sizeof(SwVersion), 1, 0, 0 };
+    if (TEST_PLUGIN_KIND == 23) { info.required_minor = 0; info.version.minor = 0; }
+    if (TEST_PLUGIN_KIND == 24) { info.required_minor = 0; info.version.minor = 1; }
     info.id = text(PLUGIN_ID); info.name = text(PLUGIN_NAME);
     if (TEST_PLUGIN_KIND == 5) info.required_major = SWPLUGIN_ABI_MAJOR + 1;
     if (DEP_ID) { info.dependency_count = 1; info.dependencies = &g_dependency; }
@@ -197,6 +216,12 @@ SwResult init_impl(const SwHostApi* h, SwPluginApi* out) {
     if (!h || !out || out->size < sizeof(SwPluginApi)) return SWPLUGIN_E_ABI;
     trace("init");
     if (TEST_PLUGIN_KIND == 4) return SWPLUGIN_E_INTERNAL;
+    if (TEST_PLUGIN_KIND == 24) {
+        SwInterfaceDef d{}; d.size = sizeof d; d.table_bytes = sizeof g_badFakeOrders;
+        d.version = SwVersion{ sizeof(SwVersion), 0, 9, 0 }; d.name = text("fake_orders");
+        d.table = &g_badFakeOrders;
+        SwResult ir = h->register_interface(h->host_context, &d); if (ir != SWPLUGIN_OK) return ir;
+    }
     Context* c = new Context(); c->host = h; c->id = PLUGIN_ID;
     SwResult r = register_bool(h, "enabled", 0);
     if (r == SWPLUGIN_OK && TEST_PLUGIN_KIND == 21) r = register_count(h);

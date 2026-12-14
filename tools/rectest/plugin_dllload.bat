@@ -10,6 +10,7 @@ if exist "%OUT%" (echo Output directory already exists: "%OUT%" & exit /b 2)
 mkdir "%OUT%"
 mkdir "%OUT%\obj"
 mkdir "%OUT%\cases"
+mkdir "%OUT%\results"
 mkdir "%OUT%\tmp"
 if errorlevel 1 exit /b 2
 set TMP=%OUT%\tmp
@@ -29,6 +30,20 @@ echo === WebMap DLL ===
 cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\webmap.obj" "%ROOT%\plugins\webmap\webmap.cpp" || exit /b 1
 cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\webmap_gui.obj" "%ROOT%\plugins\webmap\webmap_gui.cpp" || exit /b 1
 link /NOLOGO /DLL /OUT:"%OUT%\obj\webmap.dll" /IMPLIB:"%OUT%\obj\webmap.lib" "%OUT%\obj\webmap.obj" "%OUT%\obj\webmap_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib ole32.lib || exit /b 1
+
+echo === WebMap server and screen versions ===
+cl %CL_OPT% /Fo:"%OUT%\obj\test_plugin_versions.obj" /Fe:"%OUT%\test_plugin_versions.exe" "%ROOT%\tools\rectest\test_plugin_versions.cpp" || exit /b 1
+"%OUT%\test_plugin_versions.exe" "%OUT%\obj\webmap.dll" || set /a FAIL+=1
+
+echo === FakeMissile DLLs ===
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /c /Fo:"%OUT%\obj\fakemissile.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile.dll" /IMPLIB:"%OUT%\obj\fakemissile.lib" "%OUT%\obj\fakemissile.obj" kernel32.lib || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DFAKEMISSILE_TEST_INITFAIL /c /Fo:"%OUT%\obj\fakemissile_initfail.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile_initfail.dll" /IMPLIB:"%OUT%\obj\fakemissile_initfail.lib" "%OUT%\obj\fakemissile_initfail.obj" kernel32.lib || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DFAKEMISSILE_TEST_TRACE_SHUTDOWN /c /Fo:"%OUT%\obj\fakemissile_trace.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile_trace.dll" /IMPLIB:"%OUT%\obj\fakemissile_trace.lib" "%OUT%\obj\fakemissile_trace.obj" kernel32.lib || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DWEBMAP_TEST_TRACE_SHUTDOWN /c /Fo:"%OUT%\obj\webmap_trace.obj" "%ROOT%\plugins\webmap\webmap.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\webmap_trace.dll" /IMPLIB:"%OUT%\obj\webmap_trace.lib" "%OUT%\obj\webmap_trace.obj" "%OUT%\obj\webmap_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib ole32.lib || exit /b 1
 
 echo === test plug-in DLLs ===
 call :fixture provider 1 || exit /b 1
@@ -51,7 +66,9 @@ call :fixture duplicate_b 17 || exit /b 1
 call :fixture dependent_initfail 18 || exit /b 1
 call :fixture configtest 21 || exit /b 1
 call :fixture sibling 22 || exit /b 1
-call :fixture optional_low 23 || exit /b 1
+call :fixture optional_low 25 || exit /b 1
+call :fixture webmap_legacy 23 || exit /b 1
+call :fixture webmap_mismatch 24 || exit /b 1
 call :fixture no_describe 3 /DTEST_MISSING_DESCRIBE || exit /b 1
 call :fixture no_init 3 /DTEST_MISSING_INIT || exit /b 1
 
@@ -74,6 +91,19 @@ call :case_empty || set /a FAIL+=1
 call :case_reload || set /a FAIL+=1
 call :case_legacy || set /a FAIL+=1
 call :case_config || set /a FAIL+=1
+call :case_fake_missing || set /a FAIL+=1
+call :case_fake_legacy || set /a FAIL+=1
+call :case_fake_mismatch || set /a FAIL+=1
+call :case_fake_initfail || set /a FAIL+=1
+call :case_fake_both || set /a FAIL+=1
+call :case_fake_unload || set /a FAIL+=1
+set RESULT_COUNT=0
+for /f "usebackq delims=" %%L in (`findstr /s /c:"RESULT:" "%OUT%\results\*.txt"`) do set /a RESULT_COUNT+=1
+set OK_COUNT=0
+for /f "usebackq delims=" %%L in (`findstr /s /c:"RESULT: ok" "%OUT%\results\*.txt"`) do set /a OK_COUNT+=1
+if not "%RESULT_COUNT%"=="21" (echo RESULT line count mismatch: %RESULT_COUNT% of 21 & set /a FAIL+=1)
+if not "%OK_COUNT%"=="%RESULT_COUNT%" (echo RESULT ok count mismatch: %OK_COUNT% of %RESULT_COUNT% & set /a FAIL+=1)
+echo RESULT lines: %RESULT_COUNT% / 21; ok: %OK_COUNT%
 echo === plugin_dllload: %FAIL% case(s) failed ===
 exit /b %FAIL%
 
@@ -104,8 +134,10 @@ set PORT=%2
 set D=%OUT%\cases\%CASE%
 echo --- %CASE%
 pushd "%D%"
-"%OUT%\test_plugin_dllload.exe" "%D%\swhook.dll" %PORT% %CASE% "%D%\swhook.ini"
+"%OUT%\test_plugin_dllload.exe" "%D%\swhook.dll" %PORT% %CASE% "%D%\swhook.ini" > "%OUT%\results\%CASE%.txt" 2>&1
 set RC=%ERRORLEVEL%
+type "%OUT%\results\%CASE%.txt"
+findstr /c:"RESULT: ok" "%OUT%\results\%CASE%.txt" >nul || set RC=1
 popd
 exit /b %RC%
 
@@ -218,4 +250,45 @@ call :begin config 28415 1
 copy /y "%OUT%\obj\configtest.dll" "%D%\plugins\configtest.dll" >nul
 copy /y "%OUT%\obj\sibling.dll" "%D%\plugins\sibling.dll" >nul
 call :run config 28415
+exit /b %ERRORLEVEL%
+
+:case_fake_missing
+call :begin fake_missing 28416 1
+copy /y "%OUT%\obj\fakemissile.dll" "%D%\plugins\fakemissile.dll" >nul
+call :run fake_missing 28416
+exit /b %ERRORLEVEL%
+
+:case_fake_legacy
+call :begin fake_legacy 28417 1
+copy /y "%OUT%\obj\webmap_legacy.dll" "%D%\plugins\webmap.dll" >nul
+copy /y "%OUT%\obj\fakemissile.dll" "%D%\plugins\fakemissile.dll" >nul
+call :run fake_legacy 28417
+exit /b %ERRORLEVEL%
+
+:case_fake_mismatch
+call :begin fake_mismatch 28418 1
+copy /y "%OUT%\obj\webmap_mismatch.dll" "%D%\plugins\webmap.dll" >nul
+copy /y "%OUT%\obj\fakemissile.dll" "%D%\plugins\fakemissile.dll" >nul
+call :run fake_mismatch 28418
+exit /b %ERRORLEVEL%
+
+:case_fake_initfail
+call :begin fake_initfail 28419 1
+copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
+copy /y "%OUT%\obj\fakemissile_initfail.dll" "%D%\plugins\fakemissile.dll" >nul
+call :run fake_initfail 28419
+exit /b %ERRORLEVEL%
+
+:case_fake_both
+call :begin fake_both 28420 1
+copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
+copy /y "%OUT%\obj\fakemissile.dll" "%D%\plugins\fakemissile.dll" >nul
+call :run fake_both 28420
+exit /b %ERRORLEVEL%
+
+:case_fake_unload
+call :begin fake_unload 28421 1
+copy /y "%OUT%\obj\webmap_trace.dll" "%D%\plugins\webmap.dll" >nul
+copy /y "%OUT%\obj\fakemissile_trace.dll" "%D%\plugins\fakemissile.dll" >nul
+call :run fake_unload 28421
 exit /b %ERRORLEVEL%

@@ -32,7 +32,8 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 
 - `src/hook/` — the injected DLL (`swhook.dll`): DllMain, interface-pointer acquisition, vtable
   swap, SendMessageToUser thunk, logging, `rec.h` (record walker, port of `Records.cs`, + `walk18`),
-  `relay18.h` (the msgType 18 relay, design in 目的と設計.md §3.4), `config.h` (`Cfg` table, ini
+  `relay18.h` (the msgType 18 relay, design in 目的と設計.md §3.4), `appearance.h` (recipient-specific
+  appearance rules and transactional msgType 18 edits), `config.h` (`Cfg` table, ini
   load/save), `pluginhost.h` (plug-in ABI host, registration, callbacks and IPC/config/status bridge),
   `pluginloader.h` (runtime plug-in DLL discovery, dependency order and lifetime), `vehicles.h` (vehicle table for `vehicles.get`, fed from msgType 18), `stats.h`
   (per-peer counters), `tiles.h` (per-peer ledger of server tile load/unload + client acks, reported
@@ -42,6 +43,8 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 - `src/pluginapi/swplugin.h` and `swplugin_gui.h` — independent server and GUI native plug-in ABIs.
   `plugins/` contains independently built plug-in DLLs; `plugins/webmap/` (`webmap_gui.cpp`,
   `webmap_gui_logic.h`) is the WebMap implementation and must not be linked into the hook DLL.
+- `plugins/webmap/` also provides the `fake_orders` interface (`fake_orders_api.h`); `plugins/fakemissile/` consumes it.
+  Both plug-in DLLs are independent and must not be linked into the hook DLL.
 - `src/inject/` — `injector.h` (shared LoadLibrary-via-CreateRemoteThread core) and the tiny
   `inject.exe` wrapper around it.
 - `src/swctl/` — `swctl.exe`, the CLI client: inject, status/peers/vehicles/watch, relay, capture,
@@ -53,7 +56,8 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
   local copy for a plugin subtab, falls back to the generic settings/status table, and scopes GUI IPC.
 - `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` applies `rec.h` to real captures
   (type-8 and msgType 18 walk rates); `test_relay18` replays `relay18.h` over a capture and checks
-  every added / rewritten entry (must print `RESULT: ok`); `test_t18` checks `debug.t18` edits;
+  every added / rewritten entry (must print `RESULT: ok`); `test_appearance` covers transactional appearance edits;
+  `test_fakemissile` loads WebMap and FakeMissile DLLs and replays fake orders; `test_t18` checks `debug.t18` edits;
   `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring; `test_dist` pairs 0x81
   dETA with recipient-vehicle distance (old captures only, see protocol/sync.md). GUI plug-in checks
   use `test_swplugin_gui_abi.c`, `test_plugin_gui_host.cpp`, and `test_webmap_gui.cpp`, launched by

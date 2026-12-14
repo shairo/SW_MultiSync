@@ -299,7 +299,14 @@ static int run_unit_tests() {
 struct PairStream { std::vector<uint32_t> nat, added; };
 // --dump FILE: one line per edited frame (FNV-1a 64 of every output byte), for byte-identical checks across refactors.
 static FILE* g_dump = nullptr;
+static FILE* g_raw = nullptr;
 static uint64_t fnv64(const uint8_t* q, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= q[i]; h *= 1099511628211ull; } return h; }
+static void write_raw(uint64_t seq, uint64_t sid, int32_t ch, uint32_t tick, const uint8_t* bytes, uint32_t length) {
+    if (!g_raw) return;
+    fwrite(&seq, sizeof seq, 1, g_raw); fwrite(&sid, sizeof sid, 1, g_raw); fwrite(&ch, sizeof ch, 1, g_raw);
+    fwrite(&tick, sizeof tick, 1, g_raw); fwrite(&length, sizeof length, 1, g_raw);
+    if (length) fwrite(bytes, 1, length, g_raw);
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) { printf("usage: test_relay18 <file.swcap> [--off] [--gap N] [--dump FILE] [--legacy|--pre1528]\n"); return 1; }
@@ -309,6 +316,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--off")) off = true;
         else if (!strcmp(argv[i], "--gap") && i + 1 < argc) gap = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) g_dump = fopen(argv[++i], "w");
+        else if (!strcmp(argv[i], "--raw") && i + 1 < argc) g_raw = fopen(argv[++i], "wb");
     }
     int unit = run_unit_tests();
     if (unit) { printf("RESULT: FAIL (unit)\n"); return 2; }
@@ -360,8 +368,9 @@ int main(int argc, char** argv) {
                 }
                 if (!good) chkRewriteBad++;
                 if (g_dump) fprintf(g_dump, "R %llu %u %u %016llx\n", (unsigned long long)sid, ftick, nc, (unsigned long long)fnv64(c, nc));
+                write_raw(seq, sid, ch, ftick, c, nc);
                 free(c);
-            }
+            } else write_raw(seq, sid, ch, ftick, buf.data(), stored);
             for (int i = 0; i < w.entries; i++) running[{ sid, es[i].vehicleId }] = is_active(st, sid, es[i].vehicleId);
             continue;
         }
@@ -372,9 +381,10 @@ int main(int argc, char** argv) {
             if (rec::walk(buf.data() + 8, (int)stored - 8).full) on_type8(st, sid, buf.data() + 8, (int)stored - 8);
             std::vector<Added> log; uint32_t nc = 0;
             uint8_t* c = apply_type8(st, p, sid, tick, buf.data(), stored, nc, &log);
-            if (!c) continue;
+            if (!c) { write_raw(seq, sid, ch, tick, buf.data(), stored); continue; }
             t8Edited++;
             if (g_dump) fprintf(g_dump, "A %llu %u %u %016llx\n", (unsigned long long)sid, tick, nc, (unsigned long long)fnv64(c, nc));
+            write_raw(seq, sid, ch, tick, c, nc);
             bool prefOk = nc > stored && rec::U32(c, (int)nc, 0) == 0 && rec::U32(c, (int)nc, 4) == nc - 8 &&
                           rec::U32(c, (int)nc, 8) == rec::U32(buf.data(), (int)stored, 8) + 1 &&
                           memcmp(c + 12, buf.data() + 12, stored - 12) == 0;
@@ -405,6 +415,7 @@ int main(int argc, char** argv) {
         }
     }
     fclose(f);
+    if (g_raw) fclose(g_raw);
     // holes above kMaxHole in each pair's stream, native only vs with the added entries (from its first native entry to
     // its last one: past that the vehicle left the recipient or the capture ended)
     uint64_t holesNat = 0, holesRelay = 0, frozeNat = 0, frozeRelay = 0;

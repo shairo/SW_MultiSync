@@ -168,7 +168,8 @@ struct Manager {
                 if (!copy_metadata(c, info, error)) copy_failure(c, "invalid_metadata", error);
                 else if (c.meta.requiredMajor != SWPLUGIN_ABI_MAJOR || c.meta.requiredMinor > SWPLUGIN_ABI_MINOR)
                     copy_failure(c, "abi_mismatch", "required server ABI is not supported");
-                else if ((c.meta.requiredCapabilities & ~host.api.capabilities) != 0)
+                else if ((c.meta.requiredCapabilities & ~(SWPLUGIN_CAP_EXTERNAL |
+                         (c.meta.requiredMinor >= 1 ? SWPLUGIN_CAP_APPEARANCE : 0))) != 0)
                     copy_failure(c, "unsupported_capability", "required host capabilities are unavailable");
                 else c.eligible = true;
             }

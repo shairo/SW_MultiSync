@@ -1,3 +1,4 @@
+#include "webmap_version.h"
 #include "../../src/pluginapi/swplugin_gui.h"
 #include "webmap_gui_logic.h"
 #include <commctrl.h>
@@ -464,7 +465,7 @@ SwResult init(SwPluginGuiApi* out) {
     api.required_minor = SWPLUGIN_GUI_ABI_MINOR;
     static const char id[] = "webmap";
     api.plugin_id = SwText{ sizeof(SwText), (uint32_t)(sizeof(id) - 1), id };
-    api.plugin_version = SwVersion{ sizeof(SwVersion), 1, 0, 0 };
+    api.plugin_version = SwVersion{ sizeof(SwVersion), WEBMAP_VERSION_MAJOR, WEBMAP_VERSION_MINOR, WEBMAP_VERSION_PATCH };
     api.create = create; api.layout = layout; api.update = update; api.set_visible = set_visible;
     api.set_connected = set_connected; api.destroy = destroy;
     *out = api; return SWPLUGIN_OK;

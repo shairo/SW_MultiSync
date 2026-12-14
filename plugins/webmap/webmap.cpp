@@ -1,4 +1,5 @@
 // WebMap 連携プラグインの ABI 境界。
+#include "webmap_version.h"
 #include <windows.h>
 #include <cstring>
 #include <cstdio>
@@ -6,9 +7,11 @@
 #include <string>
 #include "feed.h"
 #include "webmap_gui.h"
+#include "fake_orders.h"
 
 namespace {
-struct Context { const SwHostApi* host = nullptr; webmap::State state; bool configInitialized = false; };
+struct Context { const SwHostApi* host = nullptr; webmap::State state; webmap::FakeOrdersState fakeOrders; bool configInitialized = false; };
+static const WmFakeOrdersApiV1 fakeOrdersApi{ sizeof(WmFakeOrdersApiV1), 0, webmap::read_fake_orders };
 
 SwText text(const char* s) { return SwText{ sizeof(SwText), (uint32_t)std::strlen(s), s }; }
 SwResult field(const SwHostApi* h, void* c, SwWriteSink* sink, const char* key, uint32_t type,
@@ -37,15 +40,27 @@ void write_row(const SwHostApi* h, SwWriteSink* sink, const char* key, const cha
     SwText k = text(key), v = text(value); h->write_row(h->host_context, sink, &k, &v);
 }
 
-void SWPLUGIN_CALL shutdown(void* p) { delete static_cast<Context*>(p); }
+void SWPLUGIN_CALL shutdown(void* p) {
+#if defined(WEBMAP_TEST_TRACE_SHUTDOWN)
+    FILE* trace = std::fopen("plugin_trace.txt", "ab");
+    if (trace) { std::fputs("shutdown:webmap\n", trace); std::fclose(trace); }
+#endif
+    delete static_cast<Context*>(p);
+}
 void SWPLUGIN_CALL game_pose(void* p, const SwGamePose* pose) {
     if (p && pose && pose->size >= sizeof(SwGamePose)) webmap::on_game_pose(static_cast<Context*>(p)->state, *pose);
 }
-void SWPLUGIN_CALL removed(void*, const SwVehicleRemoved*) {
+void SWPLUGIN_CALL removed(void* p, const SwVehicleRemoved* event) {
     // 受け手だけで削除された車両の履歴は保持し、照合と信頼判定に従って自然に失効させる。
+    if (p && event && event->scope == SWPLUGIN_REMOVE_WORLD)
+        webmap::remove_fake_vehicle(static_cast<Context*>(p)->fakeOrders, event->vehicle_id);
 }
-void SWPLUGIN_CALL world_reset(void* p, const SwWorldReset*) {
-    if (p) webmap::on_world_reset(static_cast<Context*>(p)->state);
+void SWPLUGIN_CALL world_reset(void* p, const SwWorldReset* event) {
+    if (p) {
+        Context& c = *static_cast<Context*>(p);
+        webmap::on_world_reset(c.state);
+        webmap::reset_fake_orders(c.fakeOrders, event ? event->generation : 0);
+    }
 }
 void SWPLUGIN_CALL tick(void*, const SwWorldTick*) {}
 
@@ -66,7 +81,11 @@ SwResult SWPLUGIN_CALL ipc(void* p, const SwIpcRequest* req) {
                   "tc と data[[id,x,y,z,qx,qy,qz,qw],...] が必要です");
             return SWPLUGIN_E_INVALID;
         }
-        if (c.state.batches != batchesBefore) { c.state.receiveAtMs = GetTickCount64(); c.state.haveReceiveAt = true; }
+        if (c.state.batches != batchesBefore) {
+            c.state.receiveAtMs = GetTickCount64(); c.state.haveReceiveAt = true;
+            webmap::replace_fake_orders(c.fakeOrders, line.c_str(), world.tick, world.known != 0,
+                world.generation, c.state.kKnown, c.state.k);
+        }
         field(h, h->host_context, req->reply, "records", SWPLUGIN_VALUE_I64, n);
         field(h, h->host_context, req->reply, "fed", SWPLUGIN_VALUE_I64, fed);
         field(h, h->host_context, req->reply, "offsetKnown", SWPLUGIN_VALUE_BOOL, c.state.kKnown ? 1 : 0);
@@ -106,6 +125,9 @@ void SWPLUGIN_CALL status(void* p, SwWriteSink* sink) {
     write_row(h, sink, "relay", value);
     std::snprintf(value, sizeof value, "%u 台、種類一覧%s", (unsigned)s.kindOf.size(), s.kindsKnown ? "受信済み" : "未受信");
     write_row(h, sink, "kinds", value);
+    field(h, h->host_context, sink, "fakeOrdersBatches", SWPLUGIN_VALUE_U64, 0, c.fakeOrders.acceptedBatches);
+    field(h, h->host_context, sink, "fakeOrdersInvalid", SWPLUGIN_VALUE_U64, 0, c.fakeOrders.invalidBatches);
+    field(h, h->host_context, sink, "fakeOrdersDespawn", SWPLUGIN_VALUE_U64, 0, c.fakeOrders.despawns);
 }
 
 void SWPLUGIN_CALL config(void* p, const SwConfigChange* change) {
@@ -127,16 +149,16 @@ void SWPLUGIN_CALL config(void* p, const SwConfigChange* change) {
 extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo* out) {
     if (!out || out->size < sizeof(SwPluginInfo)) return SWPLUGIN_E_INVALID;
     SwPluginInfo info{}; info.size = sizeof info;
-    info.required_major = SWPLUGIN_ABI_MAJOR; info.required_minor = SWPLUGIN_ABI_MINOR;
+    info.required_major = SWPLUGIN_ABI_MAJOR; info.required_minor = 0;
     info.required_capabilities = SWPLUGIN_CAP_EXTERNAL;
-    info.version = SwVersion{ sizeof(SwVersion), 1, 0, 0 };
+    info.version = SwVersion{ sizeof(SwVersion), WEBMAP_VERSION_MAJOR, WEBMAP_VERSION_MINOR, WEBMAP_VERSION_PATCH };
     info.id = text("webmap"); info.name = text("WebMap");
     *out = info; return SWPLUGIN_OK;
 }
 
 extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi* host, SwPluginApi* out) {
     if (!host || !out || host->size < sizeof(SwHostApi) || out->size < sizeof(SwPluginApi) ||
-        host->abi_major != SWPLUGIN_ABI_MAJOR || host->abi_minor < SWPLUGIN_ABI_MINOR ||
+        host->abi_major != SWPLUGIN_ABI_MAJOR ||
         (host->capabilities & SWPLUGIN_CAP_EXTERNAL) == 0 ||
         !host->register_command || !host->register_config || !host->register_status_row ||
         !host->get_config || !host->get_world_tick || !host->put_external ||
@@ -144,6 +166,13 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
         return SWPLUGIN_E_ABI;
     try {
         std::unique_ptr<Context> context(new Context()); Context* c = context.get(); c->host = host;
+        SwInterfaceDef interfaceDef{}; interfaceDef.size = sizeof interfaceDef;
+        interfaceDef.table_bytes = sizeof fakeOrdersApi;
+        interfaceDef.version = SwVersion{ sizeof(SwVersion), 1, 0, 0 };
+        interfaceDef.name = text("fake_orders"); interfaceDef.table = &fakeOrdersApi;
+        interfaceDef.provider_context = &c->fakeOrders;
+        SwResult interfaceResult = host->register_interface(host->host_context, &interfaceDef);
+        if (interfaceResult != SWPLUGIN_OK) return interfaceResult;
         const char* commands[] = { "addon.poses", "addon.kinds" };
         for (const char* q : commands) {
             SwText t = text(q); SwResult r = host->register_command(host->host_context, &t);

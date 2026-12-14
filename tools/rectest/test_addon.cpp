@@ -53,13 +53,20 @@ void fail(const char* what) { g_fail++; printf("  FAIL: %s\n", what); }
 // --dump FILE: one line per delivered batch (its reply) and per edited frame (FNV-1a 64 of every output byte), so a
 // refactor can be checked for byte-identical output against a baseline taken before it.
 static FILE* g_dump = nullptr;
+static FILE* g_raw = nullptr;
 static uint64_t fnv64(const uint8_t* p, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
+static void write_raw(uint64_t seq, uint64_t sid, int32_t ch, uint32_t tick, const uint8_t* bytes, uint32_t length) {
+    if (!g_raw) return;
+    fwrite(&seq, sizeof seq, 1, g_raw); fwrite(&sid, sizeof sid, 1, g_raw); fwrite(&ch, sizeof ch, 1, g_raw);
+    fwrite(&tick, sizeof tick, 1, g_raw); fwrite(&length, sizeof length, 1, g_raw);
+    if (length) fwrite(bytes, 1, length, g_raw);
+}
 
-struct Event { uint8_t dir = 0; uint64_t sid = 0; int32_t ch = 0; uint32_t orig = 0, stored = 0; std::vector<uint8_t> buf; };
+struct Event { uint8_t dir = 0; uint64_t seq = 0, sid = 0; int32_t ch = 0; uint32_t orig = 0, stored = 0; std::vector<uint8_t> buf; };
 bool read_event(FILE* f, Event& e) {
-    uint64_t seq, tms; int32_t flags;
+    uint64_t tms; int32_t flags;
     if (fread(&e.dir, 1, 1, f) != 1) return false;
-    if (fread(&seq, 8, 1, f) != 1 || fread(&tms, 8, 1, f) != 1 || fread(&e.sid, 8, 1, f) != 1 || fread(&e.ch, 4, 1, f) != 1 ||
+    if (fread(&e.seq, 8, 1, f) != 1 || fread(&tms, 8, 1, f) != 1 || fread(&e.sid, 8, 1, f) != 1 || fread(&e.ch, 4, 1, f) != 1 ||
         fread(&flags, 4, 1, f) != 1 || fread(&e.orig, 4, 1, f) != 1 || fread(&e.stored, 4, 1, f) != 1) return false;
     e.buf.resize(e.stored);
     if (e.stored && fread(e.buf.data(), 1, e.stored, f) != e.stored) return false;
@@ -137,18 +144,51 @@ bool set_all_kinds(pluginhost::Host& host, bool enabled) {
     return host.apply_config_values(slot, values, SWPLUGIN_CFG_SET);
 }
 
+struct DynamicPlugin {
+    HMODULE module = nullptr;
+    ~DynamicPlugin() { if (module) FreeLibrary(module); }
+};
+std::string plugin_text(const SwText& value) {
+    return value.data && value.bytes ? std::string(value.data, value.bytes) : std::string();
+}
+bool load_fake_missile(pluginhost::Host& host, const char* path, DynamicPlugin& loaded) {
+    loaded.module = LoadLibraryA(path); if (!loaded.module) return false;
+    auto describe = reinterpret_cast<SwPluginDescribe>(GetProcAddress(loaded.module, "swplugin_describe"));
+    auto init = reinterpret_cast<SwPluginInit>(GetProcAddress(loaded.module, "swplugin_init"));
+    if (!describe || !init) return false;
+    SwPluginInfo info{}; info.size = sizeof info;
+    if (describe(&info) != SWPLUGIN_OK || info.size < sizeof info) return false;
+    pluginhost::Metadata meta; meta.id = plugin_text(info.id); meta.name = plugin_text(info.name);
+    meta.version = { info.version.major, info.version.minor, info.version.patch };
+    meta.versionText = pluginhost::version_text(meta.version); meta.file = path;
+    meta.requiredMajor = info.required_major; meta.requiredMinor = info.required_minor;
+    meta.requiredCapabilities = info.required_capabilities;
+    for (uint32_t i = 0; i < info.dependency_count; ++i) {
+        const SwPluginDependency& input = info.dependencies[i];
+        pluginhost::Dependency dep; dep.id = plugin_text(input.id);
+        dep.minimum = { input.minimum_version.major, input.minimum_version.minor, input.minimum_version.patch };
+        dep.optional = (input.flags & SWPLUGIN_DEP_OPTIONAL) != 0;
+        if (dep.id == "webmap") { dep.resolved = true; dep.actualVersion = "1.1.0"; }
+        meta.dependencies.push_back(std::move(dep));
+    }
+    return host.load(meta, init, L"build\\r1\\plugin_test_config_missing\\fakemissile.ini") == SWPLUGIN_OK;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T] [--stop-at T] [--badquat] [--other0] [--dump FILE]\n"); return 1; }
+    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T] [--stop-at T] [--badquat] [--other0] [--dump FILE] [--raw FILE] [--fake-missile DLL]\n"); return 1; }
     uint32_t stopAt = 0; bool stopSeen = false; uint32_t stopTick = 0; uint64_t afterStop = 0; bool badquat = false; uint64_t emptyActive = 0;
     uint32_t K = 12345; bool fl1 = false, corrupt = false; uint32_t offAt = 0; bool other0 = false; bool offSeen = false; uint32_t offTick = 0; uint64_t afterOff = 0;
+    const char* fakeMissilePath = nullptr;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--fl1")) fl1 = true;
         else if (!strcmp(argv[i], "--corrupt")) corrupt = true;
         else if (!strcmp(argv[i], "--K") && i + 1 < argc) { K = (uint32_t)strtoul(argv[++i], nullptr, 10); }
         else if (!strcmp(argv[i], "--other0")) other0 = true;
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) { g_dump = fopen(argv[++i], "w"); if (!g_dump) { printf("cannot write dump\n"); return 1; } }
+        else if (!strcmp(argv[i], "--raw") && i + 1 < argc) { g_raw = fopen(argv[++i], "wb"); if (!g_raw) { printf("cannot write raw output\n"); return 1; } }
+        else if (!strcmp(argv[i], "--fake-missile") && i + 1 < argc) fakeMissilePath = argv[++i];
         else if (!strcmp(argv[i], "--badquat")) badquat = true;
         else if (!strcmp(argv[i], "--stop-at") && i + 1 < argc) { stopAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }
         else if (!strcmp(argv[i], "--off-at") && i + 1 < argc) { offAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }
@@ -257,13 +297,19 @@ int main(int argc, char** argv) {
 
     // ---- shared host + WebMap plugin ----
     relay18::Params p = base_params();
+    DynamicPlugin fakeModule;
     relay18::State r;
     pluginhost::Host host(r);
-    pluginhost::Metadata meta; meta.id = "webmap"; meta.name = "WebMap"; meta.versionText = "1.0.0";
-    meta.version = { 1, 0, 0 }; meta.file = "webmap.dll"; meta.requiredMajor = SWPLUGIN_ABI_MAJOR;
-    meta.requiredMinor = SWPLUGIN_ABI_MINOR; meta.requiredCapabilities = SWPLUGIN_CAP_EXTERNAL;
+    pluginhost::Metadata meta; meta.id = "webmap"; meta.name = "WebMap"; meta.versionText = "1.1.0";
+    meta.version = { 1, 1, 0 }; meta.file = "webmap.dll"; meta.requiredMajor = SWPLUGIN_ABI_MAJOR;
+    meta.requiredMinor = 0; meta.requiredCapabilities = SWPLUGIN_CAP_EXTERNAL;
     if (host.load(meta, swplugin_init, L"build\\r1\\plugin_test_config_missing\\webmap.ini") != SWPLUGIN_OK) {
         printf("could not initialize the WebMap plugin\n"); return 2;
+    }
+    bool fakeMissileLoaded = false;
+    if (fakeMissilePath) {
+        fakeMissileLoaded = load_fake_missile(host, fakeMissilePath, fakeModule);
+        if (!fakeMissileLoaded) { printf("could not initialize FakeMissile from %s\n", fakeMissilePath); return 2; }
     }
     if (offAt) {
         if (!set_all_kinds(host, true)) { printf("could not enable test vehicle kinds\n"); return 2; }
@@ -281,6 +327,10 @@ int main(int argc, char** argv) {
         }
         host.set_world_tick(b.arrival);
         std::string reply = host.ipc(line.c_str());
+        if (fakeMissileLoaded) {
+            SwWorldTick event{}; event.size = sizeof event; event.tick = b.arrival; event.generation = 1; event.known = 1;
+            host.dispatch_tick(event);
+        }
         bool ok = boolean(reply, "ok");
         int n = ok ? (int)number(reply, "records", 0) : -1;
         int fed = ok ? (int)number(reply, "fed", 0) : 0;
@@ -329,11 +379,21 @@ int main(int argc, char** argv) {
             if (kind == 1) {
                 rec::Walk18 w = rec::walk18(buf + 8, (int)stored - 8, es.data(), relay18::kMaxFrameEnt);
                 if (!w.full || w.entries > relay18::kMaxFrameEnt) continue;
+                appearance::set_world(r.appearances, ftick, true, 1);
+                appearance::expire(r.appearances, ftick, 1);
+                appearance::observe_templates(r.appearances, e.sid, ftick, buf + 8, (int)stored - 8, es.data(), w.entries);
                 far2++;
                 for (int i = 0; i < w.entries; i++)                // the native X before any rewrite
                     if (relay18::usable_sample(es[i])) natOrig[Key(e.sid, es[i].vehicleId)] = es[i].gap;
                 notify_native(host, e.sid, ftick, buf + 8, (int)stored - 8, es.data(), w.entries);
                 uint32_t nc = 0; uint8_t* c = relay18::on_ch2(r, p, e.sid, buf, stored, es.data(), w.entries, nc);
+                {
+                    const uint8_t* base = c ? c : buf; const uint32_t baseBytes = c ? nc : stored;
+                    uint32_t appearanceBytes = baseBytes; appearance::Transaction tx{};
+                    uint8_t* edited = appearance::prepare_ch2(r.appearances, e.sid, ftick, base, baseBytes, 5, e.seq, tx, appearanceBytes);
+                    if (edited) { if (c) free(c); c = edited; nc = appearanceBytes; }
+                    appearance::commit(r.appearances, tx, true);
+                }
                 if (c) {
                     rewriteEdited++;
                     std::vector<rec::Entry18> ed(relay18::kMaxFrameEnt);
@@ -348,16 +408,29 @@ int main(int argc, char** argv) {
                     }
                     if (!good) rewriteBad++;
                     if (g_dump) fprintf(g_dump, "R %llu %u %u %016llx\n", (unsigned long long)e.sid, ftick, nc, (unsigned long long)fnv64(c, nc));
+                    write_raw(e.seq, e.sid, e.ch, ftick, c, nc);
                     free(c);
-                }
+                } else write_raw(e.seq, e.sid, e.ch, ftick, buf, stored);
                 continue;
             }
             // kind 2: type-8 frame of a far peer
             relay18::on_type8(r, e.sid, buf + 8, (int)stored - 8);   // removals (0x2C / 0x38), as the DLL does
-            if (!p.enabled) continue;
+            if (!p.enabled) { write_raw(e.seq, e.sid, e.ch, ftick, buf, stored); continue; }
             uint32_t tick = ftick;
             std::vector<relay18::Added> log; uint32_t nc = 0;
             uint8_t* c = relay18::apply_type8(r, p, e.sid, tick, buf, stored, nc, &log);
+            appearance::set_world(r.appearances, tick, true, 1);
+            appearance::expire(r.appearances, tick, 1);
+            {
+                const uint32_t relayBytes = c && nc > stored ? nc - stored : 0;
+                const uint32_t maxAppendBytes = relayBytes >= relay18::kMaxAppendBytes ? 0 : relay18::kMaxAppendBytes - relayBytes;
+                uint32_t appearanceBytes = c ? nc : stored; appearance::Transaction tx{};
+                uint8_t* edited = appearance::prepare_type8(r.appearances, e.sid, tick, c ? c : buf,
+                    c ? nc : stored, c ? (int)stored : -1, 5, maxAppendBytes,
+                    relay18::append_budget_available(r, p, e.sid, tick), p.budgetWindow, e.seq, tx, appearanceBytes);
+                if (edited) { if (c) free(c); c = edited; nc = appearanceBytes; }
+                appearance::commit(r.appearances, tx, true);
+            }
             // no run stays on with an empty history once something is due (the native X would stay rewritten to gap)
             for (auto& [vid, pr] : r.peers[e.sid].pairs) {
                 if (!pr.active || pr.stopPending || !pr.hasNat) continue;
@@ -366,9 +439,10 @@ int main(int argc, char** argv) {
                 auto sit = r.srcs.find(vid);
                 if (sit == r.srcs.end() || sit->second.hist.n == 0) emptyActive++;
             }
-            if (!c) continue;
+            if (!c) { write_raw(e.seq, e.sid, e.ch, tick, buf, stored); continue; }
             t8Edited++;
             if (g_dump) fprintf(g_dump, "A %llu %u %u %016llx\n", (unsigned long long)e.sid, tick, nc, (unsigned long long)fnv64(c, nc));
+            write_raw(e.seq, e.sid, e.ch, tick, c, nc);
             bool prefOk = nc > stored && rec::U32(c, (int)nc, 0) == 0 && rec::U32(c, (int)nc, 4) == nc - 8 &&
                           rec::U32(c, (int)nc, 8) == rec::U32(buf, (int)stored, 8) + 1 &&
                           memcmp(c + 12, buf + 12, stored - 12) == 0;
@@ -524,7 +598,10 @@ int main(int argc, char** argv) {
             if (!r.cnt.extDropped) fail("no addon history dropped after every vehicle kind was switched off");
         }
     }
+    if (fakeMissileLoaded && !r.appearances.rules.empty()) fail("FakeMissile without fake order registered an appearance rule");
+    host.shutdown_all();
     if (g_dump) fclose(g_dump);
+    if (g_raw) fclose(g_raw);
     if (g_fail) { printf("RESULT: FAIL (%d checks)\n", g_fail); return 2; }
     printf(corrupt ? "RESULT: ok (negative control: the corrupt addon is refused)\n" : "RESULT: ok\n");
     return 0;

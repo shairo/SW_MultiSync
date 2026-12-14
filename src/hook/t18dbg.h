@@ -165,7 +165,7 @@ static void t18_build_msg(uint32_t tick, const std::vector<uint8_t>& ent, std::v
 static uint8_t* t18_append_msg_n(const uint8_t* orig, uint32_t cub, const std::vector<uint8_t>& msg, int n, uint32_t& outcub) {
     if (cub < 12 || rec::U32(orig, (int)cub, 0) != 0 || rec::U32(orig, (int)cub, 4) != cub - 8) return nullptr;
     uint32_t count = rec::U32(orig, (int)cub, 8);
-    if (count < 1 || count > 16 || n < 1) return nullptr;
+    if (count < 1 || count >= 16 || n < 1) return nullptr;
     std::vector<uint8_t> chk(4 + msg.size()); uint32_t one = 1;
     memcpy(chk.data(), &one, 4); memcpy(chk.data() + 4, msg.data(), msg.size());
     rec::Walk18 w = rec::walk18(chk.data(), (int)chk.size());

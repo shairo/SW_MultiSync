@@ -53,6 +53,7 @@ struct Interface {
 };
 struct Slot {
     ApiContext ctx{};
+    SwHostApi hostApi{};
     SwPluginApi api{};
     Metadata meta;
     uint32_t owner = 0, generation = 1;
@@ -111,7 +112,7 @@ struct Host {
     explicit Host(relay18::State& r, void (*logfn)(uint32_t, const char*) = nullptr) : relay(r), logger(logfn) {
         world.size = sizeof world;
         api.size = sizeof api; api.abi_major = SWPLUGIN_ABI_MAJOR; api.abi_minor = SWPLUGIN_ABI_MINOR;
-        api.capabilities = SWPLUGIN_CAP_EXTERNAL; api.host_context = this;
+        api.capabilities = SWPLUGIN_CAP_EXTERNAL | SWPLUGIN_CAP_APPEARANCE; api.host_context = this;
         api.register_command = register_command; api.register_config = register_config;
         api.register_status_row = register_status_row; api.get_world_tick = get_world_tick;
         api.get_vehicle = get_vehicle; api.get_external_counters = get_external_counters;
@@ -125,18 +126,22 @@ struct Host {
 
     void set_world_tick(uint32_t tick, bool known = true, uint64_t generation = 1) {
         world.known = known ? 1u : 0u; world.tick = known ? tick : 0; world.generation = generation;
+        appearance::set_world(relay.appearances, tick, known, generation);
     }
 
     SwResult load(const Metadata& meta, SwPluginInit init, const std::wstring& configPath) {
         if (!init || slots.size() >= SWPLUGIN_MAX_PLUGINS || nextOwner > SWPLUGIN_MAX_PLUGINS) return SWPLUGIN_E_LIMIT;
+        const uint64_t available = SWPLUGIN_CAP_EXTERNAL |
+            (meta.requiredMinor >= 1 ? SWPLUGIN_CAP_APPEARANCE : 0);
         if (meta.requiredMajor != SWPLUGIN_ABI_MAJOR || meta.requiredMinor > SWPLUGIN_ABI_MINOR ||
-            (meta.requiredCapabilities & ~api.capabilities) != 0) return SWPLUGIN_E_ABI;
+            (meta.requiredCapabilities & ~available) != 0) return SWPLUGIN_E_ABI;
         std::unique_ptr<Slot> ptr(new Slot()); Slot& s = *ptr;
         s.meta = meta; s.dependencies = meta.dependencies; s.owner = nextOwner; s.ctx = { this, &s };
+        s.hostApi = api; s.hostApi.host_context = this; s.hostApi.capabilities = available;
         s.api.size = sizeof s.api;
         Execution previous = current; current = { this, &s, Phase::init };
         SwResult rc = SWPLUGIN_E_INTERNAL;
-        try { rc = init(&api, &s.api); } catch (...) { rc = SWPLUGIN_E_INTERNAL; }
+        try { rc = init(&s.hostApi, &s.api); } catch (...) { rc = SWPLUGIN_E_INTERNAL; }
         current = previous;
         if (rc != SWPLUGIN_OK) return rc;
         s.initialized = true;
@@ -286,15 +291,21 @@ struct Host {
         return SWPLUGIN_OK;
     }
     SwResult dispatch_removed(const SwVehicleRemoved& event) {
+        if (event.scope == SWPLUGIN_REMOVE_WORLD) appearance::remove_world_vehicle(relay.appearances, event.vehicle_id);
+        else appearance::remove_peer_vehicle(relay.appearances, event.peer_id, event.vehicle_id);
         dispatch([&](Slot& s) { if (s.api.on_vehicle_removed) invoke(s, Phase::game, [&] { s.api.on_vehicle_removed(s.api.plugin_context, &event); }); });
         return SWPLUGIN_OK;
     }
     SwResult dispatch_reset(const SwWorldReset& event) {
+        appearance::reset_world(relay.appearances, event.generation);
+        world = SwWorldTick{}; world.size = sizeof world; world.generation = event.generation;
         dispatch([&](Slot& s) { if (s.api.on_world_reset) invoke(s, Phase::game, [&] { s.api.on_world_reset(s.api.plugin_context, &event); }); });
         return SWPLUGIN_OK;
     }
     SwResult dispatch_tick(const SwWorldTick& event) {
         world = event;
+        appearance::set_world(relay.appearances, event.tick, event.known != 0, event.generation);
+        if (event.known) appearance::expire(relay.appearances, event.tick, event.generation);
         dispatch([&](Slot& s) { if (s.api.on_tick) invoke(s, Phase::game, [&] { s.api.on_tick(s.api.plugin_context, &event); }); });
         return SWPLUGIN_OK;
     }
@@ -369,7 +380,8 @@ struct Host {
         for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
             Slot& s = **it;
             if (s.initialized && !s.shutdownCalled) {
-                relay18::drop_all_external(relay, s.owner); s.active = false; call_shutdown(s);
+                relay18::drop_all_external(relay, s.owner); appearance::drop_owner(relay.appearances, s.owner);
+                s.active = false; call_shutdown(s);
             }
         }
         commands.clear(); configs.clear(); interfaceOwners.clear();
@@ -464,7 +476,7 @@ private:
             else { s.reasonCode = "dependency_failed"; s.error = "a required provider was disabled"; }
             for (const std::string& c : s.commands) commands.erase(c);
             for (auto it = configs.begin(); it != configs.end();) { if (it->second.first == &s) it = configs.erase(it); else ++it; }
-            relay18::drop_all_external(relay, s.owner);
+            relay18::drop_all_external(relay, s.owner); appearance::drop_owner(relay.appearances, s.owner);
         }
         if (logger) logger(SWPLUGIN_LOG_ERROR, ("PLUGIN " + failed.meta.id + " callback failed; dependent plugins disabled").c_str());
     }
@@ -643,9 +655,15 @@ private:
         if (!c->host->allowed_drop()) return SWPLUGIN_E_PHASE;
         relay18::drop_all_external(c->host->relay, c->slot->owner); return SWPLUGIN_OK;
     }
-    static SwResult SWPLUGIN_CALL set_appearance(void* p, const SwAppearance*) {
+    static SwResult SWPLUGIN_CALL set_appearance(void* p, const SwAppearance* value) {
         SwResult rc; ApiContext* c = context(p, Phase::none, rc); if (!c) return rc;
-        return c->host->allowed_external_change() ? SWPLUGIN_E_UNSUPPORTED : SWPLUGIN_E_PHASE;
+        if (c->slot->meta.requiredMinor == 0)
+            return c->host->allowed_external_change() ? SWPLUGIN_E_UNSUPPORTED : SWPLUGIN_E_PHASE;
+        if (current.phase != Phase::game && current.phase != Phase::ipc && current.phase != Phase::config)
+            return SWPLUGIN_E_PHASE;
+        if (current.phase == Phase::config && (!value || value->mode != SWPLUGIN_VIEW_CLEAR)) return SWPLUGIN_E_PHASE;
+        return appearance::set_rule(c->host->relay.appearances, c->slot->owner, c->slot->meta.id,
+                                    value, current.phase == Phase::config);
     }
     static SwResult SWPLUGIN_CALL put_body_pose(void* p, const SwBodyPose*) {
         SwResult rc; ApiContext* c = context(p, Phase::none, rc); if (!c) return rc;
