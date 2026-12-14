@@ -290,6 +290,8 @@ static void render_chips() {
     row_sel(1, !live ? -1 : g_capturing ? 1 : 0);
 }
 
+static bool g_modFilling = false;                                 // render_mod_tab is setting the check boxes
+
 static void render_mod_tab() {
     std::string keep; int old = (int)SendMessageW(H(ID_MOD_SELECT), CB_GETCURSEL, 0, 0);
     if (old >= 0 && old < (int)g_modIds.size()) keep = g_modIds[old];
@@ -332,7 +334,15 @@ static void render_mod_tab() {
         char v[64]; snprintf(v, sizeof v, "%g", val);
         rows.push_back({ W(key), W(v), W(typeText), W(label) });
     });
-    lv_fill(H(ID_MOD_LV), rows);
+    HWND lv = H(ID_MOD_LV);
+    g_modFilling = true;                                          // check boxes set here are not user clicks
+    lv_fill(lv, rows);
+    for (int r = 0; r < (int)rows.size(); ++r) {
+        UINT want = rows[r][2] == L"bool" ? INDEXTOSTATEIMAGEMASK(rows[r][1] != L"0" ? 2 : 1) : INDEXTOSTATEIMAGEMASK(0);
+        if ((ListView_GetItemState(lv, r, LVIS_STATEIMAGEMASK) & LVIS_STATEIMAGEMASK) != want)
+            ListView_SetItemState(lv, r, want, LVIS_STATEIMAGEMASK);
+    }
+    g_modFilling = false;
 }
 
 static void render_status() {
@@ -589,9 +599,11 @@ static void build_ui() {
     mk(L"STATIC", L"ロード済み MOD の設定と診断を表示します。設定変更は即時反映され、保存すると swhook.ini の [mod.<id>] に記録されます。", 0, X, Y, WID, 24, ID_MOD_NOTE, kModTab);
     mk(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, X, Y + 30, 360, 180, ID_MOD_SELECT, kModTab);
     mk(L"STATIC", L"", 0, X + 380, Y + 32, WID - 380, 20, ID_MOD_STATE, kModTab);
-    mk(L"STATIC", L"", 0, X, Y + 62, WID, 42, ID_MOD_ROWS, kModTab);
-    HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 112, WID, 300, ID_MOD_LV, kModTab, WS_EX_CLIENTEDGE);
+    mk(L"STATIC", L"", 0, X, Y + 62, WID, 124, ID_MOD_ROWS, kModTab);   // diagnostic rows: room for 7 lines
+    HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 192, WID, 220, ID_MOD_LV, kModTab, WS_EX_CLIENTEDGE);
     lv_cols(ml, { {L"設定キー", 220}, {L"値", 100}, {L"型", 80}, {L"説明", 440} });
+    // bool settings get a check box (click = config.set); the others keep the edit box below
+    ListView_SetExtendedListViewStyle(ml, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES);
     mk(L"STATIC", L"（設定を選択）", 0, X, Y + 424, 220, 22, ID_MOD_NAME, kModTab);
     mk(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, X + 228, Y + 421, 150, 24, ID_MOD_EDIT, kModTab, WS_EX_CLIENTEDGE);
     mk(L"BUTTON", L"適用", WS_TABSTOP | BS_PUSHBUTTON, X + 388, Y + 420, 80, 26, ID_MOD_APPLY, kModTab);
@@ -703,6 +715,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 lv_get(n->hwndFrom, i, 0, name, 64); lv_get(n->hwndFrom, i, 1, val, 64); lv_get(n->hwndFrom, i, 2, def, 64); lv_get(n->hwndFrom, i, 3, help, 512);
                 SetWindowTextW(H(ID_CFG_NAME), name); SetWindowTextW(H(ID_CFG_EDIT), val);
                 SetWindowTextW(H(ID_CFG_HELP), (std::wstring(help) + L"（初期値 " + def + L"）").c_str());
+            }
+        }
+        if (n->idFrom == ID_MOD_LV && n->code == LVN_ITEMCHANGED && !g_modFilling) {   // a bool's check box clicked
+            const NMLISTVIEW* lvn = reinterpret_cast<const NMLISTVIEW*>(lp);
+            UINT was = lvn->uOldState & LVIS_STATEIMAGEMASK, now = lvn->uNewState & LVIS_STATEIMAGEMASK;
+            if ((lvn->uChanged & LVIF_STATE) && lvn->iItem >= 0 && was && now && was != now) {
+                wchar_t key[128], type[64];
+                lv_get(n->hwndFrom, lvn->iItem, 0, key, 128); lv_get(n->hwndFrom, lvn->iItem, 2, type, 64);
+                if (!wcscmp(type, L"bool")) {
+                    char k8[256]; WideCharToMultiByte(CP_UTF8, 0, key, -1, k8, sizeof k8, nullptr, nullptr);
+                    cfg_set(k8, now == INDEXTOSTATEIMAGEMASK(2) ? 1 : 0); poll();
+                }
             }
         }
         if (n->idFrom == ID_MOD_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) {
