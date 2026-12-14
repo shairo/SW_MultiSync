@@ -1,0 +1,216 @@
+@echo off
+setlocal EnableExtensions
+rem Build isolated plug-in DLL loading and per-plug-in configuration tests.
+rem Run from the repository root: tools\rectest\plugin_dllload.bat [new-output-directory]
+set ROOT=%CD%
+set OUT=%~1
+if "%OUT%"=="" set OUT=build\plugin_dllload
+for %%I in ("%OUT%") do set OUT=%%~fI
+if exist "%OUT%" (echo Output directory already exists: "%OUT%" & exit /b 2)
+mkdir "%OUT%"
+mkdir "%OUT%\obj"
+mkdir "%OUT%\cases"
+mkdir "%OUT%\tmp"
+if errorlevel 1 exit /b 2
+set TMP=%OUT%\tmp
+set TEMP=%OUT%\tmp
+set VS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools
+if not exist "%VS%\VC\Auxiliary\Build\vcvars64.bat" set VS=C:\Program Files\Microsoft Visual Studio\2022\Community
+call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+if errorlevel 1 (echo vcvars64 failed & exit /b 1)
+set CL_OPT=/nologo /std:c++17 /O2 /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS
+set FAIL=0
+
+echo === isolated hook DLL ===
+cl %CL_OPT% /c /Fo:"%OUT%\obj\dllmain.obj" "%ROOT%\src\hook\dllmain.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\swhook.dll" /IMPLIB:"%OUT%\obj\swhook.lib" "%OUT%\obj\dllmain.obj" kernel32.lib user32.lib ws2_32.lib || exit /b 1
+
+echo === WebMap DLL ===
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /c /Fo:"%OUT%\obj\webmap.obj" "%ROOT%\plugins\webmap\webmap.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\webmap.dll" /IMPLIB:"%OUT%\obj\webmap.lib" "%OUT%\obj\webmap.obj" kernel32.lib || exit /b 1
+
+echo === test plug-in DLLs ===
+call :fixture provider 1 || exit /b 1
+call :fixture dependent 2 || exit /b 1
+call :fixture independent 3 || exit /b 1
+call :fixture initfail 4 || exit /b 1
+call :fixture badabi 5 || exit /b 1
+call :fixture low_provider 6 || exit /b 1
+call :fixture lowdep 7 || exit /b 1
+call :fixture missingdep 8 || exit /b 1
+call :fixture selfcycle 9 || exit /b 1
+call :fixture cycle_a 10 || exit /b 1
+call :fixture cycle_b 11 || exit /b 1
+call :fixture cycle_tail 12 || exit /b 1
+call :fixture optional_a 13 || exit /b 1
+call :fixture optional_b 14 || exit /b 1
+call :fixture optional_missing 15 || exit /b 1
+call :fixture duplicate_a 16 || exit /b 1
+call :fixture duplicate_b 17 || exit /b 1
+call :fixture dependent_initfail 18 || exit /b 1
+call :fixture configtest 21 || exit /b 1
+call :fixture sibling 22 || exit /b 1
+call :fixture no_describe 3 /DTEST_MISSING_DESCRIBE || exit /b 1
+call :fixture no_init 3 /DTEST_MISSING_INIT || exit /b 1
+
+echo === real DLL test harness ===
+cl %CL_OPT% /c /Fo:"%OUT%\obj\test_plugin_dllload.obj" "%ROOT%\tools\rectest\test_plugin_dllload.cpp" || exit /b 1
+link /NOLOGO /OUT:"%OUT%\test_plugin_dllload.exe" "%OUT%\obj\test_plugin_dllload.obj" ws2_32.lib || exit /b 1
+
+call :case_order || set /a FAIL+=1
+call :case_missing || set /a FAIL+=1
+call :case_version || set /a FAIL+=1
+call :case_initfail || set /a FAIL+=1
+call :case_abi || set /a FAIL+=1
+call :case_exports || set /a FAIL+=1
+call :case_duplicate || set /a FAIL+=1
+call :case_selfcycle || set /a FAIL+=1
+call :case_cycles || set /a FAIL+=1
+call :case_optional || set /a FAIL+=1
+call :case_disabled || set /a FAIL+=1
+call :case_empty || set /a FAIL+=1
+call :case_reload || set /a FAIL+=1
+call :case_legacy || set /a FAIL+=1
+call :case_config || set /a FAIL+=1
+echo === plugin_dllload: %FAIL% case(s) failed ===
+exit /b %FAIL%
+
+:fixture
+set NAME=%1
+set KIND=%2
+set EXTRA=%3
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DTEST_PLUGIN_KIND=%KIND% %EXTRA% /c /Fo:"%OUT%\obj\%NAME%.obj" "%ROOT%\tools\rectest\test_badplugin.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\%NAME%.dll" /IMPLIB:"%OUT%\obj\%NAME%.lib" "%OUT%\obj\%NAME%.obj" kernel32.lib || exit /b 1
+exit /b 0
+
+:begin
+set CASE=%1
+set PORT=%2
+set ENABLED=%3
+set D=%OUT%\cases\%CASE%
+mkdir "%D%\plugins"
+copy /y "%OUT%\swhook.dll" "%D%\swhook.dll" >nul
+>"%D%\swhook.ini" echo ipcPort=%PORT%
+>>"%D%\swhook.ini" echo pluginsEnabled=%ENABLED%
+>>"%D%\swhook.ini" echo capture=0
+>>"%D%\swhook.ini" echo log=0
+exit /b 0
+
+:run
+set CASE=%1
+set PORT=%2
+set D=%OUT%\cases\%CASE%
+echo --- %CASE%
+pushd "%D%"
+"%OUT%\test_plugin_dllload.exe" "%D%\swhook.dll" %PORT% %CASE% "%D%\swhook.ini"
+set RC=%ERRORLEVEL%
+popd
+exit /b %RC%
+
+:case_order
+call :begin order 28401 1
+copy /y "%OUT%\obj\dependent.dll" "%D%\plugins\00_dependent.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\50_independent.dll" >nul
+copy /y "%OUT%\obj\provider.dll" "%D%\plugins\99_provider.dll" >nul
+call :run order 28401
+exit /b %ERRORLEVEL%
+
+:case_missing
+call :begin missing 28402 1
+copy /y "%OUT%\obj\missingdep.dll" "%D%\plugins\missingdep.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\independent.dll" >nul
+call :run missing 28402
+exit /b %ERRORLEVEL%
+
+:case_version
+call :begin version 28403 1
+copy /y "%OUT%\obj\low_provider.dll" "%D%\plugins\provider.dll" >nul
+copy /y "%OUT%\obj\lowdep.dll" "%D%\plugins\lowdep.dll" >nul
+call :run version 28403
+exit /b %ERRORLEVEL%
+
+:case_initfail
+call :begin initfail 28404 1
+copy /y "%OUT%\obj\initfail.dll" "%D%\plugins\initfail.dll" >nul
+copy /y "%OUT%\obj\dependent_initfail.dll" "%D%\plugins\dependent_initfail.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\independent.dll" >nul
+call :run initfail 28404
+exit /b %ERRORLEVEL%
+
+:case_abi
+call :begin abi 28405 1
+copy /y "%OUT%\obj\badabi.dll" "%D%\plugins\badabi.dll" >nul
+call :run abi 28405
+exit /b %ERRORLEVEL%
+
+:case_exports
+call :begin exports 28406 1
+copy /y "%OUT%\obj\no_describe.dll" "%D%\plugins\00_no_describe.dll" >nul
+copy /y "%OUT%\obj\no_init.dll" "%D%\plugins\01_no_init.dll" >nul
+call :run exports 28406
+exit /b %ERRORLEVEL%
+
+:case_duplicate
+call :begin duplicate 28407 1
+copy /y "%OUT%\obj\duplicate_a.dll" "%D%\plugins\00_duplicate_a.dll" >nul
+copy /y "%OUT%\obj\duplicate_b.dll" "%D%\plugins\99_duplicate_b.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\independent.dll" >nul
+call :run duplicate 28407
+exit /b %ERRORLEVEL%
+
+:case_selfcycle
+call :begin selfcycle 28408 1
+copy /y "%OUT%\obj\selfcycle.dll" "%D%\plugins\selfcycle.dll" >nul
+call :run selfcycle 28408
+exit /b %ERRORLEVEL%
+
+:case_cycles
+call :begin cycles 28409 1
+copy /y "%OUT%\obj\cycle_a.dll" "%D%\plugins\cycle_a.dll" >nul
+copy /y "%OUT%\obj\cycle_b.dll" "%D%\plugins\cycle_b.dll" >nul
+copy /y "%OUT%\obj\cycle_tail.dll" "%D%\plugins\cycle_tail.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\independent.dll" >nul
+call :run cycles 28409
+exit /b %ERRORLEVEL%
+
+:case_optional
+call :begin optional 28410 1
+copy /y "%OUT%\obj\optional_a.dll" "%D%\plugins\optional_a.dll" >nul
+copy /y "%OUT%\obj\optional_b.dll" "%D%\plugins\optional_b.dll" >nul
+copy /y "%OUT%\obj\optional_missing.dll" "%D%\plugins\optional_missing.dll" >nul
+call :run optional 28410
+exit /b %ERRORLEVEL%
+
+:case_disabled
+call :begin disabled 28411 0
+copy /y "%OUT%\obj\provider.dll" "%D%\plugins\provider.dll" >nul
+call :run disabled 28411
+exit /b %ERRORLEVEL%
+
+:case_empty
+call :begin empty 28412 1
+call :run empty 28412
+exit /b %ERRORLEVEL%
+
+:case_reload
+call :begin reload 28413 1
+copy /y "%OUT%\obj\dependent.dll" "%D%\plugins\00_dependent.dll" >nul
+copy /y "%OUT%\obj\provider.dll" "%D%\plugins\99_provider.dll" >nul
+call :run reload 28413
+exit /b %ERRORLEVEL%
+
+:case_legacy
+call :begin legacy 28414 1
+copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
+>>"%D%\swhook.ini" echo addonTank=1
+>>"%D%\swhook.ini" echo [mod.webmap]
+>>"%D%\swhook.ini" echo addonTank=1
+call :run legacy 28414
+exit /b %ERRORLEVEL%
+
+:case_config
+call :begin config 28415 1
+copy /y "%OUT%\obj\configtest.dll" "%D%\plugins\configtest.dll" >nul
+copy /y "%OUT%\obj\sibling.dll" "%D%\plugins\sibling.dll" >nul
+call :run config 28415
+exit /b %ERRORLEVEL%

@@ -19,13 +19,13 @@ cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS ^
    /link kernel32.lib user32.lib ws2_32.lib
 if errorlevel 1 exit /b 1
 
-echo === mods\webmap.dll ===
-if not exist "%OUT%\mods" mkdir "%OUT%\mods"
-if not exist "%OUT%\modobj" mkdir "%OUT%\modobj"
-cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWMOD_BUILD_DLL ^
-   /Fe:"%OUT%\mods\webmap.dll" /Fo:"%OUT%\modobj\\" ^
-   "%ROOT%mods\webmap\webmap.cpp" ^
-   /link /IMPLIB:"%OUT%\modobj\webmap.lib" kernel32.lib
+echo === plugins\webmap.dll ===
+if not exist "%OUT%\plugins" mkdir "%OUT%\plugins"
+if not exist "%OUT%\pluginobj" mkdir "%OUT%\pluginobj"
+cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWPLUGIN_BUILD_DLL ^
+   /Fe:"%OUT%\plugins\webmap.dll" /Fo:"%OUT%\pluginobj\\" ^
+   "%ROOT%plugins\webmap\webmap.cpp" ^
+   /link /IMPLIB:"%OUT%\pluginobj\webmap.lib" kernel32.lib
 if errorlevel 1 exit /b 1
 
 echo === inject.exe ===
@@ -57,6 +57,6 @@ cl /nologo /std:c++17 /O2 /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS ^
 if errorlevel 1 exit /b 1
 
 copy /y "%OUT%\swhook.dll" "%OUT%\..\swhook.dll" >nul
-if not exist "%OUT%\..\mods" mkdir "%OUT%\..\mods"
-copy /y "%OUT%\mods\webmap.dll" "%OUT%\..\mods\webmap.dll" >nul
+if not exist "%OUT%\..\plugins" mkdir "%OUT%\..\plugins"
+copy /y "%OUT%\plugins\webmap.dll" "%OUT%\..\plugins\webmap.dll" >nul
 echo === done: %OUT% ===

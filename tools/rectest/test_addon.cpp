@@ -1,4 +1,4 @@
-// test_addon — the WebMap MOD running through the shared host during offline capture replay.
+// test_addon — WebMap 連携プラグインを共有ホストで動かすオフライン再生。
 //
 //   1. read the capture three times: count the usable (X in 1..720) msgType 18 entries sent per peer; collect the
 //      heavy-body poses of the NEAR peer (the one with the most entries at X <= 5); replay.
@@ -20,7 +20,7 @@
 //   --badquat  : every vehicle id divisible by 7 is sent with a zero quaternion (a failed read): refused, never fed
 // Every mode: no run may stay on with an empty history (it would rewrite the native X to gap with nothing between).
 //   --other0   : keep addonOther = 0 (the default): no kind list is sent, so every vehicle is Other and nothing may be fed
-//   --off-at T : addonPoses is switched off for batches arriving at world tick >= T: from then on no added entry may come
+//   --off-at T : the test turns every enabled vehicle kind off immediately before that batch is processed
 //                from a history that still holds addon poses (relay18 drop_addon), and some history must have been dropped
 //   --fl1     : every batch fl = 1 (no arrival estimate: K must come from the matching alone)
 //   --corrupt : the synthetic addon positions are moved 20 m in x: the feed is used once K is known (the old vpos rule),
@@ -41,10 +41,10 @@
 #include <set>
 #include <deque>
 #include <algorithm>
-#include "../../src/hook/modhost.h"
+#include "../../src/hook/pluginhost.h"
 #include "../../src/hook/relay18.h"
 
-extern "C" SwResult SWMOD_CALL swmod_init(const SwHostApi*, SwModApi*);
+extern "C" SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*, SwPluginApi*);
 
 namespace {
 
@@ -118,12 +118,23 @@ bool boolean(const std::string& line, const char* key) {
 std::string string_value(const std::string& line, const char* key) {
     std::string v; json::get_str(line.c_str(), key, v); return v;
 }
+std::string plugin_status_data(pluginhost::Host& host, const char* id) {
+    for (auto& p : host.slots) if (p->active && p->meta.id == id) return host.status(*p).data;
+    return "{}";
+}
 bool external_fed(const relay18::State& r, uint32_t vid, uint32_t tick) {
     auto it = r.srcs.find(vid); return it != r.srcs.end() && it->second.extTick != 0 && it->second.ext_fed(tick);
 }
-void notify_native(modhost::Host& host, uint64_t sid, uint32_t tick, const uint8_t* body,
+void notify_native(pluginhost::Host& host, uint64_t sid, uint32_t tick, const uint8_t* body,
                    int bodyBytes, const rec::Entry18* es, int n) {
     host.dispatch_game_poses(sid, tick, body, bodyBytes, es, n);
+}
+
+bool set_all_kinds(pluginhost::Host& host, bool enabled) {
+    if (host.slots.empty()) return false;
+    pluginhost::Slot& slot = *host.slots.front();
+    std::vector<double> values(slot.configs.size(), enabled ? 1.0 : 0.0);
+    return host.apply_config_values(slot, values, SWPLUGIN_CFG_SET);
 }
 
 } // namespace
@@ -244,20 +255,29 @@ int main(int argc, char** argv) {
         return s;
     };
 
-    // ---- shared host + WebMap MOD ----
+    // ---- shared host + WebMap plugin ----
     relay18::Params p = base_params();
     relay18::State r;
-    modhost::Host host(r);
-    if (host.load(swmod_init) != SWMOD_OK) { printf("could not initialize the WebMap MOD\n"); return 2; }
-    if (!other0 && host.set_config("webmap.addonOther", 1) != SWMOD_OK) { printf("could not set test default\n"); return 2; }
+    pluginhost::Host host(r);
+    pluginhost::Metadata meta; meta.id = "webmap"; meta.name = "WebMap"; meta.versionText = "1.0.0";
+    meta.version = { 1, 0, 0 }; meta.file = "webmap.dll"; meta.requiredMajor = SWPLUGIN_ABI_MAJOR;
+    meta.requiredMinor = SWPLUGIN_ABI_MINOR; meta.requiredCapabilities = SWPLUGIN_CAP_EXTERNAL;
+    if (host.load(meta, swplugin_init, L"build\\r1\\plugin_test_config_missing\\webmap.ini") != SWPLUGIN_OK) {
+        printf("could not initialize the WebMap plugin\n"); return 2;
+    }
+    if (offAt) {
+        if (!set_all_kinds(host, true)) { printf("could not enable test vehicle kinds\n"); return 2; }
+    } else if (!other0 && host.set_config("webmap.addonOther", 1) != SWPLUGIN_OK) {
+        printf("could not set test default\n"); return 2;
+    }
     uint64_t batchesOut = 0, recordsOut = 0, fedOut = 0, badOut = 0;
     bool knownSeen = false, trustSeen = false; uint32_t knownAt = 0, trustAt = 0; std::string knownSrc;
     bool refuseSeen = false; uint32_t refuseAt = 0; uint64_t afterRefuse = 0, beforeRefuse = 0;   // --corrupt
     auto deliver = [&](const Batch& b) {
         if (stopAt && b.arrival >= stopAt) { if (!stopSeen) { stopSeen = true; stopTick = b.arrival; } return; }   // the Bridge stopped
         std::string line = build_line(b);
-        if (offAt && b.arrival >= offAt && host.config_value("webmap.addonPoses", 1) != 0) {
-            host.set_config("webmap.addonPoses", 0); offSeen = true; offTick = b.arrival;
+        if (offAt && b.arrival >= offAt && !offSeen) {
+            offSeen = set_all_kinds(host, false); offTick = b.arrival;
         }
         host.set_world_tick(b.arrival);
         std::string reply = host.ipc(line.c_str());
@@ -267,7 +287,7 @@ int main(int argc, char** argv) {
         batchesOut++;
         if (n < 0) badOut++; else recordsOut += (uint64_t)n;
         fedOut += (uint64_t)fed;
-        std::string st = host.status_data("webmap");
+        std::string st = plugin_status_data(host, "webmap");
         bool kKnown = boolean(st, "offsetKnown"); int64_t kValue = (int64_t)number(st, "offset", 0);
         bool isTrusted = boolean(st, "trusted");
         if (kKnown && !knownSeen) { knownSeen = true; knownAt = b.arrival; knownSrc = string_value(st, "source"); }
@@ -386,7 +406,7 @@ int main(int argc, char** argv) {
                 }
                 lastAny[key] = tick;
                 auto sit = r.srcs.find(ad.vid);
-                if (offSeen && (int32_t)(tick - offTick) > 10 && sit != r.srcs.end() && sit->second.extTick != 0) afterOff++;
+                if (offSeen && (int32_t)(tick - offTick) > 0 && sit != r.srcs.end() && sit->second.extTick != 0) afterOff++;
                 if (stopSeen && (int32_t)(tick - stopTick) > relay18::kExtStaleTicks + 10 && sit != r.srcs.end() && sit->second.extTick != 0) afterStop++;
                 bool fed = sit != r.srcs.end() && sit->second.ext_fed(tick);
                 if (!fed || i >= (size_t)wm.entries) continue;
@@ -413,27 +433,27 @@ int main(int argc, char** argv) {
     flush(UINT32_MAX);
 
     // ---- report ----
-    std::string modStatus = host.status_data("webmap");
-    bool offsetKnown = boolean(modStatus, "offsetKnown"), trustedNow = boolean(modStatus, "trusted");
-    int64_t offset = (int64_t)number(modStatus, "offset", 0);
-    int quatOrder = (int)number(modStatus, "quatOrder", 0);
-    uint64_t badQuatCount = (uint64_t)number(modStatus, "badQuat", 0);
-    uint64_t matchOk = (uint64_t)number(modStatus, "matchOk", 0), matchBad = (uint64_t)number(modStatus, "matchBad", 0);
-    uint64_t matchBand = (uint64_t)number(modStatus, "matchBand", 0), fedCount = (uint64_t)number(modStatus, "fed", 0);
-    uint64_t kindSkipped = (uint64_t)number(modStatus, "kindSkipped", 0);
+    std::string pluginStatus = plugin_status_data(host, "webmap");
+    bool offsetKnown = boolean(pluginStatus, "offsetKnown"), trustedNow = boolean(pluginStatus, "trusted");
+    int64_t offset = (int64_t)number(pluginStatus, "offset", 0);
+    int quatOrder = (int)number(pluginStatus, "quatOrder", 0);
+    uint64_t badQuatCount = (uint64_t)number(pluginStatus, "badQuat", 0);
+    uint64_t matchOk = (uint64_t)number(pluginStatus, "matchOk", 0), matchBad = (uint64_t)number(pluginStatus, "matchBad", 0);
+    uint64_t matchBand = (uint64_t)number(pluginStatus, "matchBand", 0), fedCount = (uint64_t)number(pluginStatus, "fed", 0);
+    uint64_t kindSkipped = (uint64_t)number(pluginStatus, "kindSkipped", 0);
     uint64_t hits[4] = {};
-    { double tmp[4] = {}; int n = json::arr_nums(json::find_value(modStatus.c_str(), "quatHits"), tmp, 4); for (int i = 0; i < n; ++i) hits[i] = (uint64_t)tmp[i]; }
+    { double tmp[4] = {}; int n = json::arr_nums(json::find_value(pluginStatus.c_str(), "quatHits"), tmp, 4); for (int i = 0; i < n; ++i) hits[i] = (uint64_t)tmp[i]; }
     printf("  batches delivered %llu (records %llu, handed to relay18 %llu, malformed %llu)\n",
            (unsigned long long)batchesOut, (unsigned long long)recordsOut, (unsigned long long)fedOut, (unsigned long long)badOut);
     printf("  K: injected %u; offsetKnown %d, offset %lld (%s), source %s, first known at batch arrival %u (world %u)\n",
            K, offsetKnown ? 1 : 0, (long long)offset, (offsetKnown && offset == (int64_t)K) ? "equal" : "DIFFERENT",
-           string_value(modStatus, "source").c_str(), knownSeen ? knownAt : 0, knownSeen ? knownAt : 0);
-    printf("  trusted: %s (vehicles matched %.0f)\n", trustedNow ? "yes" : "no", number(modStatus, "vehMatched", 0));
+           string_value(pluginStatus, "source").c_str(), knownSeen ? knownAt : 0, knownSeen ? knownAt : 0);
+    printf("  trusted: %s (vehicles matched %.0f)\n", trustedNow ? "yes" : "no", number(pluginStatus, "vehMatched", 0));
     if (trustSeen) printf("    trusted from batch arrival (world tick) %u\n", trustAt);
     printf("  verification: ok %llu, bad %llu, band %llu; quatOrder %d, quatHits [%llu %llu %llu %llu]\n",
            (unsigned long long)matchOk, (unsigned long long)matchBad, (unsigned long long)matchBand, quatOrder,
            (unsigned long long)hits[0], (unsigned long long)hits[1], (unsigned long long)hits[2], (unsigned long long)hits[3]);
-    printf("  status.addon: {\"addon\":%s}\n", modStatus.c_str());
+    printf("  status.plugin: {\"webmap\":%s}\n", pluginStatus.c_str());
     printf("  far peers: ch2 frames %llu, type-8 frames with an appended message %llu\n",
            (unsigned long long)far2, (unsigned long long)t8Edited);
     printf("  entries added %llu (predicted %llu, run starts %llu), from addon-fed sources %llu (vehicles %zu)\n",
@@ -500,8 +520,8 @@ int main(int argc, char** argv) {
             printf("  --off-at %u: switched off at %u, entries from addon-holding histories after it %llu, histories dropped %llu\n",
                    offAt, offTick, (unsigned long long)afterOff, (unsigned long long)r.cnt.extDropped);
             if (!offSeen) fail("--off-at tick never reached");
-            if (afterOff) fail("entries built from addon poses after addonPoses was switched off");
-            if (!r.cnt.extDropped) fail("no addon history dropped after addonPoses was switched off");
+            if (afterOff) fail("external relay entries remained after every vehicle kind was switched off");
+            if (!r.cnt.extDropped) fail("no addon history dropped after every vehicle kind was switched off");
         }
     }
     if (g_dump) fclose(g_dump);

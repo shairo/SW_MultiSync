@@ -16,7 +16,7 @@ seconds. Server-side only; clients are unmodified.
 - [protocol.md](protocol.md) + [protocol/](protocol/) — record-level wire protocol; [protocol/transport.md](protocol/transport.md)
   for frame header / channels / fragmentation. Length rules: `tools/swcap/Records.cs` is the source of truth.
 - [ipc-protocol.md](ipc-protocol.md) — control-plane (IPC) commands.
-- [mod-api.md](mod-api.md) — native MOD ABI, callback contract, versions and WebMap MOD settings.
+- [plugin-api.md](plugin-api.md) — native plug-in ABI, callback contract, versions and WebMap plug-in settings.
 - [tools/swcap/README.md](tools/swcap/README.md) — capture analysis playbook; [tools/swcap/FORMAT.md](tools/swcap/FORMAT.md) — `.swcap` container.
 - [README.md](README.md) — end-user overview; `packaging/README_*.txt` ships in the zip.
 
@@ -33,21 +33,21 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 - `src/hook/` — the injected DLL (`swhook.dll`): DllMain, interface-pointer acquisition, vtable
   swap, SendMessageToUser thunk, logging, `rec.h` (record walker, port of `Records.cs`, + `walk18`),
   `relay18.h` (the msgType 18 relay, design in 目的と設計.md §3.4), `config.h` (`Cfg` table, ini
-  load/save), `modhost.h` (MOD ABI host, registration, callbacks and IPC/config/status bridge),
-  `modloader.h` (runtime MOD DLL discovery and lifetime), `vehicles.h` (vehicle table for `vehicles.get`, fed from msgType 18), `stats.h`
+  load/save), `pluginhost.h` (plug-in ABI host, registration, callbacks and IPC/config/status bridge),
+  `pluginloader.h` (runtime plug-in DLL discovery, dependency order and lifetime), `vehicles.h` (vehicle table for `vehicles.get`, fed from msgType 18), `stats.h`
   (per-peer counters), `tiles.h` (per-peer ledger of server tile load/unload + client acks, reported
   by `?unstuck`), `t18dbg.h` (`debug.t18` experiments), `ipc.h` (control-plane transport).
 - `src/common/` — `version.h` (single version string) and `json.h` (dependency-free writer +
   flat reader), shared by the DLL and the C++ clients.
-- `src/modapi/swmod.h` — the only native MOD ABI definition. `mods/` contains independently built
-  MOD DLLs; `mods/webmap/` is the WebMap implementation and must not be linked into the hook DLL.
+- `src/pluginapi/swplugin.h` — the only native plug-in ABI definition. `plugins/` contains independently built
+  plug-in DLLs; `plugins/webmap/` is the WebMap implementation and must not be linked into the hook DLL.
 - `src/inject/` — `injector.h` (shared LoadLibrary-via-CreateRemoteThread core) and the tiny
   `inject.exe` wrapper around it.
 - `src/swctl/` — `swctl.exe`, the CLI client: inject, status/peers/vehicles/watch, relay, capture,
   config. Reference implementation of `src/common/ipc_client.h`.
 - `src/gui/` — `SWMultiSync.exe`, the Win32 GUI (no deps, requireAdministrator manifest): watches
   for server64.exe, auto-injects, then polls the DLL over IPC. Startup-only keys (`relay`,
-  `capture`, `ipcPort`, `autoInject`, `modsEnabled`) are edited on its startup tab by reading/writing swhook.ini
+  `capture`, `ipcPort`, `autoInject`, `pluginsEnabled`) are edited on its startup tab by reading/writing swhook.ini
   directly via `config.h`; everything else goes through IPC.
 - `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` applies `rec.h` to real captures
   (type-8 and msgType 18 walk rates); `test_relay18` replays `relay18.h` over a capture and checks
@@ -87,9 +87,9 @@ DLL from any process: the listener comes up before the Steam wait.
   out of the GUI, the swctl usage text and the end-user README (VAC risk). See hooking.md.
 - Debug IPC commands (`debug.hold`, `debug.nudge`) alter what a real client receives — experiments
   only, never on by default, never in the GUI; every use is logged.
-- Keep `src/modapi/swmod.h` compatible with already-built MOD DLLs. Additive fields and callbacks
+- Keep `src/pluginapi/swplugin.h` compatible with already-built plug-in DLLs. Additive fields and callbacks
   are appended and increase the ABI minor version. Increase the ABI major version for any change
   to an existing field's layout or meaning, ownership, callback phase/order, or host-call behavior;
-  never silently reuse an ABI value. Keep `mod-api.md` in sync and verify the sole `swmod_init`
-  export. The host must tolerate individual load failures and unload successful MODs in reverse
-  initialization order.
+  never silently reuse an ABI value. Keep `plugin-api.md` in sync and verify the required
+  `swplugin_describe` and `swplugin_init` exports. The host must tolerate individual load failures
+  and unload successful plug-ins in reverse dependency order.

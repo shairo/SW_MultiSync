@@ -1,0 +1,419 @@
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <iterator>
+#include <algorithm>
+#include "../../src/common/json.h"
+
+namespace {
+struct Plugin {
+    std::string raw, id, file, state, reason, error;
+};
+int failures = 0;
+
+bool check(bool pass, const char* label) {
+    std::printf("CHECK %s %s\n", pass ? "ok" : "FAIL", label); if (!pass) ++failures; return pass;
+}
+bool send_all(SOCKET s, const char* p, size_t n) {
+    while (n) { int r = send(s, p, (int)n, 0); if (r <= 0) return false; p += r; n -= (size_t)r; }
+    return true;
+}
+std::string call(SOCKET s, const std::string& req) {
+    std::string line = req + "\n"; if (!send_all(s, line.data(), line.size())) return {};
+    std::string out; char b[4096];
+    while (out.find('\n') == std::string::npos) {
+        int n = recv(s, b, sizeof b, 0); if (n <= 0) return {};
+        out.append(b, (size_t)n);
+    }
+    out.resize(out.find('\n')); if (!out.empty() && out.back() == '\r') out.pop_back(); return out;
+}
+bool ok(const std::string& r) { bool v = false; json::get_bool(r.c_str(), "ok", v); return v; }
+int count(const char* arr) { int n = 0; if (arr) json::for_each_elem(arr, [&](const char*) { ++n; }); return n; }
+double number(const char* obj, const char* key, double fallback = -1) {
+    double v = fallback; if (obj) json::get_num(obj, key, v); return v;
+}
+std::vector<Plugin> plugins(const char* array) {
+    std::vector<Plugin> out; if (!array) return out;
+    json::for_each_elem(array, [&](const char* p) {
+        Plugin q; q.raw = p;
+        json::get_str(p, "id", q.id); json::get_str(p, "file", q.file);
+        json::get_str(p, "state", q.state); json::get_str(p, "reasonCode", q.reason);
+        json::get_str(p, "error", q.error); out.push_back(std::move(q));
+    });
+    return out;
+}
+const Plugin* by_id(const std::vector<Plugin>& p, const char* id) {
+    for (const Plugin& q : p) if (q.id == id) return &q; return nullptr;
+}
+const Plugin* by_file(const std::vector<Plugin>& p, const char* file) {
+    for (const Plugin& q : p) if (q.file == file) return &q; return nullptr;
+}
+bool dependency_state(const Plugin& p, const char* id, bool& resolved, std::string& reason) {
+    const char* a = json::find_value(p.raw.c_str(), "dependencies"); if (!a) return false;
+    bool found = false;
+    json::for_each_elem(a, [&](const char* d) {
+        std::string dep; json::get_str(d, "id", dep); if (dep == id) {
+            found = true; json::get_bool(d, "resolved", resolved); json::get_str(d, "reasonCode", reason);
+        }
+    });
+    return found;
+}
+bool connect_ipc(int port, SOCKET& s) {
+    s = INVALID_SOCKET;
+    for (int i = 0; i < 150 && s == INVALID_SOCKET; ++i) {
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((u_short)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(s, (sockaddr*)&a, sizeof a) == SOCKET_ERROR) { closesocket(s); s = INVALID_SOCKET; Sleep(100); }
+    }
+    if (s == INVALID_SOCKET) return false;
+    DWORD timeout = 5000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof timeout);
+    return ok(call(s, "{\"cmd\":\"ping\"}"));
+}
+bool start_host(const char* path, int port, HMODULE& hook, SOCKET& s) {
+    hook = LoadLibraryA(path);
+    if (!hook) { std::printf("LoadLibrary failed: %lu\n", GetLastError()); return false; }
+    if (!connect_ipc(port, s)) { std::puts("IPC connect failed"); return false; }
+    return true;
+}
+bool wait_unmapped(const std::vector<std::string>& moduleNames) {
+    bool gone = false;
+    for (int i = 0; i < 150; ++i) {
+        gone = GetModuleHandleA("swhook.dll") == nullptr;
+        for (const std::string& name : moduleNames) if (GetModuleHandleA(name.c_str())) gone = false;
+        if (gone) return true;
+        Sleep(100);
+    }
+    return gone;
+}
+bool stop_host(SOCKET& s, const std::vector<std::string>& modules) {
+    bool reply = ok(call(s, "{\"cmd\":\"unload\"}")); closesocket(s); s = INVALID_SOCKET;
+    return reply && wait_unmapped(modules);
+}
+std::string read_bytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), {});
+}
+bool write_bytes(const std::string& path, const std::string& bytes) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc); f.write(bytes.data(), (std::streamsize)bytes.size()); return (bool)f;
+}
+std::string parent_path(std::string path) {
+    size_t p = path.find_last_of("\\/"); return p == std::string::npos ? "." : path.substr(0, p);
+}
+bool same_time(const std::string& path, const FILETIME& expected) {
+    WIN32_FILE_ATTRIBUTE_DATA d{}; if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &d)) return false;
+    return d.ftLastWriteTime.dwLowDateTime == expected.dwLowDateTime && d.ftLastWriteTime.dwHighDateTime == expected.dwHighDateTime;
+}
+bool get_time(const std::string& path, FILETIME& out) {
+    WIN32_FILE_ATTRIBUTE_DATA d{}; if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &d)) return false;
+    out = d.ftLastWriteTime; return true;
+}
+int temp_files(const std::string& path) {
+    WIN32_FIND_DATAA d{}; HANDLE h = FindFirstFileA((path + ".tmp.*").c_str(), &d);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int n = 0; do { if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ++n; } while (FindNextFileA(h, &d));
+    FindClose(h); return n;
+}
+bool get_config_value(const std::string& response, const char* key, double expected) {
+    const char* cfg = json::find_value(response.c_str(), "config"); return number(cfg, key) == expected;
+}
+std::string file_state(const Plugin* p) {
+    if (!p) return {};
+    const char* q = json::find_value(p->raw.c_str(), "configFile"); std::string state;
+    if (q) json::get_str(q, "state", state); return state;
+}
+double data_number(const Plugin* p, const char* key) {
+    if (!p) return -1; return number(json::find_value(p->raw.c_str(), "data"), key);
+}
+bool contains_line(const std::vector<std::string>& lines, const std::string& line) {
+    return std::find(lines.begin(), lines.end(), line) != lines.end();
+}
+std::vector<std::string> read_lines(const std::string& path) {
+    std::vector<std::string> out; std::ifstream f(path, std::ios::binary); std::string line;
+    while (std::getline(f, line)) { if (!line.empty() && line.back() == '\r') line.pop_back(); out.push_back(line); }
+    return out;
+}
+
+bool test_order(const std::vector<Plugin>& p, const std::string& tracePath) {
+    const Plugin* provider = by_id(p, "provider"), *dependent = by_id(p, "dependent"), *independent = by_id(p, "independent");
+    bool good = check(provider && provider->state == "active" && dependent && dependent->state == "active" &&
+        independent && independent->state == "active", "provider, dependent, independent are active");
+    std::vector<std::string> lines = read_lines(tracePath);
+    int lastDescribe = -1, firstInit = (int)lines.size();
+    int providerInit = -1, providerConfig = -1, dependentInit = -1;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].rfind("describe:", 0) == 0) lastDescribe = (int)i;
+        if (lines[i].rfind("init:", 0) == 0 && firstInit == (int)lines.size()) firstInit = (int)i;
+        if (lines[i] == "init:provider") providerInit = (int)i;
+        if (lines[i] == "config:provider") providerConfig = (int)i;
+        if (lines[i] == "init:dependent") dependentInit = (int)i;
+    }
+    good &= check(firstInit < (int)lines.size() && lastDescribe < firstInit,
+                  "every describe completes before any init");
+    good &= check(providerInit >= 0 && providerConfig > providerInit && dependentInit > providerConfig,
+                  "provider init and initial config precede dependent init");
+    size_t providerPos = p.size(), dependentPos = p.size();
+    for (size_t i = 0; i < p.size(); ++i) { if (p[i].id == "provider") providerPos = i; if (p[i].id == "dependent") dependentPos = i; }
+    good &= check(providerPos < dependentPos, "status array lists provider before dependent");
+    return good;
+}
+
+int run_config_tests(SOCKET s, const std::string& root, const std::string& iniPath) {
+    int before = failures;
+    const std::string configIni = root + "\\plugins\\configtest.ini";
+    const std::string siblingIni = root + "\\plugins\\sibling.ini";
+    const std::string initial = "\xEF\xBB\xBF# keep this heading\r\nenabled = 0 ; keep this note\r\ncount = 2\r\nratio = 0.25\r\nunknown = keep this value\r\n";
+    const std::string sibling = "# sibling file\r\nenabled = 0\r\n";
+    if (!write_bytes(configIni, initial) || !write_bytes(siblingIni, sibling)) {
+        check(false, "prepare plugin configuration fixtures"); return failures - before;
+    }
+    std::string baseBefore = read_bytes(iniPath), siblingBefore = read_bytes(siblingIni);
+    FILETIME baseTime{}, siblingTime{}; get_time(iniPath, baseTime); get_time(siblingIni, siblingTime);
+    std::string r = call(s, "{\"cmd\":\"config.reload\"}");
+    check(ok(r), "reload reads prepared plugin settings");
+    r = call(s, "{\"cmd\":\"config.get\"}");
+    check(ok(r) && get_config_value(r, "configtest.enabled", 0) && get_config_value(r, "configtest.count", 2) &&
+          get_config_value(r, "configtest.ratio", 0.25), "BOM configuration values load with declared types");
+    const char* fields = json::find_value(r.c_str(), "fields");
+    bool foundPluginField = false, noOldLabels = true;
+    json::for_each_elem(fields, [&](const char* f) {
+        std::string id; if (json::get_str(f, "plugin", id) && id == "configtest") {
+            foundPluginField = true;
+            if (json::find_value(f, "label_en") || json::find_value(f, "help_en")) noOldLabels = false;
+        }
+    });
+    check(foundPluginField && noOldLabels, "config field metadata exposes Japanese-only plugin labels");
+
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.enabled\",\"value\":1}");
+    std::string afterSet = read_bytes(configIni);
+    FILETIME baseAfterSet{}, siblingAfterSet{}; get_time(iniPath, baseAfterSet); get_time(siblingIni, siblingAfterSet);
+    check(ok(r) && afterSet.rfind("\xEF\xBB\xBF", 0) == 0 && afterSet.find("enabled = 1 ; keep this note") != std::string::npos &&
+          afterSet.find("# keep this heading") != std::string::npos && afterSet.find("unknown = keep this value") != std::string::npos,
+          "config.set persists immediately and retains BOM, comments, and unknown keys");
+    check(read_bytes(siblingIni) == siblingBefore && same_time(siblingIni, siblingTime) &&
+          read_bytes(iniPath) == baseBefore && same_time(iniPath, baseTime),
+          "immediate plugin save leaves sibling and swhook.ini bytes and times unchanged");
+    const std::string pluginBeforeRootSave = read_bytes(configIni);
+    r = call(s, "{\"cmd\":\"config.save\"}");
+    check(ok(r) && read_bytes(configIni) == pluginBeforeRootSave, "config.save does not write plugin configuration");
+
+    const std::string goodValues = "# hand edited\r\nenabled = 1\r\ncount = 2\r\nratio = 0.25\r\nunknown = keep this value\r\n";
+    if (!write_bytes(configIni, goodValues)) check(false, "prepare replacement failure case");
+    std::string statusBefore = call(s, "{\"cmd\":\"status\"}");
+    const std::vector<Plugin> statusBeforePlugins = plugins(json::find_value(statusBefore.c_str(), "plugins"));
+    const Plugin* beforePlugin = by_id(statusBeforePlugins, "configtest");
+    double callsBefore = data_number(beforePlugin, "configCalls");
+    FILETIME targetTime{}; get_time(configIni, targetTime); std::string targetBytes = read_bytes(configIni);
+    std::wstring widePath(configIni.begin(), configIni.end());
+    HANDLE lock = CreateFileW(widePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool locked = lock != INVALID_HANDLE_VALUE;
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.count\",\"value\":5}");
+    std::string lockedStatus = call(s, "{\"cmd\":\"status\"}");
+    const std::vector<Plugin> lockedPlugins = plugins(json::find_value(lockedStatus.c_str(), "plugins"));
+    check(locked && !ok(r) && read_bytes(configIni) == targetBytes && same_time(configIni, targetTime) &&
+          get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "configtest.count", 2) &&
+          data_number(by_id(lockedPlugins, "configtest"), "configCalls") == callsBefore && temp_files(configIni) == 0,
+          "failed replace preserves file and memory, sends no config callback, and removes temporary file");
+    if (locked) CloseHandle(lock);
+
+    auto reload_state = [&](const char* expected) {
+        std::string q = call(s, "{\"cmd\":\"config.reload\"}"); std::string state;
+        const char* results = json::find_value(q.c_str(), "pluginResults");
+        if (results) json::for_each_elem(results, [&](const char* p) { std::string id; json::get_str(p, "id", id); if (id == "configtest") json::get_str(p, "state", state); });
+        return ok(q) && state == expected;
+    };
+    write_bytes(configIni, "count = wrong\n");
+    std::string badTypeReload = call(s, "{\"cmd\":\"config.reload\"}");
+    double stableCount = -1; json::get_num(json::find_value(badTypeReload.c_str(), "config"), "configtest.count", stableCount);
+    const Plugin* badTypePlugin = nullptr; auto badTypeEntries = plugins(json::find_value(call(s, "{\"cmd\":\"status\"}").c_str(), "plugins"));
+    badTypePlugin = by_id(badTypeEntries, "configtest");
+    check(ok(badTypeReload) && stableCount == 2 && file_state(badTypePlugin) == "invalid",
+          "type mismatch is reported and leaves effective values unchanged");
+    write_bytes(configIni, "enabled = 0\nenabled = 1\n");
+    check(reload_state("invalid"), "duplicate keys are rejected by reload");
+    write_bytes(configIni, std::string("\xEF\xBB\xBF", 3) + "count = 3\n" + char(0xFF));
+    check(reload_state("invalid"), "invalid UTF-8 is rejected by reload");
+    write_bytes(configIni, "enabled = 1\nthis line is broken\n");
+    check(reload_state("invalid"), "malformed setting lines are rejected by reload");
+
+    write_bytes(configIni, "# missing keys use defaults\ncount = 4\n");
+    r = call(s, "{\"cmd\":\"config.reload\"}");
+    check(ok(r) && get_config_value(r, "configtest.enabled", 0) && get_config_value(r, "configtest.count", 4) &&
+          get_config_value(r, "configtest.ratio", 0.5) && reload_state("ok"),
+          "missing declared keys load from defaults while present values reload");
+    write_bytes(configIni, "enabled = 1\ncount = 7\nratio = 0.75\n");
+    r = call(s, "{\"cmd\":\"config.reload\"}");
+    check(ok(r) && get_config_value(r, "configtest.enabled", 1) && get_config_value(r, "configtest.count", 7) &&
+          get_config_value(r, "configtest.ratio", 0.75), "manual edits become active after config.reload");
+    r = call(s, "{\"cmd\":\"config.set\",\"plugin\":\"configtest\",\"defaults\":true}");
+    check(ok(r) && get_config_value(r, "configtest.enabled", 0) && get_config_value(r, "configtest.count", 3) &&
+          get_config_value(r, "configtest.ratio", 0.5) && read_bytes(configIni).find("enabled = 0") != std::string::npos,
+          "defaults command resets all plugin settings in one save");
+    DeleteFileA(configIni.c_str());
+    r = call(s, "{\"cmd\":\"config.reload\"}");
+    std::string finalPluginState; const char* results = json::find_value(r.c_str(), "pluginResults");
+    if (results) json::for_each_elem(results, [&](const char* p) { std::string id; json::get_str(p, "id", id); if (id == "configtest") json::get_str(p, "state", finalPluginState); });
+    check(ok(r) && finalPluginState == "missing" && GetFileAttributesA(configIni.c_str()) == INVALID_FILE_ATTRIBUTES &&
+          get_config_value(r, "configtest.count", 3), "missing file reloads to defaults without creating a file");
+    return failures - before;
+}
+
+int run_webmap_tests(SOCKET s) {
+    std::string r = call(s, "{\"cmd\":\"config.get\"}");
+    check(ok(r) && get_config_value(r, "webmap.addonTank", 0) &&
+          json::find_value(json::find_value(r.c_str(), "config"), "webmap.addonPoses") == nullptr,
+          "legacy root and section settings are ignored and addonPoses is absent");
+    const char* fields = json::find_value(r.c_str(), "fields"); bool japaneseOnly = true; int pluginFields = 0;
+    json::for_each_elem(fields, [&](const char* f) {
+        std::string id; if (json::get_str(f, "plugin", id) && id == "webmap") {
+            ++pluginFields;
+            if (!json::find_value(f, "label") || !json::find_value(f, "help") ||
+                json::find_value(f, "label_en") || json::find_value(f, "help_en") || json::find_value(f, "labelJa")) japaneseOnly = false;
+        }
+    });
+    check(pluginFields == 6 && japaneseOnly, "WebMap registers six Japanese-only settings");
+    r = call(s, "{\"cmd\":\"addon.poses\",\"tc\":1,\"data\":[]}");
+    check(ok(r) && number(r.c_str(), "records") == 0 && number(r.c_str(), "fed") == 0,
+          "addon.poses command and response remain compatible");
+    r = call(s, "{\"cmd\":\"status\"}"); auto p = plugins(json::find_value(r.c_str(), "plugins"));
+    const Plugin* webmap = by_id(p, "webmap");
+    const char* data = webmap ? json::find_value(webmap->raw.c_str(), "data") : nullptr;
+    bool hasAge = data_number(webmap, "receiveAgeMs") >= 0 && data_number(webmap, "sentEntries") == 0;
+    bool noUnsentAge = data && json::find_value(data, "lastSentAgeMs") == nullptr;
+    check(webmap && hasAge && noUnsentAge && file_state(webmap) == "missing",
+          "WebMap diagnostics include receive age and sent count, omit unsent age, and report config state");
+    bool japaneseRows = true; const char* rows = webmap ? json::find_value(webmap->raw.c_str(), "rows") : nullptr;
+    int rowCount = 0;
+    if (rows) json::for_each_elem(rows, [&](const char* row) {
+        ++rowCount; std::string label, value; json::get_str(row, "label", label); json::get_str(row, "value", value);
+        static const char* labels[] = { "受信", "時刻合わせ", "信頼状態", "照合", "中継元", "車両の種類" };
+        bool found = false; for (const char* expected : labels) if (label == expected) found = true;
+        if (!found || value.empty()) japaneseRows = false;
+    });
+    check(rowCount == 6 && japaneseRows, "WebMap diagnostic row labels and values are Japanese");
+    return failures;
+}
+}
+
+int main(int argc, char** argv) {
+    if (argc != 5) {
+        std::puts("usage: test_plugin_dllload <swhook.dll> <port> <case> <swhook.ini>"); return 2;
+    }
+    std::string hookPath = argv[1], mode = argv[3], iniPath = argv[4], root = parent_path(iniPath);
+    int port = std::atoi(argv[2]); WSADATA wd{};
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) { std::puts("WSAStartup failed"); return 2; }
+    HMODULE hook = nullptr; SOCKET s = INVALID_SOCKET;
+    if (!start_host(hookPath.c_str(), port, hook, s)) { WSACleanup(); return 2; }
+    check(ok(call(s, "{\"cmd\":\"ping\"}")), "IPC ping responds");
+    std::string status = call(s, "{\"cmd\":\"status\"}"); bool statusOk = ok(status);
+    const bool hasPlugins = json::find_value(status.c_str(), "plugins") != nullptr;
+    if (!statusOk || !hasPlugins) std::printf("STATUS RAW: %s\n", status.c_str());
+    check(statusOk && hasPlugins && json::find_value(status.c_str(), "mods") == nullptr,
+          "status exposes plugins and no old mods array");
+    std::vector<Plugin> p = plugins(json::find_value(status.c_str(), "plugins"));
+    std::string stats = call(s, "{\"cmd\":\"stats.get\"}");
+    if (!ok(stats) || !json::find_value(stats.c_str(), "plugins")) std::printf("STATS RAW: %s\n", stats.c_str());
+    check(ok(stats) && json::find_value(stats.c_str(), "plugins") != nullptr, "stats.get exposes plugins array");
+    std::vector<std::string> mapped;
+    for (const Plugin& q : p) if (!q.file.empty()) mapped.push_back(q.file);
+    std::string tracePath = root + "\\plugin_trace.txt";
+
+    if (mode == "disabled" || mode == "empty") {
+        check(p.empty(), "disabled loader or empty folder yields plugins:[]");
+        if (mode == "disabled") check(GetFileAttributesA(tracePath.c_str()) == INVALID_FILE_ATTRIBUTES,
+                                       "pluginsEnabled=0 does not inspect candidate DLLs");
+        std::string addon = call(s, "{\"cmd\":\"addon.poses\",\"tc\":1,\"data\":[]}"); std::string err;
+        json::get_str(addon.c_str(), "error", err);
+        check(!ok(addon) && err.find("unknown cmd: addon.poses") != std::string::npos,
+              "unregistered addon command is rejected");
+        check(ok(call(s, "{\"cmd\":\"relay.set\",\"enabled\":true}")) &&
+              ok(call(s, "{\"cmd\":\"relay.set\",\"enabled\":false}")), "built-in relay IPC remains available");
+    } else if (mode == "order") {
+        test_order(p, tracePath);
+    } else if (mode == "missing") {
+        const Plugin* missing = by_id(p, "missingdep");
+        check(missing && missing->reason == "missing_dependency" && by_id(p, "independent") &&
+              by_id(p, "independent")->state == "active", "missing required dependency fails only its dependent");
+    } else if (mode == "version") {
+        const Plugin* low = by_id(p, "lowdep");
+        check(low && low->reason == "dependency_version" && by_id(p, "provider") && by_id(p, "provider")->state == "active",
+              "provider below required product version is reported");
+    } else if (mode == "initfail") {
+        const Plugin* bad = by_id(p, "initfail"), *dependent = by_id(p, "dependent_on_initfail");
+        check(bad && bad->reason == "init_failed" && dependent && dependent->reason == "dependency_failed" &&
+              by_id(p, "independent") && by_id(p, "independent")->state == "active",
+              "init failure blocks required dependent while independent plugin stays active");
+    } else if (mode == "abi") {
+        const Plugin* bad = by_id(p, "badabi"); check(bad && bad->reason == "abi_mismatch", "server ABI mismatch is reported");
+    } else if (mode == "exports") {
+        const Plugin* noDescribe = by_file(p, "00_no_describe.dll"), *noInit = by_file(p, "01_no_init.dll");
+        check(noDescribe && noDescribe->reason == "missing_export" && noDescribe->error.find("swplugin_describe") != std::string::npos &&
+              noInit && noInit->reason == "missing_export" && noInit->error.find("swplugin_init") != std::string::npos,
+              "missing describe and init exports are identified");
+    } else if (mode == "duplicate") {
+        int n = 0; for (const Plugin& q : p) if (q.id == "duplicate" && q.reason == "duplicate_id") ++n;
+        check(n == 2 && by_id(p, "independent") && by_id(p, "independent")->state == "active",
+              "all candidates sharing an ID fail without file-order winner");
+    } else if (mode == "selfcycle") {
+        const Plugin* q = by_id(p, "selfcycle");
+        check(q && q->reason == "dependency_cycle" && json::find_value(q->raw.c_str(), "cycle") != nullptr,
+              "self dependency is reported as a cycle");
+    } else if (mode == "cycles") {
+        const Plugin* a = by_id(p, "cycle_a"), *b = by_id(p, "cycle_b"), *tail = by_id(p, "cycle_tail");
+        check(a && a->reason == "dependency_cycle" && b && b->reason == "dependency_cycle" &&
+              tail && tail->reason == "dependency_failed" && by_id(p, "independent") &&
+              by_id(p, "independent")->state == "active", "multi-node cycle and its dependent are isolated");
+    } else if (mode == "optional") {
+        const Plugin* a = by_id(p, "optional_a"), *b = by_id(p, "optional_b"), *missing = by_id(p, "optional_missing");
+        bool ar = false, br = false, mr = true; std::string ae, be, me;
+        bool ah = a && dependency_state(*a, "optional_b", ar, ae), bh = b && dependency_state(*b, "optional_a", br, be);
+        bool mh = missing && dependency_state(*missing, "absent", mr, me);
+        check(a && a->state == "active" && b && b->state == "active" && ah && bh && ar != br &&
+              ((!ar && ae == "optional_cycle") || (!br && be == "optional_cycle")) &&
+              missing && missing->state == "active" && mh && !mr && me == "missing_dependency",
+              "optional cycle edge and unresolved optional dependency stay non-fatal");
+    } else if (mode == "legacy") {
+        run_webmap_tests(s);
+    } else if (mode == "config") {
+        check(by_id(p, "configtest") && by_id(p, "configtest")->state == "active" &&
+              by_id(p, "sibling") && by_id(p, "sibling")->state == "active", "config test plugins are active");
+        run_config_tests(s, root, iniPath);
+        check(ok(call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.enabled\",\"value\":1}")),
+              "final setting is committed before re-injection");
+    } else if (mode != "reload") {
+        check(false, "known test case requested");
+    }
+
+    bool unmapped = stop_host(s, mapped);
+    check(unmapped, "host and candidate DLLs are unmapped after unload");
+    if (mode == "order") {
+        std::vector<std::string> lines = read_lines(tracePath);
+        int sd = -1, sp = -1; for (size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i] == "shutdown:dependent") sd = (int)i;
+            if (lines[i] == "shutdown:provider") sp = (int)i;
+        }
+        check(sd >= 0 && sp > sd, "dependent shutdown precedes provider shutdown");
+    }
+    if (mode == "reload" || mode == "config") {
+        check(start_host(hookPath.c_str(), port, hook, s), "same process reloads host after unload");
+        if (s != INVALID_SOCKET) {
+            status = call(s, "{\"cmd\":\"status\"}"); p = plugins(json::find_value(status.c_str(), "plugins"));
+            if (mode == "reload") check(by_id(p, "provider") && by_id(p, "provider")->state == "active",
+                                          "reloaded host initializes plugins again");
+            else {
+                std::string q = call(s, "{\"cmd\":\"config.get\"}");
+                check(ok(q) && get_config_value(q, "configtest.enabled", 1), "immediate setting survives unload and reload");
+            }
+            mapped.clear(); for (const Plugin& q : p) if (!q.file.empty()) mapped.push_back(q.file);
+            check(stop_host(s, mapped), "second unload succeeds after same-process reload");
+        }
+    }
+    WSACleanup();
+    std::printf("RESULT: %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
+    return failures ? 1 : 0;
+}

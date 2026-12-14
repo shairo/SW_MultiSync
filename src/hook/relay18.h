@@ -82,6 +82,7 @@ struct Counters {
 struct ExternalCounters {
     uint64_t samples = 0, noTemplate = 0, idle = 0, heavyNotZero = 0, old = 0;
     uint64_t dropped = 0, gone = 0, stale = 0, handback = 0;
+    uint64_t sentEntries = 0, lastSentMs = 0;
 };
 
 struct Src {                                                     // one vehicle, all peers' native samples
@@ -107,6 +108,7 @@ struct PeerState {
     uint32_t budgetWin = 0; uint64_t budgetUsed = 0; bool budgetInit = false;
     // The pairs as they were before the last commit, so a send Steam refuses can be taken back (rollback()).
     std::vector<std::pair<uint32_t, Pair>> undo; uint64_t undoBytes = 0; uint32_t undoTick = 0; bool hasUndo = false;
+    std::vector<uint32_t> pendingSentOwners; uint32_t pendingSentTick = 0; bool hasPendingSent = false;
 };
 struct State {
     std::map<uint32_t, Src> srcs;
@@ -467,9 +469,12 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
     if (!out) { st.cnt.refusedAppends++; return nullptr; }
     // ---- commit (only now that the frame carries the entries) ----
     ps.undo.clear(); ps.hasUndo = true; ps.undoTick = tick; ps.undoBytes = total;
+    ps.pendingSentOwners.clear(); ps.hasPendingSent = true; ps.pendingSentTick = tick;
     for (const Pend& q : pend) ps.undo.push_back({ q.vid, ps.pairs[q.vid] });
     for (const Pend& q : pend) {
         Pair& pr = ps.pairs[q.vid];
+        uint32_t owner = st.srcs[q.vid].extOwner;
+        if (owner > 0 && owner <= kMaxExternalOwners) ps.pendingSentOwners.push_back(owner);
         if (q.snap) { pr.active = true; st.cnt.snapsStart++; st.cnt.pairsStarted++; }
         pr.stopPending = false;                            // something to send again: the run goes on
         pr.hasAdded = true; pr.lastAdded = tick; pr.added++;
@@ -491,7 +496,19 @@ inline void rollback(State& st, uint64_t sid, uint32_t tick) {
     for (auto& [vid, old] : ps.undo) ps.pairs[vid] = old;
     ps.budgetUsed = ps.budgetUsed >= ps.undoBytes ? ps.budgetUsed - ps.undoBytes : 0;
     ps.undo.clear(); ps.hasUndo = false;
+    if (ps.hasPendingSent && ps.pendingSentTick == tick) { ps.pendingSentOwners.clear(); ps.hasPendingSent = false; }
     st.cnt.rollbacks++;
+}
+
+// The appended frame was accepted by Steam. Count only entries whose source still belongs to a plug-in.
+inline void sent(State& st, uint64_t sid, uint32_t tick, uint64_t nowMs) {
+    auto it = st.peers.find(sid);
+    if (it == st.peers.end() || !it->second.hasPendingSent || it->second.pendingSentTick != tick) return;
+    PeerState& ps = it->second;
+    for (uint32_t owner : ps.pendingSentOwners) if (owner <= kMaxExternalOwners) {
+        ExternalCounters& c = st.extOwnerCounters[owner]; c.sentEntries++; c.lastSentMs = nowMs;
+    }
+    ps.pendingSentOwners.clear(); ps.hasPendingSent = false;
 }
 
 // ch15 close / join: the peer's pairs are dropped (a new session starts without our runs).

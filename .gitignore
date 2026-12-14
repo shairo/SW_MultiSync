@@ -12,4 +12,6 @@ captures/
 *.zip
 build.log
 build.out
-mods/*.dll
+/plugins/*.dll
+/plugins/*.ini
+/plugins/*.ini.tmp.*

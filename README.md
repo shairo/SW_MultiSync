@@ -12,6 +12,7 @@
 - `SWMultiSync.exe` — 操作用 GUI
 - `swctl.exe` — CLI（引数なし実行で一覧表示）
 - `swhook.dll` — サーバーに注入される本体
+- `plugins\` — 任意の連携プラグイン DLL。標準 ZIP に WebMap DLL は含まれません
 - 操作は全て `127.0.0.1` のローカルTCP経由で統一（[ipc-protocol.md](ipc-protocol.md)）
 
 ## ビルド
@@ -38,6 +39,7 @@ build.bat
 ## その他ドキュメント
 
 - [ipc-protocol.md](ipc-protocol.md) — 制御プレーン仕様
+- [plugin-api.md](plugin-api.md) — 連携プラグイン ABI、依存、設定ファイル
 - [protocol.md](protocol.md) / [protocol/](protocol/) — 通信プロトコル解析
 
 ## 注意

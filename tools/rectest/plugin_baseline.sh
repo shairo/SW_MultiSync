@@ -1,8 +1,7 @@
 #!/bin/sh
-# Runs test_addon / test_relay18 over the reference captures with --dump, into OUT (default build/baseline).
-# Used to check the MOD API refactor for identical output: run before and after, then `diff -r`.
-# Usage: sh tools/rectest/mod_baseline.sh [OUT] [TEST_ADDON_EXE] [TEST_RELAY18_EXE]
-OUT=${1:-build/baseline}; TA=${2:-build/test_addon.exe}; TR=${3:-build/test_relay18_new.exe}
+# Runs test_addon / test_relay18 over the reference captures with --dump, into OUT.
+# Usage: sh tools/rectest/plugin_baseline.sh [OUT] [TEST_ADDON_EXE] [TEST_RELAY18_EXE]
+OUT=${1:-build/baseline}; TA=${2:-build/test_addon.exe}; TR=${3:-build/test_relay18.exe}
 C=build/captures
 A211=$C/session_20261213_211258_679.swcap; A202=$C/session_20261213_202807.swcap
 A001=build/t18dense3/captures/session_20261213_001227_459.swcap

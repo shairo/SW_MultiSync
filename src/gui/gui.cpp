@@ -42,7 +42,7 @@ static std::wstring g_lastErr;
 
 // last polled snapshot (raw JSON kept; parsed on render)
 static std::string g_status, g_peersJson, g_vehJson, g_cfgJson;
-static std::vector<std::string> g_modIds;
+static std::vector<std::string> g_pluginIds;
 static bool g_dllUp = false, g_hooked = false, g_relay = false, g_capturing = false;
 static bool g_showVeh = false;      // vehicle table is a debug aid (can be hundreds of rows): off unless toggled
 static std::wstring g_lastCap;      // most recent capture file path: stays shown after stop so it can be copied
@@ -69,16 +69,16 @@ enum {
     // settings tab
     ID_CFG_LV, ID_CFG_NAME, ID_CFG_EDIT, ID_CFG_APPLY, ID_CFG_HELP, ID_CFG_SAVE, ID_CFG_RELOAD, ID_CFG_NOTE, ID_CFG_DEFAULT,
     // startup tab (edits swhook.ini directly; no DLL needed)
-    ID_ST_NOTE, ID_ST_DLL, ID_ST_PORT_LBL, ID_ST_PORT, ID_ST_RELAY, ID_ST_MODS, ID_ST_SAVE, ID_ST_INI,
+    ID_ST_NOTE, ID_ST_DLL, ID_ST_PORT_LBL, ID_ST_PORT, ID_ST_RELAY, ID_ST_PLUGINS, ID_ST_SAVE, ID_ST_INI,
     // log tab
     ID_LOGPKT_CHK, ID_DUMPWF_CHK, ID_CAP_AUTO, ID_DUMPMAX_LBL, ID_DUMPMAX, ID_DUMPMAX_APPLY, ID_CAP_TXT, ID_CAP_START, ID_CAP_STOP, ID_CAP_MARK, ID_CAP_COPY, ID_OPEN_DIR, ID_LOG_TXT, ID_LOG_NOTE,
-    // Generic MOD page
-    ID_MOD_SELECT, ID_MOD_STATE, ID_MOD_ROWS, ID_MOD_LV, ID_MOD_NAME, ID_MOD_EDIT, ID_MOD_APPLY, ID_MOD_HELP, ID_MOD_NOTE,
+    // Generic plug-in page
+    ID_PLUGIN_SELECT, ID_PLUGIN_STATE, ID_PLUGIN_ROWS, ID_PLUGIN_LV, ID_PLUGIN_NAME, ID_PLUGIN_EDIT, ID_PLUGIN_APPLY, ID_PLUGIN_HELP, ID_PLUGIN_NOTE,
     // startup tab: developer switch; debug tab (shown only with debugUi=1 in swhook.ini)
     ID_ST_DEBUG, ID_DBG_NOTE, ID_DBG_LV, ID_DBG_LBL, ID_DBG_HOLD_LBL, ID_DBG_HOLD_MS, ID_DBG_HOLD, ID_DBG_RELEASE, ID_DBG_NUDGE_LBL, ID_DBG_NUDGE_TP, ID_DBG_NUDGE_TILE, ID_DBG_NUDGE_UNLOAD, ID_DBG_NUDGE_RELOAD, ID_DBG_DLL_UNLOAD, ID_DBG_RESULT, ID_DBG_HELP,
 };
 static const int kTabs = 6;                  // the last page is the debug tab, present in the tab control only when g_debugUi
-static const int kModTab = 4;
+static const int kPluginTab = 4;
 static const int kDebugTab = 5;
 static bool g_debugUi = false;
 static std::vector<HWND> g_tabCtl[kTabs];    // controls per tab page
@@ -220,7 +220,7 @@ static void startup_load() {
     g_autoInject = config::g_cfg.autoInject != 0;
     CheckDlgButton(g_wnd, ID_AUTO_CHK, g_autoInject ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_wnd, ID_ST_DEBUG, config::g_cfg.debugUi ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(g_wnd, ID_ST_MODS, config::g_cfg.modsEnabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_wnd, ID_ST_PLUGINS, config::g_cfg.pluginsEnabled ? BST_CHECKED : BST_UNCHECKED);
     set_debug_ui(config::g_cfg.debugUi != 0);
     CheckDlgButton(g_wnd, ID_ST_RELAY, config::g_cfg.relay ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_wnd, ID_CAP_AUTO, config::g_cfg.capture ? BST_CHECKED : BST_UNCHECKED);
@@ -235,7 +235,7 @@ static void startup_save() {
     wchar_t pw[16]; GetWindowTextW(H(ID_ST_PORT), pw, 16);
     config::set_cfg("ipcPort", _wtoi(pw));
     config::set_cfg("relay",      IsDlgButtonChecked(g_wnd, ID_ST_RELAY) == BST_CHECKED ? 1 : 0);
-    config::set_cfg("modsEnabled", IsDlgButtonChecked(g_wnd, ID_ST_MODS) == BST_CHECKED ? 1 : 0);
+    config::set_cfg("pluginsEnabled", IsDlgButtonChecked(g_wnd, ID_ST_PLUGINS) == BST_CHECKED ? 1 : 0);
     bool ok = config::save_config_file(g_iniPath);
     if (!ok) { MessageBoxW(g_wnd, L"swhook.ini の保存に失敗しました。", L"SWMultiSync", MB_ICONWARNING); return; }
     bool portChanged = config::g_cfg.ipcPort != g_port;
@@ -290,59 +290,92 @@ static void render_chips() {
     row_sel(1, !live ? -1 : g_capturing ? 1 : 0);
 }
 
-static bool g_modFilling = false;                                 // render_mod_tab is setting the check boxes
+static bool g_pluginFilling = false;                              // render_plugin_tab is setting the check boxes
 
-static void render_mod_tab() {
-    std::string keep; int old = (int)SendMessageW(H(ID_MOD_SELECT), CB_GETCURSEL, 0, 0);
-    if (old >= 0 && old < (int)g_modIds.size()) keep = g_modIds[old];
-    SendMessageW(H(ID_MOD_SELECT), CB_RESETCONTENT, 0, 0); g_modIds.clear();
-    const char* mods = g_dllUp ? json::find_value(g_status.c_str(), "mods") : nullptr;
-    json::for_each_elem(mods, [&](const char* m) {
+static void render_plugin_tab() {
+    std::string keep; int old = (int)SendMessageW(H(ID_PLUGIN_SELECT), CB_GETCURSEL, 0, 0);
+    if (old >= 0 && old < (int)g_pluginIds.size()) keep = g_pluginIds[old];
+    SendMessageW(H(ID_PLUGIN_SELECT), CB_RESETCONTENT, 0, 0); g_pluginIds.clear();
+    const char* plugins = g_dllUp ? json::find_value(g_status.c_str(), "plugins") : nullptr;
+    json::for_each_elem(plugins, [&](const char* m) {
         std::string id = Sx(m, "id"), name = Sx(m, "name"), file = Sx(m, "file"), state = Sx(m, "state");
         std::wstring label = W(id.empty() ? file : id + " — " + name);
-        if (!state.empty()) label += L" [" + W(state) + L"]";
-        int index = (int)SendMessageW(H(ID_MOD_SELECT), CB_ADDSTRING, 0, (LPARAM)label.c_str());
-        SendMessageW(H(ID_MOD_SELECT), CB_SETITEMDATA, index, (LPARAM)g_modIds.size());
-        g_modIds.push_back(id.empty() ? file : id);
+        if (!state.empty()) label += state == "active" ? L" [有効]" : state == "failed" ? L" [読み込み失敗]" : L" [無効化]";
+        int index = (int)SendMessageW(H(ID_PLUGIN_SELECT), CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        SendMessageW(H(ID_PLUGIN_SELECT), CB_SETITEMDATA, index, (LPARAM)g_pluginIds.size());
+        g_pluginIds.push_back(id.empty() ? file : id);
     });
-    int sel = -1; for (int i = 0; i < (int)g_modIds.size(); ++i) if (g_modIds[i] == keep) { sel = i; break; }
-    if (sel < 0 && !g_modIds.empty()) sel = 0;
-    SendMessageW(H(ID_MOD_SELECT), CB_SETCURSEL, sel, 0);
-    std::string selected = sel >= 0 ? g_modIds[sel] : ""; const char* item = nullptr;
-    json::for_each_elem(mods, [&](const char* m) { if (selected == Sx(m, "id") || selected == Sx(m, "file")) item = m; });
+    int sel = -1; for (int i = 0; i < (int)g_pluginIds.size(); ++i) if (g_pluginIds[i] == keep) { sel = i; break; }
+    if (sel < 0 && !g_pluginIds.empty()) sel = 0;
+    SendMessageW(H(ID_PLUGIN_SELECT), CB_SETCURSEL, sel, 0);
+    std::string selected = sel >= 0 ? g_pluginIds[sel] : ""; const char* item = nullptr;
+    json::for_each_elem(plugins, [&](const char* m) { if (selected == Sx(m, "id") || selected == Sx(m, "file")) item = m; });
     if (!item) {
-        set(ID_MOD_STATE, g_dllUp ? (g_modIds.empty() ? L"読み込まれた MOD はありません。" : L"状態を取得できません。") : L"DLL 未接続");
-        lv_fill(H(ID_MOD_LV), {}); set(ID_MOD_ROWS, L""); return;
+        set(ID_PLUGIN_STATE, g_dllUp ? (g_pluginIds.empty() ? L"読み込まれた連携プラグインはありません。" : L"状態を取得できません。") : L"DLL 未接続");
+        lv_fill(H(ID_PLUGIN_LV), {}); set(ID_PLUGIN_ROWS, L""); return;
     }
-    std::string state = Sx(item, "state"), error = Sx(item, "error");
-    set(ID_MOD_STATE, W(state + (error.empty() ? "" : ": " + error)));
+    std::string state = Sx(item, "state"), reason = Sx(item, "reasonCode");
+    std::string stateJa = state == "active" ? "有効" : state == "failed" ? "読み込み失敗" :
+        state == "disabled" ? "実行中に無効化" : "状態不明";
+    std::string reasonJa;
+    if (reason == "load_failed") reasonJa = "DLL を読み込めません";
+    else if (reason == "missing_export") reasonJa = "必須の公開関数がありません";
+    else if (reason == "invalid_metadata") reasonJa = "プラグインの宣言が不正です";
+    else if (reason == "abi_mismatch") reasonJa = "ABI 版が対応していません";
+    else if (reason == "unsupported_capability") reasonJa = "必要な機能に対応していません";
+    else if (reason == "duplicate_id") reasonJa = "プラグイン ID が重複しています";
+    else if (reason == "missing_dependency") reasonJa = "必須の依存先が見つかりません";
+    else if (reason == "dependency_version") reasonJa = "依存先の版が不足しています";
+    else if (reason == "dependency_failed") reasonJa = "依存先を有効にできません";
+    else if (reason == "dependency_cycle") reasonJa = "依存関係が循環しています";
+    else if (reason == "init_failed") reasonJa = "初期化に失敗しました";
+    else if (reason == "callback_failed") reasonJa = "プラグインの処理が失敗しました";
+    else if (reason == "host_conflict") reasonJa = "登録名が重複しています";
+    else if (reason == "plugin_limit") reasonJa = "同時に有効化できる数の上限に達しました";
+    std::string dependencyId = Sx(item, "reasonDependency");
+    std::string minimumVersion;
+    json::for_each_elem(json::find_value(item, "dependencies"), [&](const char* d) {
+        if (Sx(d, "id") == dependencyId) minimumVersion = Sx(d, "minimumVersion");
+    });
+    if (!dependencyId.empty()) {
+        reasonJa += "（依存先 " + dependencyId;
+        if (reason == "dependency_version" && !minimumVersion.empty()) reasonJa += "、必要な版 " + minimumVersion + " 以上";
+        reasonJa += "）";
+    }
+    std::wstring stateText = W(stateJa);
+    if (!reasonJa.empty()) stateText += L"：" + W(reasonJa);
+    const char* fileState = json::find_value(item, "configFile");
+    std::string configState = Sx(fileState, "state"), configMessage = Sx(fileState, "message");
+    if (!configState.empty() && configState != "ok" && !configMessage.empty())
+        stateText += L"\r\n設定ファイル：" + W(configMessage);
+    set(ID_PLUGIN_STATE, stateText);
     std::wstring rowText;
     json::for_each_elem(json::find_value(item, "rows"), [&](const char* row) {
-        std::string label = Sx(row, "labelJa"); if (label.empty()) label = Sx(row, "label");
+        std::string label = Sx(row, "label");
         std::string value = Sx(row, "value"); if (!rowText.empty()) rowText += L"\r\n";
         rowText += W(label + ": " + value);
     });
-    set(ID_MOD_ROWS, rowText);
+    set(ID_PLUGIN_ROWS, rowText);
     std::vector<std::vector<std::wstring>> rows; const char* fields = json::find_value(g_cfgJson.c_str(), "fields");
     const char* cfg = json::find_value(g_cfgJson.c_str(), "config");
     json::for_each_elem(fields, [&](const char* f) {
-        if (Sx(f, "mod") != Sx(item, "id")) return;
+        if (Sx(f, "plugin") != Sx(item, "id")) return;
         bool gui = false; json::get_bool(f, "gui", gui); if (!gui) return;
         std::string key = Sx(f, "name"); double val = 0; json::get_num(cfg, key.c_str(), val);
         std::string typeText = Sx(f, "type");
-        std::string label = Sx(f, "labelJa"); if (label.empty()) label = Sx(f, "label");
+        std::string label = Sx(f, "label");
         char v[64]; snprintf(v, sizeof v, "%g", val);
         rows.push_back({ W(key), W(v), W(typeText), W(label) });
     });
-    HWND lv = H(ID_MOD_LV);
-    g_modFilling = true;                                          // check boxes set here are not user clicks
+    HWND lv = H(ID_PLUGIN_LV);
+    g_pluginFilling = true;                                       // check boxes set here are not user clicks
     lv_fill(lv, rows);
     for (int r = 0; r < (int)rows.size(); ++r) {
         UINT want = rows[r][2] == L"bool" ? INDEXTOSTATEIMAGEMASK(rows[r][1] != L"0" ? 2 : 1) : INDEXTOSTATEIMAGEMASK(0);
         if ((ListView_GetItemState(lv, r, LVIS_STATEIMAGEMASK) & LVIS_STATEIMAGEMASK) != want)
             ListView_SetItemState(lv, r, want, LVIS_STATEIMAGEMASK);
     }
-    g_modFilling = false;
+    g_pluginFilling = false;
 }
 
 static void render_status() {
@@ -351,7 +384,7 @@ static void render_status() {
     render_chips();
     EnableWindow(H(ID_RELAY_BTN), up && g_hooked);
     set(ID_RELAY_BTN, !up ? L"同期改善を開始" : g_relay ? L"同期改善を停止" : L"同期改善を開始");
-    render_mod_tab();
+    render_plugin_tab();
     if (!up) { set(ID_TRAFFIC_TXT, L"通信量: —"); set(ID_WALK_TXT, L"解析率: —"); return; }
     const char* walk = json::find_value(o, "walk"); const char* inj = json::find_value(o, "inject");
     double t8 = walk ? N(walk, "type8") : 0, full = walk ? N(walk, "full") : 0;
@@ -537,7 +570,7 @@ static void set_debug_ui(bool on) {
 static void build_ui() {
     // header
     g_tab = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, 12, 10, 888, 610, ID_TAB);
-    const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・キャプチャ", L"MOD" };
+    const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・キャプチャ", L"連携プラグイン" };
     for (int i = 0; i < kTabs - 1; i++) { TCITEMW it{}; it.mask = TCIF_TEXT; it.pszText = (LPWSTR)names[i]; SendMessageW(g_tab, TCM_INSERTITEMW, i, (LPARAM)&it); }
     const int X = 24, Y = 42, WID = 864;   // page area
 
@@ -593,21 +626,21 @@ static void build_ui() {
     mk(L"STATIC", L"", 0, X, Y + 138, WID, 18, ID_ST_DLL, 2);
     mk(L"STATIC", L"", 0, X, Y + 158, WID, 18, ID_ST_INI, 2);
     mk(L"BUTTON", L"開発者向け「デバッグ」タブを表示する (debugUi) — 通信遮断・テレポート等の実験操作。通常利用では OFF", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 200, WID, 22, ID_ST_DEBUG, 2);
-    mk(L"BUTTON", L"起動時に mods\\ の MOD DLL を読み込む (modsEnabled)", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 230, WID, 22, ID_ST_MODS, 2);
+    mk(L"BUTTON", L"起動時に plugins\\ の連携プラグインを読み込む (pluginsEnabled)", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 230, WID, 22, ID_ST_PLUGINS, 2);
 
-    // --- generic MOD page. The GUI only reads metadata and state over IPC.
-    mk(L"STATIC", L"ロード済み MOD の設定と診断を表示します。設定変更は即時反映され、保存すると swhook.ini の [mod.<id>] に記録されます。", 0, X, Y, WID, 24, ID_MOD_NOTE, kModTab);
-    mk(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, X, Y + 30, 360, 180, ID_MOD_SELECT, kModTab);
-    mk(L"STATIC", L"", 0, X + 380, Y + 32, WID - 380, 20, ID_MOD_STATE, kModTab);
-    mk(L"STATIC", L"", 0, X, Y + 62, WID, 124, ID_MOD_ROWS, kModTab);   // diagnostic rows: room for 7 lines
-    HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 192, WID, 220, ID_MOD_LV, kModTab, WS_EX_CLIENTEDGE);
+    // --- generic plug-in page. The GUI only reads metadata and state over IPC.
+    mk(L"STATIC", L"連携プラグインの設定と診断を表示します。設定変更は即時反映され、plugins\\<id>.ini に自動保存されます。設定ファイルの警告は状態欄に表示します。", 0, X, Y, WID, 24, ID_PLUGIN_NOTE, kPluginTab);
+    mk(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, X, Y + 30, 360, 180, ID_PLUGIN_SELECT, kPluginTab);
+    mk(L"STATIC", L"", 0, X + 380, Y + 32, WID - 380, 40, ID_PLUGIN_STATE, kPluginTab);
+    mk(L"STATIC", L"", 0, X, Y + 62, WID, 124, ID_PLUGIN_ROWS, kPluginTab);   // diagnostic rows: room for 7 lines
+    HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 192, WID, 220, ID_PLUGIN_LV, kPluginTab, WS_EX_CLIENTEDGE);
     lv_cols(ml, { {L"設定キー", 220}, {L"値", 100}, {L"型", 80}, {L"説明", 440} });
     // bool settings get a check box (click = config.set); the others keep the edit box below
     ListView_SetExtendedListViewStyle(ml, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES);
-    mk(L"STATIC", L"（設定を選択）", 0, X, Y + 424, 220, 22, ID_MOD_NAME, kModTab);
-    mk(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, X + 228, Y + 421, 150, 24, ID_MOD_EDIT, kModTab, WS_EX_CLIENTEDGE);
-    mk(L"BUTTON", L"適用", WS_TABSTOP | BS_PUSHBUTTON, X + 388, Y + 420, 80, 26, ID_MOD_APPLY, kModTab);
-    mk(L"STATIC", L"", 0, X, Y + 456, WID, 30, ID_MOD_HELP, kModTab);
+    mk(L"STATIC", L"（設定を選択）", 0, X, Y + 424, 220, 22, ID_PLUGIN_NAME, kPluginTab);
+    mk(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, X + 228, Y + 421, 150, 24, ID_PLUGIN_EDIT, kPluginTab, WS_EX_CLIENTEDGE);
+    mk(L"BUTTON", L"適用", WS_TABSTOP | BS_PUSHBUTTON, X + 388, Y + 420, 80, 26, ID_PLUGIN_APPLY, kPluginTab);
+    mk(L"STATIC", L"", 0, X, Y + 456, WID, 30, ID_PLUGIN_HELP, kPluginTab);
 
     // --- debug tab (developer only; the page always exists, its tab item only while debugUi=1)
     mk(L"STATIC", L"フリーズ調査用の実験操作です。実プレイヤーの受信内容を変えるので、了解を得た相手にだけ使ってください。操作はすべて captures\\*.log に記録されます。",
@@ -655,8 +688,8 @@ static void on_command(int id) {
         if (r == injector::Failed) MessageBoxW(g_wnd, (L"注入に失敗しました:\n" + W(err)).c_str(), L"SWMultiSync", MB_ICONERROR);
         poll(); break; }
     case ID_RELAY_BTN: ipc("relay.set", g_relay ? "\"enabled\":false" : "\"enabled\":true"); poll(); break;
-    case ID_MOD_APPLY: {
-        wchar_t key[128], value[64]; GetWindowTextW(H(ID_MOD_NAME), key, 128); GetWindowTextW(H(ID_MOD_EDIT), value, 64);
+    case ID_PLUGIN_APPLY: {
+        wchar_t key[128], value[64]; GetWindowTextW(H(ID_PLUGIN_NAME), key, 128); GetWindowTextW(H(ID_PLUGIN_EDIT), value, 64);
         if (key[0] && value[0]) { char k8[256]; WideCharToMultiByte(CP_UTF8, 0, key, -1, k8, sizeof k8, nullptr, nullptr); cfg_set(k8, _wtof(value)); poll(); }
         break; }
     case ID_VEH_CHK: g_showVeh = IsDlgButtonChecked(g_wnd, ID_VEH_CHK) == BST_CHECKED; g_vehJson.clear(); poll(); break;
@@ -717,7 +750,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 SetWindowTextW(H(ID_CFG_HELP), (std::wstring(help) + L"（初期値 " + def + L"）").c_str());
             }
         }
-        if (n->idFrom == ID_MOD_LV && n->code == LVN_ITEMCHANGED && !g_modFilling) {   // a bool's check box clicked
+        if (n->idFrom == ID_PLUGIN_LV && n->code == LVN_ITEMCHANGED && !g_pluginFilling) {   // a bool's check box clicked
             const NMLISTVIEW* lvn = reinterpret_cast<const NMLISTVIEW*>(lp);
             UINT was = lvn->uOldState & LVIS_STATEIMAGEMASK, now = lvn->uNewState & LVIS_STATEIMAGEMASK;
             if ((lvn->uChanged & LVIF_STATE) && lvn->iItem >= 0 && was && now && was != now) {
@@ -729,14 +762,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 }
             }
         }
-        if (n->idFrom == ID_MOD_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) {
+        if (n->idFrom == ID_PLUGIN_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) {
             int i = ListView_GetNextItem(n->hwndFrom, -1, LVNI_SELECTED);
             if (i >= 0) {
                 wchar_t key[128], val[64], type[64], help[512];
                 lv_get(n->hwndFrom, i, 0, key, 128); lv_get(n->hwndFrom, i, 1, val, 64);
                 lv_get(n->hwndFrom, i, 2, type, 64); lv_get(n->hwndFrom, i, 3, help, 512);
-                SetWindowTextW(H(ID_MOD_NAME), key); SetWindowTextW(H(ID_MOD_EDIT), val);
-                set(ID_MOD_HELP, fmtw(L"%s（%s）", help, type));
+                SetWindowTextW(H(ID_PLUGIN_NAME), key); SetWindowTextW(H(ID_PLUGIN_EDIT), val);
+                set(ID_PLUGIN_HELP, fmtw(L"%s（%s）", help, type));
             }
         }
         return 0; }

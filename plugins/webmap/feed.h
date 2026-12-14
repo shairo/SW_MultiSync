@@ -1,4 +1,4 @@
-// WebMap feed logic. This file depends only on the public MOD ABI and shared JSON helpers.
+// WebMap feed logic. This file depends only on the public plug-in ABI and shared JSON helpers.
 //
 // The addon (script.lua) reads server.getVehiclePos for every vehicle every 3 ticks and sends [id, x, y, z, qx, qy, qz, qw]
 // with its own counter tc (and ep = the addon generation, fl = 0 when nothing was queued in Stormworks). The world tick is
@@ -7,7 +7,7 @@
 // the track decides trust: 3 different vehicles that agree. Per vehicle, 3 disagreeing native poses in a row switch its
 // addon feed off. Design: docs/progress/webmap-vpos.md (sections 1 to 3).
 //
-// Holds no globals: the MOD owns one State and talks to the host only through SwHostApi.
+// Holds no globals: the plug-in owns one State and talks to the host only through SwHostApi.
 #pragma once
 #include <cstdint>
 #include <cstring>
@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
-#include "../../src/modapi/swmod.h"
+#include "../../src/pluginapi/swplugin.h"
 #include "../../src/common/json.h"
 
 namespace webmap {
@@ -84,14 +84,15 @@ struct State {
     uint64_t quatHits[kQuatOrders] = {};                           // ordering that matched (argmax |dot|, on a match)
     int quatOrder = 0;                                             // the ordering used for the feed (argmax quatHits, ties low)
     bool dropFed = false;                                          // the fed poses became suspect (K / ordering changed): on_batch drops them
-    bool lastOn = true;                                            // cfg.addonPoses at the previous batch (switched off: drop every fed pose)
     Diag diag[kDiagRing] = {}; int nDiag = 0, diagHead = 0;
     std::vector<Pend> pending;
     // ---- counters ----
     uint64_t badQuat = 0;
     uint64_t batches = 0, samples = 0, fed = 0, bad = 0, ignored = 0, staleBatches = 0, epChanges = 0, resets = 0;
     uint64_t arrSamples = 0, arrSkipped = 0, voteCount = 0, kindUpdates = 0, kindSkipped = 0;
-    bool cfgPoses = true, cfgMissile = true, cfgShip = false, cfgTank = false;
+    uint64_t receiveAtMs = 0;
+    bool haveReceiveAt = false;
+    bool cfgMissile = true, cfgShip = false, cfgTank = false;
     bool cfgSub = false, cfgAir = false, cfgOther = false;
 };
 
@@ -171,7 +172,7 @@ inline void on_world_reset(State& a) {
     a.anyEp = false; a.lastEp = 0; a.anyTc = false; a.lastTc = 0;
     a.kindOf.clear(); a.kindsKnown = false;
     memset(a.quatHits, 0, sizeof a.quatHits); a.quatOrder = 0;
-    a.nowT = 0; a.dropFed = true; a.lastOn = a.cfgPoses;
+    a.nowT = 0; a.dropFed = true;
 }
 
 // ---- the addon track ----
@@ -353,10 +354,13 @@ inline bool kind_on(const State& a, uint32_t V) {
     default:           return a.cfgOther;
     }
 }
+inline bool any_kind_on(const State& a) {
+    return a.cfgMissile || a.cfgShip || a.cfgTank || a.cfgSub || a.cfgAir || a.cfgOther;
+}
 
 // IPC `addon.poses`: {"cmd":"addon.poses","ep":E,"tc":N,"fl":F,"data":[[id,x,y,z,qx,qy,qz,qw],...]} ("ep", "fl" optional).
 // Every record is stored (the matching needs the track even before trust); a record is handed to relay18 only when K is
-// known, the addon is trusted, cfg.addonPoses is on, its kind is on and its vehicle is not bad. `nowTick` = the newest
+// known, the addon is trusted, its kind is on and its vehicle is not bad. `nowTick` = the newest
 // world tick seen (the arrival clock). Returns the number of records parsed, or -1 for a malformed batch; `fedOut` = the
 // records handed to relay18.
 inline int on_batch(State& a, const SwHostApi* host, void* hostContext, const char* line, uint32_t nowTick, int& fedOut) {
@@ -379,8 +383,6 @@ inline int on_batch(State& a, const SwHostApi* host, void* hostContext, const ch
     else a.arrSkipped++;
     // Parts of the batch this version does not use (turret / gun "bp", fake missiles "al" "fk" "pk"): counted only.
     if (json::find_value(line, "bp") || json::find_value(line, "al") || json::find_value(line, "fk") || json::find_value(line, "pk")) a.ignored++;
-    if (!a.cfgPoses && a.lastOn) a.dropFed = true;
-    a.lastOn = a.cfgPoses;
     if (a.dropFed) { host->drop_all_external(hostContext); a.dropFed = false; }
     int parsed = 0;
     const bool tr = trusted(a);                                     // once per batch (it counts the recent matches)
@@ -405,7 +407,7 @@ inline int on_batch(State& a, const SwHostApi* host, void* hostContext, const ch
         h.s[h.head] = smp; h.head = (h.head + 1) % kRing; if (h.n < kRing) h.n++;
         // Not fed (switched off, kind off, vehicle bad, not trusted): what the addon fed before is taken out of relay18's
         // history, so it does not go on predicting from poses no longer vouched for (the native stream takes over).
-        if (!tr || !a.cfgPoses) { host->drop_external(hostContext, V); return; }
+        if (!tr) { host->drop_external(hostContext, V); return; }
         if (!kind_on(a, V)) { a.kindSkipped++; host->drop_external(hostContext, V); return; }
         if (h.bad) { host->drop_external(hostContext, V); return; }
         int64_t t = (int64_t)tc + a.k;
@@ -438,7 +440,7 @@ inline SwResult write_value(const SwHostApi* host, void* context, SwWriteSink* s
     SwText t{}; t.size = sizeof t; t.bytes = (uint32_t)strlen(key); t.data = key;
     return host->write_field(context, sink, &t, value);
 }
-inline void write_status(const State& a, const SwHostApi* host, void* hostContext, SwWriteSink* sink) {
+inline void write_status(const State& a, const SwHostApi* host, void* hostContext, SwWriteSink* sink, uint64_t nowMs) {
     std::vector<double> ds; std::vector<double> dots;
     double dMin = 0;
     for (int i = 0; i < a.nDiag; i++) {
@@ -448,11 +450,11 @@ inline void write_status(const State& a, const SwHostApi* host, void* hostContex
     }
     int vehBad = 0; for (const auto& kv : a.veh) if (kv.second.bad) vehBad++;
     SwExternalCounters c{}; c.size = sizeof c; host->get_external_counters(hostContext, &c);
-#define WM_U64(k, x) do { SwValue v{}; v.size = sizeof v; v.type = SWMOD_VALUE_U64; v.u64 = (uint64_t)(x); write_value(host, hostContext, sink, k, &v); } while (0)
-#define WM_I64(k, x) do { SwValue v{}; v.size = sizeof v; v.type = SWMOD_VALUE_I64; v.i64 = (int64_t)(x); write_value(host, hostContext, sink, k, &v); } while (0)
-#define WM_BOOL(k, x) do { SwValue v{}; v.size = sizeof v; v.type = SWMOD_VALUE_BOOL; v.i64 = (x) ? 1 : 0; write_value(host, hostContext, sink, k, &v); } while (0)
-#define WM_F64(k, x) do { SwValue v{}; v.size = sizeof v; v.type = SWMOD_VALUE_F64; v.f64 = (double)(x); write_value(host, hostContext, sink, k, &v); } while (0)
-#define WM_TEXT(k, x) do { const char* z = (x); SwValue v{}; v.size = sizeof v; v.type = SWMOD_VALUE_TEXT; v.text = SwText{sizeof(SwText), (uint32_t)strlen(z), z}; write_value(host, hostContext, sink, k, &v); } while (0)
+#define WM_U64(k, x) do { SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_U64; v.u64 = (uint64_t)(x); write_value(host, hostContext, sink, k, &v); } while (0)
+#define WM_I64(k, x) do { SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_I64; v.i64 = (int64_t)(x); write_value(host, hostContext, sink, k, &v); } while (0)
+#define WM_BOOL(k, x) do { SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_BOOL; v.i64 = (x) ? 1 : 0; write_value(host, hostContext, sink, k, &v); } while (0)
+#define WM_F64(k, x) do { SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_F64; v.f64 = (double)(x); write_value(host, hostContext, sink, k, &v); } while (0)
+#define WM_TEXT(k, x) do { const char* z = (x); SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_TEXT; v.text = SwText{sizeof(SwText), (uint32_t)strlen(z), z}; write_value(host, hostContext, sink, k, &v); } while (0)
     WM_U64("batches", a.batches); WM_U64("samples", a.samples); WM_U64("fed", a.fed); WM_U64("bad", a.bad); WM_U64("badQuat", a.badQuat); WM_U64("ignored", a.ignored);
     WM_U64("staleBatches", a.staleBatches); WM_U64("epChanges", a.epChanges); WM_U64("resets", a.resets);
     WM_BOOL("offsetKnown", a.kKnown); WM_I64("offset", a.k); WM_TEXT("source", source_name(a));
@@ -461,7 +463,7 @@ inline void write_status(const State& a, const SwHostApi* host, void* hostContex
     WM_U64("vehBadRecent", recent(a.badRecent, a.nowT));
     WM_I64("quatOrder", a.quatOrder);
     { uint64_t hits[kQuatOrders]; for (int i = 0; i < kQuatOrders; ++i) hits[i] = a.quatHits[i];
-      SwValue v{}; v.size = sizeof v; v.type = SWMOD_VALUE_U64_ARRAY; v.u64_items = hits; v.count = kQuatOrders;
+      SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_U64_ARRAY; v.u64_items = hits; v.count = kQuatOrders;
       write_value(host, hostContext, sink, "quatHits", &v); }
     WM_U64("matchOk", a.matchOk); WM_U64("matchBad", a.matchBad); WM_U64("matchBand", a.matchBand);
     WM_F64("dMin", dMin); WM_F64("dMedian", median_of(ds)); WM_F64("dotMedian", median_of(dots));
@@ -470,6 +472,9 @@ inline void write_status(const State& a, const SwHostApi* host, void* hostContex
     WM_U64("addonSamples", c.samples); WM_U64("addonNoTmpl", c.no_template); WM_U64("addonIdle", c.idle);
     WM_U64("addonHeavy", c.heavy_not_zero); WM_U64("addonOld", c.old); WM_U64("addonDropped", c.dropped); WM_U64("addonGone", c.gone);
     WM_U64("addonStale", c.stale); WM_U64("addonHandback", c.handback); WM_U64("emptyStops", c.empty_stops);
+    if (a.haveReceiveAt) WM_U64("receiveAgeMs", nowMs >= a.receiveAtMs ? nowMs - a.receiveAtMs : 0);
+    WM_U64("sentEntries", c.sent_entries);
+    if (c.last_sent_age_ms != UINT64_MAX) WM_U64("lastSentAgeMs", c.last_sent_age_ms);
 #undef WM_U64
 #undef WM_I64
 #undef WM_BOOL

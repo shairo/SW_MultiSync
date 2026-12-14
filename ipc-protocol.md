@@ -1,4 +1,4 @@
-# swhook 制御コマンド（IPC）リファレンス — プロトコル v2
+# swhook 制御コマンド（IPC）リファレンス — プロトコル v3
 
 `swhook.dll` が受け付けるコマンドと、それぞれが返す内容の一覧です。同梱の GUI（SWMultiSync.exe）と
 `swctl.exe` も、ここにあるコマンドだけで動いています。ほかのツールから操作するときも同じものを使います。
@@ -12,11 +12,11 @@
 - 接続はつなぎっぱなしで使えます。空行は無視します。64 KB を超える行が来ると切断します。
 - `GET ` / `POST ` で始まる接続には HTTP の `501` を返します（将来の HTTP 対応のための予約）。
 - **数値**：カウンターは DLL を読み込んでからの**累計**です。秒あたりの値は、`nowMs`（ミリ秒の時刻）と一緒に2回取って差を取って求めてください。
-- **プロトコル番号**：`ping` の `protocol` です。要求や返事の形が変わると上がります（0.3.0 で 2）。
+- **プロトコル番号**：`ping` の `protocol` です。要求や返事の形が変わると上がります（連携プラグインの導入で 3）。
 
 ```
 → {"cmd":"ping"}
-← {"ok":true,"version":"0.3.0","protocol":2,"pid":21236,"hooked":true}
+← {"ok":true,"version":"0.3.0","protocol":3,"pid":21236,"hooked":true}
 ```
 
 ## コマンド一覧
@@ -49,7 +49,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 ```
 → {"cmd":"ping"}
-← {"ok":true,"version":"0.3.0","protocol":2,"pid":21236,"hooked":true}
+← {"ok":true,"version":"0.3.0","protocol":3,"pid":21236,"hooked":true}
 ```
 
 | 項目 | 内容 |
@@ -65,14 +65,14 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 ```
 → {"cmd":"status"}
-← {"ok":true,"version":"0.3.0","protocol":2,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
+← {"ok":true,"version":"0.3.0","protocol":3,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
    "hooked":true,"hookError":"","host":"server64","sendResults":{"1":{"calls":460,"bytes":19089}},
    "relay":false,"capturing":false,"captureFile":"","captureBytes":0,
    "logFile":"C:\\...\\captures\\session_20261213_183839.log","walkFailFile":"",
    "ipcPort":28215,"ipcClients":1,"ipcRequests":3,"serverTick":959341,"serverTickMs":99054359,"peerCount":1,"vehicleCount":0,
    "walk":{"type8":460,"full":460,"partial":0,"dumped":0},
    "inject":{"sends":0,"appended":0,"rewritten":0,"bytes":0},
-   "relayStats":{"on":false,"activePairs":0, ...},"mods":[],
+   "relayStats":{"on":false,"activePairs":0, ...},"plugins":[],
    "seq":921,"marks":0,
    "config":{"gap":5,"budgetWindow":60, ...}}
 ```
@@ -130,7 +130,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 **`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
 
-**`mods[]`** はロード順の配列です。成功した MOD は `file`、`id`、`name`、`version`、`abiMajor`、`abiMinor`、`state:"active"`、登録した `commands[]`、GUI の `rows[]`、MOD 固有の `data{}` を持ちます。ロードに失敗した候補は `file`、`state:"failed"`、`error` を持ちます。コールバック障害で無効になった MOD は `state:"disabled"` です。MOD がない場合は空配列です。WebMap の診断値は `id:"webmap"` の要素の `data` にあります。トップレベルの `status.addon` はありません。
+**`plugins[]`** は有効化順の項目、その後に失敗・隔離された候補が続く配列です。項目には `file`、取得できた場合は `id`・`name`・`version`・`abiMajor`・`abiMinor`、`state` と `reasonCode` があります。有効項目は登録済み `commands[]`、診断行 `rows:[{key,label,value}]`、プラグイン固有 `data{}`、設定ファイルの `{state,message}`、依存 `dependencies[]` を持ちます。`state` は `active`、`failed`、実行中に隔離した `disabled` です。失敗の機械判定は `reasonCode` を使います。`status.plugins[]` と `stats.get.plugins[]` の形は同じです。プラグインがない場合は空配列です。WebMap の診断値は `id:"webmap"` の要素にあります。
 
 WebMap の `data{…}`：`batches`・`samples`（受け取った記録）・`fed`（中継に渡した数）・`bad`（読めなかった記録）・`badQuat`（四元数の長さが 0.9〜1.1 の外で捨てた記録。読み取りの失敗）・
 `ignored`（読み捨てた `bp` などの回数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、K は `offsetKnown` `offset` `source`
@@ -139,7 +139,7 @@ WebMap の `data{…}`：`batches`・`samples`（受け取った記録）・`fed
 `dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindVehicles`（一覧の台数）・`kindUpdates`・`kindSkipped`、
 中継側で受け入れなかった数の `addonSamples`（受け入れた）・`addonNoTmpl`・`addonIdle`・`addonHeavy`・`addonOld`、
 `addonDropped`（使うのをやめて捨てた履歴）・`addonGone`（その人に車両が届かなくなって足さなかった数）・`addonStale`（1秒アドオンの位置が来ず捨てた履歴。Bridge が止まった）・
-`addonHandback`（ゲームの位置に戻った履歴）・`emptyStops`（履歴が空になって止めた中継）。
+`addonHandback`（ゲームの位置に戻った履歴）・`emptyStops`（履歴が空になって止めた中継）・`receiveAgeMs`（最後に処理した姿勢束からの経過。受信前は省略）・`sentEntries`（Steam が受理した WebMap 由来の追記数）・`lastSentAgeMs`（最後に受理された追記からの経過。未送信なら省略）。配信の計数は診断専用で、中継の判断には使いません。
 
 ## `stats.get`
 
@@ -207,8 +207,8 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 
 ## `addon.poses`
 
-WebMap MOD に登録された命令です（Bridge が送ります）。WebMap MOD がロードされていると車両の姿勢を受け取り、K（Bridge の tc からワールド tick への差）が決まり、
-ゲームの送る位置と照合が取れた後は、遠くの車両の中継の元データになります（設定 `webmap.addonPoses`）。WebMap MOD がなければ通常の unknown-command 応答です。
+WebMap プラグインに登録された命令です（Bridge が送ります）。WebMap プラグインがロードされていると車両の姿勢を受け取り、K（Bridge の tc からワールド tick への差）が決まり、
+ゲームの送る位置と照合が取れた後は、遠くの車両の中継の元データになります。六つの種類設定 `webmap.addonMissile`、`webmap.addonShip`、`webmap.addonTank`、`webmap.addonSub`、`webmap.addonAir`、`webmap.addonOther` のどれかが ON なら、その種類に合う車両を使います。全て OFF にすると WebMap 所有の外部履歴を破棄し、その後の束は中継に追加しません。WebMap プラグインがなければ通常の unknown-command 応答です。
 
 ```
 → {"cmd":"addon.poses","ep":3,"tc":12000,"fl":0,"data":[[16,4011.7,9.6,-5934.8,0,0.7,0,0.7]]}
@@ -219,13 +219,13 @@ WebMap MOD に登録された命令です（Bridge が送ります）。WebMap M
 - `ep`（任意）：アドオンの世代。変わると K を決め直します。`fl`（任意）：`0` = 送るものが溜まっていなかった（到着時刻から K を推定する材料）。
 - `records`：読めた車両の数。`fed`：中継に渡した数（K が決まり、照合が取れ、その車両の種類が ON で、照合が外れていない場合だけ）。
 - `offsetKnown` / `offset`：今の K。
-- `bp` `al` `fk` `pk` は今は読み捨てて `status.mods[]` の WebMap `data.ignored` で数えるだけです。
+- `bp` `al` `fk` `pk` は今は読み捨てて `status.plugins[]` の WebMap `data.ignored` で数えるだけです。
 - 1行は 64 KB まで（おおむね 500 台分）。超えると接続を切られます。
 - 形式が違うと `{"ok":false,"error":"need tc and data[[id,x,y,z,qx,qy,qz,qw],...]"}`。
 
 ## `addon.kinds`
 
-WebMap MOD に登録された命令です。車両の種類の一覧（MapViewer 由来、Bridge が送ります）を毎回まるごと置き換えます。一覧にない車両は「Other」です。
+WebMap プラグインに登録された命令です。車両の種類の一覧（MapViewer 由来、Bridge が送ります）を毎回まるごと置き換えます。一覧にない車両は「そのほか」です。
 一度も来ていないときは、すべての車両が「Other」です（`webmap.addonOther` が ON のときだけ使います）。
 
 ```
@@ -280,43 +280,46 @@ WebMap MOD に登録された命令です。車両の種類の一覧（MapViewer
 | `fields[].name` | 項目名 |
 | `fields[].type` | `int` か `double` |
 | `fields[].startupOnly` | `true` の項目は DLL を入れたときにだけ使われます（下の注意） |
-| `fields[].default` | 初期値（ini に書いていないときの値） |
-| `fields[].help` | 説明（英語） |
-| `fields[].mod` | MOD が所有する設定の場合の MOD ID。基底設定では省略 |
-| `fields[].label` `labelJa` | MOD 設定の表示名（英語・日本語） |
-| `fields[].min` `max` `gui` | MOD 設定の範囲と GUI 表示の有無 |
+| `fields[].default` | 初期値（プラグイン用 ini に書いていないときの値） |
+| `fields[].help` | 日本語の説明 |
+| `fields[].plugin` | プラグインが所有する設定の場合の ID。基底設定では省略 |
+| `fields[].label` | プラグイン設定の日本語表示名 |
+| `fields[].min` `max` `gui` | プラグイン設定の範囲と GUI 表示の有無 |
 
-MOD 設定の `config` キーは `webmap.addonTank` のような `<mod-id>.<key>` です。WebMap の設定は `swhook.ini` の `[mod.webmap]` 節に保存されます。節のない旧 `addonTank=1` などは読み込み時の予備として受け付け、正式な節に同じキーがあれば節の値を優先します。
+プラグイン設定の `config` キーは `webmap.addonTank` のような `<plugin-id>.<key>` です。値は `plugins\<id>.ini` に保存されます。UTF-8（先頭 BOM 可）、無節の `key = value` 形式で、未知の行とコメントは保存時に保たれます。旧ルートキーや `[mod.<id>]` 節は読み込みません。
 
 各項目の意味は [swhook.ini](swhook.ini) のコメントにもあります。
 
 ## `config.set`
 
-設定を1つ変えます。すぐ効きますが、ini には残りません（残すには `config.save`）。
+設定を1つ変えます。本体設定はメモリに反映され、`config.save` で `swhook.ini` に保存します。プラグイン設定は成功した時点で、対象プラグインの ini に即時保存されます。
 
 ```
 → {"cmd":"config.set","key":"gap","value":4}
 ← {"ok":true,"key":"gap","value":4,"startupOnly":false}
 → {"cmd":"config.set","key":"webmap.addonTank","value":1}
 ← {"ok":true,"key":"webmap.addonTank","value":1,"startupOnly":false}
+→ {"cmd":"config.set","plugin":"webmap","defaults":true}
+← {"ok":true,"plugin":"webmap","config":{"webmap.addonMissile":1,"webmap.addonShip":0,...}}
 ```
 
-- `value` は数値です。範囲外の値は丸められ、返事の `value` に実際に入った値が返ります。
+- `value` は数値です。型・範囲が合わない値は拒否されます。
 - 知らない項目名には `{"ok":false,"error":"unknown key"}`。
-- **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi` `modsEnabled`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
+- プラグインの全設定を既定値に戻すには `plugin` と `defaults:true` を指定します。
+- **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi` `pluginsEnabled`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
   動いている間の同期改善と記録は `relay.set` / `capture.*` で切り替えます。ポートは入れ直しが必要です。
 
 ## `config.reload` / `config.save`
 
 ```
 → {"cmd":"config.reload"}
-← {"ok":true,"keys":15,"config":{...}}
+← {"ok":true,"keys":15,"pluginResults":[{"id":"webmap","state":"ok","changed":true}],"config":{...}}
 → {"cmd":"config.save"}
 ← {"ok":true,"path":"C:\\...\\swhook.ini"}
 ```
 
-- `config.reload`：swhook.ini を読み直してすぐ反映します。`keys` は読み込んだ項目の数。ファイルがなければ `"error":"swhook.ini not found"`。
-- `config.save`：今の値を swhook.ini に書きます。コメントや並びを保ち、本体の値とロード済み MOD の値をそれぞれの節に書きます。失敗すると `"error":"write failed"`。
+- `config.reload`：swhook.ini と有効な全プラグインの ini を読み直します。返事の `pluginResults` に各プラグインの `id,state,changed,error?` が入ります。問題のあるプラグインは直前の実効値を維持し、他の設定とプラグインは反映します。
+- `config.save`：今の本体設定だけを swhook.ini に書きます。プラグイン設定には触れません。コメントや未知の行は保たれます。
 
 ## `say`
 

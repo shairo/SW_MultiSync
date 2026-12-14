@@ -23,6 +23,7 @@ copy /y build\swctl.exe      "%STAGE%\" >nul
 copy /y build\swhook.dll     "%STAGE%\" >nul
 copy /y packaging\README_*.txt "%STAGE%\" >nul
 copy /y ipc-protocol.md      "%STAGE%\" >nul
+copy /y plugin-api.md        "%STAGE%\" >nul
 rem Distribution ini = the repo ini with relay auto-ON (hands-off for end users). Dev keeps relay=0.
 powershell -NoProfile -Command "(Get-Content -Raw swhook.ini) -replace '(?m)^relay\s*=\s*\d+', 'relay    = 1' | Set-Content -NoNewline -Encoding UTF8 '%STAGE%\swhook.ini'"
 if errorlevel 1 (echo ini failed & exit /b 1)
