@@ -45,6 +45,10 @@ namespace {
 
 int g_fail = 0;
 void fail(const char* what) { g_fail++; printf("  FAIL: %s\n", what); }
+// --dump FILE: one line per delivered batch (its reply) and per edited frame (FNV-1a 64 of every output byte), so a
+// refactor can be checked for byte-identical output against a baseline taken before it.
+static FILE* g_dump = nullptr;
+static uint64_t fnv64(const uint8_t* p, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; } return h; }
 
 struct Event { uint8_t dir = 0; uint64_t sid = 0; int32_t ch = 0; uint32_t orig = 0, stored = 0; std::vector<uint8_t> buf; };
 bool read_event(FILE* f, Event& e) {
@@ -103,7 +107,7 @@ struct Batch { uint32_t tc; uint32_t arrival; bool fl; };
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T] [--stop-at T] [--badquat] [--other0]\n"); return 1; }
+    if (argc < 2) { printf("usage: test_addon <file.swcap> [--K n] [--fl1] [--corrupt] [--off-at T] [--stop-at T] [--badquat] [--other0] [--dump FILE]\n"); return 1; }
     uint32_t stopAt = 0; bool stopSeen = false; uint32_t stopTick = 0; uint64_t afterStop = 0; bool badquat = false; uint64_t emptyActive = 0;
     uint32_t K = 12345; bool fl1 = false, corrupt = false; uint32_t offAt = 0; bool other0 = false; bool offSeen = false; uint32_t offTick = 0; uint64_t afterOff = 0;
     for (int i = 2; i < argc; i++) {
@@ -111,6 +115,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--corrupt")) corrupt = true;
         else if (!strcmp(argv[i], "--K") && i + 1 < argc) { K = (uint32_t)strtoul(argv[++i], nullptr, 10); }
         else if (!strcmp(argv[i], "--other0")) other0 = true;
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) { g_dump = fopen(argv[++i], "w"); if (!g_dump) { printf("cannot write dump\n"); return 1; } }
         else if (!strcmp(argv[i], "--badquat")) badquat = true;
         else if (!strcmp(argv[i], "--stop-at") && i + 1 < argc) { stopAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }
         else if (!strcmp(argv[i], "--off-at") && i + 1 < argc) { offAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }
@@ -237,6 +242,8 @@ int main(int argc, char** argv) {
         fedOut += (uint64_t)fed;
         if (a.kKnown && !knownSeen) { knownSeen = true; knownAt = b.arrival; knownSrc = addon::source_name(a); }
         if (addon::trusted(a) && !trustSeen) { trustSeen = true; trustAt = b.arrival; }
+        if (g_dump) fprintf(g_dump, "B %u n=%d fed=%d known=%d k=%lld trusted=%d\n", b.arrival, n, fed, a.kKnown ? 1 : 0,
+                            (long long)a.k, addon::trusted(a) ? 1 : 0);
     };
 
     // ---- pass 3: replay ----
@@ -289,6 +296,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (!good) rewriteBad++;
+                    if (g_dump) fprintf(g_dump, "R %llu %u %u %016llx\n", (unsigned long long)e.sid, ftick, nc, (unsigned long long)fnv64(c, nc));
                     free(c);
                 }
                 continue;
@@ -309,6 +317,7 @@ int main(int argc, char** argv) {
             }
             if (!c) continue;
             t8Edited++;
+            if (g_dump) fprintf(g_dump, "A %llu %u %u %016llx\n", (unsigned long long)e.sid, tick, nc, (unsigned long long)fnv64(c, nc));
             bool prefOk = nc > stored && rec::U32(c, (int)nc, 0) == 0 && rec::U32(c, (int)nc, 4) == nc - 8 &&
                           rec::U32(c, (int)nc, 8) == rec::U32(buf, (int)stored, 8) + 1 &&
                           memcmp(c + 12, buf + 12, stored - 12) == 0;
@@ -453,6 +462,7 @@ int main(int argc, char** argv) {
             if (!r.cnt.addonDropped) fail("no addon history dropped after addonPoses was switched off");
         }
     }
+    if (g_dump) fclose(g_dump);
     if (g_fail) { printf("RESULT: FAIL (%d checks)\n", g_fail); return 2; }
     printf(corrupt ? "RESULT: ok (negative control: the corrupt addon is refused)\n" : "RESULT: ok\n");
     return 0;

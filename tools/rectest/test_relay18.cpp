@@ -3,7 +3,7 @@
 //   2. replay of a .swcap in order (ch2 msgType 18 frames -> on_ch2, type-8 frames -> on_type8 + apply_type8), checking
 //      every edit made on the way, and comparing each (recipient, vehicle) sample stream with and without the relay:
 //      holes longer than kMaxHole ticks are where the client freezes the vehicle.
-// Usage: test_relay18 <file.swcap> [--off] [--gap N] [--legacy|--pre1528]
+// Usage: test_relay18 <file.swcap> [--off] [--gap N] [--dump FILE] [--legacy|--pre1528]
 // Build: cl /std:c++17 /O2 /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /Fe:build\test_relay18.exe /Fo:build\ tools\rectest\test_relay18.cpp
 // Exit code: 0 = all checks pass, 2 = a violation (each printed), 1 = usage / I/O error.
 #include <cstdio>
@@ -297,13 +297,18 @@ static int run_unit_tests() {
 
 // ---------- capture replay ----------
 struct PairStream { std::vector<uint32_t> nat, added; };
+// --dump FILE: one line per edited frame (FNV-1a 64 of every output byte), for byte-identical checks across refactors.
+static FILE* g_dump = nullptr;
+static uint64_t fnv64(const uint8_t* q, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= q[i]; h *= 1099511628211ull; } return h; }
+
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: test_relay18 <file.swcap> [--off] [--gap N] [--legacy|--pre1528]\n"); return 1; }
+    if (argc < 2) { printf("usage: test_relay18 <file.swcap> [--off] [--gap N] [--dump FILE] [--legacy|--pre1528]\n"); return 1; }
     bool off = false; int gap = 5;
     for (int i = 2; i < argc; i++) {
         rec::era_flag(argv[i]);
         if (!strcmp(argv[i], "--off")) off = true;
         else if (!strcmp(argv[i], "--gap") && i + 1 < argc) gap = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) g_dump = fopen(argv[++i], "w");
     }
     int unit = run_unit_tests();
     if (unit) { printf("RESULT: FAIL (unit)\n"); return 2; }
@@ -354,6 +359,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!good) chkRewriteBad++;
+                if (g_dump) fprintf(g_dump, "R %llu %u %u %016llx\n", (unsigned long long)sid, ftick, nc, (unsigned long long)fnv64(c, nc));
                 free(c);
             }
             for (int i = 0; i < w.entries; i++) running[{ sid, es[i].vehicleId }] = is_active(st, sid, es[i].vehicleId);
@@ -368,6 +374,7 @@ int main(int argc, char** argv) {
             uint8_t* c = apply_type8(st, p, sid, tick, buf.data(), stored, nc, &log);
             if (!c) continue;
             t8Edited++;
+            if (g_dump) fprintf(g_dump, "A %llu %u %u %016llx\n", (unsigned long long)sid, tick, nc, (unsigned long long)fnv64(c, nc));
             bool prefOk = nc > stored && rec::U32(c, (int)nc, 0) == 0 && rec::U32(c, (int)nc, 4) == nc - 8 &&
                           rec::U32(c, (int)nc, 8) == rec::U32(buf.data(), (int)stored, 8) + 1 &&
                           memcmp(c + 12, buf.data() + 12, stored - 12) == 0;
@@ -437,6 +444,7 @@ int main(int argc, char** argv) {
         { "no added entry after a same-tick native", chkSameTick }, { "ch2 edit: X -> gap / stop flag on runs only", chkRewriteBad } };
     uint64_t total = 0;
     for (auto& r : rows) { printf("  check %-42s %s (%llu)\n", r.name, r.v ? "FAIL" : "ok", (unsigned long long)r.v); total += r.v; }
+    if (g_dump) fclose(g_dump);
     if (total) { printf("RESULT: FAIL (%llu violations)\n", (unsigned long long)total); return 2; }
     printf("RESULT: ok\n");
     return 0;
