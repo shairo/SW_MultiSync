@@ -10,8 +10,145 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cmath>
+#include <vector>
 
 namespace json {
+
+// Strict length-independent object reader for the GUI plug-in bridge. It validates complete
+// JSON values and rejects duplicate top-level names without changing the legacy find_value path.
+struct ObjectField { std::string name, raw; };
+
+namespace strict_detail {
+struct Parser {
+    const char* p; const char* end; unsigned depth = 0;
+    Parser(const char* s, size_t n) : p(s), end(s + n) {}
+    void ws() { while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p; }
+    static void utf8(std::string& out, unsigned cp) {
+        if (cp <= 0x7f) out += (char)cp;
+        else if (cp <= 0x7ff) { out += (char)(0xc0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3f)); }
+        else if (cp <= 0xffff) { out += (char)(0xe0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3f)); out += (char)(0x80 | (cp & 0x3f)); }
+        else { out += (char)(0xf0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3f)); out += (char)(0x80 | ((cp >> 6) & 0x3f)); out += (char)(0x80 | (cp & 0x3f)); }
+    }
+    bool hex4(unsigned& value) {
+        if (end - p < 4) return false; value = 0;
+        for (int i = 0; i < 4; ++i) {
+            unsigned char c = (unsigned char)*p++; unsigned d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return false;
+            value = (value << 4) | d;
+        }
+        return true;
+    }
+    bool string(std::string* decoded = nullptr) {
+        if (p == end || *p++ != '"') return false;
+        while (p < end) {
+            unsigned char c = (unsigned char)*p++;
+            if (c == '"') return true;
+            if (c < 0x20) return false;
+            if (c != '\\') { if (decoded) *decoded += (char)c; continue; }
+            if (p == end) return false;
+            switch (*p++) {
+            case '"': if (decoded) *decoded += '"'; break;
+            case '\\': if (decoded) *decoded += '\\'; break;
+            case '/': if (decoded) *decoded += '/'; break;
+            case 'b': if (decoded) *decoded += '\b'; break;
+            case 'f': if (decoded) *decoded += '\f'; break;
+            case 'n': if (decoded) *decoded += '\n'; break;
+            case 'r': if (decoded) *decoded += '\r'; break;
+            case 't': if (decoded) *decoded += '\t'; break;
+            case 'u': {
+                unsigned cp; if (!hex4(cp)) return false;
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if (end - p < 6 || p[0] != '\\' || p[1] != 'u') return false;
+                    p += 2; unsigned lo; if (!hex4(lo) || lo < 0xdc00 || lo > 0xdfff) return false;
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) return false;
+                if (decoded) utf8(*decoded, cp);
+                break;
+            }
+            default: return false;
+            }
+        }
+        return false;
+    }
+    bool number() {
+        const char* start = p;
+        if (p < end && *p == '-') ++p;
+        if (p == end) return false;
+        if (*p == '0') ++p;
+        else { if (*p < '1' || *p > '9') return false; while (p < end && *p >= '0' && *p <= '9') ++p; }
+        if (p < end && *p == '.') { ++p; const char* d = p; while (p < end && *p >= '0' && *p <= '9') ++p; if (p == d) return false; }
+        if (p < end && (*p == 'e' || *p == 'E')) { ++p; if (p < end && (*p == '+' || *p == '-')) ++p; const char* d = p; while (p < end && *p >= '0' && *p <= '9') ++p; if (p == d) return false; }
+        return p != start;
+    }
+    bool value() {
+        ws(); if (p == end || ++depth > 64) return false;
+        bool ok = false;
+        if (*p == '"') ok = string();
+        else if (*p == '{') {
+            ++p; ws(); ok = true;
+            if (p < end && *p == '}') ++p;
+            else for (;;) {
+                std::string key; if (!string(&key)) { ok = false; break; }
+                ws(); if (p == end || *p++ != ':') { ok = false; break; }
+                if (!value()) { ok = false; break; }
+                ws(); if (p == end) { ok = false; break; }
+                if (*p == '}') { ++p; break; }
+                if (*p++ != ',') { ok = false; break; }
+                ws();
+            }
+        } else if (*p == '[') {
+            ++p; ws(); ok = true;
+            if (p < end && *p == ']') ++p;
+            else for (;;) {
+                if (!value()) { ok = false; break; }
+                ws(); if (p == end) { ok = false; break; }
+                if (*p == ']') { ++p; break; }
+                if (*p++ != ',') { ok = false; break; }
+            }
+        } else if (end - p >= 4 && memcmp(p, "true", 4) == 0) { p += 4; ok = true; }
+        else if (end - p >= 5 && memcmp(p, "false", 5) == 0) { p += 5; ok = true; }
+        else if (end - p >= 4 && memcmp(p, "null", 4) == 0) { p += 4; ok = true; }
+        else ok = number();
+        --depth; return ok;
+    }
+};
+}
+
+inline bool scan_object(const std::string& input, std::vector<ObjectField>& fields) {
+    fields.clear();
+    strict_detail::Parser p(input.data(), input.size()); p.ws();
+    if (p.p == p.end || *p.p++ != '{') return false;
+    p.ws();
+    if (p.p < p.end && *p.p == '}') { ++p.p; p.ws(); return p.p == p.end; }
+    for (;;) {
+        std::string name; if (!p.string(&name)) return false;
+        for (const ObjectField& old : fields) if (old.name == name) return false;
+        p.ws(); if (p.p == p.end || *p.p++ != ':') return false; p.ws();
+        const char* start = p.p;
+        if (!p.value()) return false;
+        fields.push_back({ std::move(name), std::string(start, p.p) });
+        p.ws(); if (p.p == p.end) return false;
+        if (*p.p == '}') { ++p.p; p.ws(); return p.p == p.end; }
+        if (*p.p++ != ',') return false;
+        p.ws();
+    }
+}
+
+inline bool value_span(const char* input, size_t available, size_t& used) {
+    if (!input || !available) return false;
+    strict_detail::Parser parser(input, available); parser.ws();
+    const char* start = parser.p;
+    if (!parser.value()) return false;
+    used = (size_t)(parser.p - start); return used != 0;
+}
+
+inline const std::string* object_value(const std::vector<ObjectField>& fields, const char* name) {
+    for (const ObjectField& f : fields) if (f.name == name) return &f.raw;
+    return nullptr;
+}
 
 inline void escape_into(std::string& o, const char* s) {
     for (; *s; ++s) {

@@ -1,17 +1,21 @@
 # 連携プラグイン API
 
-`src/pluginapi/swplugin.h` は `swhook.dll` と連携プラグイン DLL が共有する唯一のサーバー ABI 定義です。GUI 用 ABI は第2回の対象で、この版にはありません。
+`src/pluginapi/swplugin.h` は `swhook.dll` と連携プラグイン DLL が共有するサーバー ABI 定義です。GUI の専用画面は独立した `src/pluginapi/swplugin_gui.h` の ABI を使います。二つの ABI の版は別々に管理します。
 
 ## 配置と公開関数
 
 `swhook.dll` と同じディレクトリに `plugins\` を作り、`<id>.dll` を置きます。`pluginsEnabled=1` のとき、起動時に `plugins\*.dll` をファイル名順で列挙します。既定値は有効です。DLL の探索先はプラグイン DLL のディレクトリと Windows の System32 に限定します。
 
-DLL は次の二つだけを公開してください。
+サーバー側のプラグイン API として次の二つを必ず公開してください。
 
 - `swplugin_describe` — 副作用を起こさず、ID、製品版、必要なサーバー ABI と依存を返します。
 - `swplugin_init` — ホスト関数表を受け取り、コールバック関数表を返します。
 
+専用画面を持つ DLL は、GUI ABI の `swplugin_gui_init` も公開します。GUI は `plugins\<file>` に置かれたローカル DLL を保護した一時領域へ複製して読み込み、サーバーの `status.plugins[]` にあるファイル名と照合します。GUI は DLL の宣言 ID と製品版がサーバー側と完全一致し、GUI ABI major が一致し、要求 minor がホスト minor 以下で、関数表のサイズと必須コールバックが有効な場合にだけ専用画面を開きます。条件を満たさない場合は汎用の設定・診断表を表示します。GUI は `swplugin_describe` と `swplugin_init` を呼ばず、サーバーも `swplugin_gui_init` を呼びません。
+
 `SWPLUGIN_BUILD_DLL` を定義し、`SWPLUGIN_EXPORT` を使います。MSVC x64、C リンケージ、`__cdecl`、固定幅整数、POD 構造体を使い、C++ オブジェクト、例外、メモリ所有権を ABI の境界に出さないでください。テキストは NUL を含まない UTF-8 です。詳しい構造体・呼出規約・関数の有効段階は公開ヘッダーを参照してください。
+
+GUI の入口を含める場合は `SWPLUGIN_GUI_BUILD_DLL` を定義し、`SWPLUGIN_GUI_EXPORT` を使います。GUI ABI の境界も同じ C リンケージと例外禁止の規則に従います。
 
 ## 依存と寿命
 
@@ -33,6 +37,18 @@ IPC の `status.plugins[]` と `stats.get.plugins[]` は有効項目を初期化
 
 旧ルートキーや旧 `[mod.<id>]` 節は読み込みません。
 
+## GUI ABI
+
+`swplugin_gui.h` は Windows x64 専用の C ABI 1.0 です。`SwPluginGuiLayout`、`SwPluginGuiSnapshot`、ホスト・作成・ビュー・関数表はサイズ付きの固定レイアウトです。文字列は NUL を含まない長さ付き UTF-8 を使い、コールバックと HWND は GUI の UI スレッドで扱います。画面 DLL は別スレッドや入れ子のメッセージループを作らず、例外を ABI 境界の外へ出しません。
+
+作成後の呼出順は `create` → `layout` → `set_connected(true)` → `update` → `set_visible(true)` です。サブタブの切替では表示状態を更新し、画面が隠れていても新しいスナップショットを渡します。切断時は専用 IPC 操作を拒否してから切断状態を通知し、再接続では新しいサーバー・インスタンスのスナップショットで更新します。終了時は非表示、切断、`destroy`、DLL 解放、一時複製の削除の順です。画面 DLL がない、入口がない、または検査・作成に失敗した場合も汎用表を使えます。
+
+画面からの IPC は表示中かつ接続中の UI 操作だけに限定します。ホストが要求 ID、接続インスタンス、プラグイン ID・製品版を追加し、許可した設定・コマンドだけをサーバー側で所有者検査します。GUI の共有 IPC 接続は一件ずつ使い、送受信全体に 200 ms と 64 KiB の上限を設けます。応答 ID またはインスタンスが違う場合とタイムアウトでは接続を破棄し、再送しません。再取得は UI 操作が戻った後にまとめて予約します。
+
+ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を上げます。既存項目の配置・意味・所有権・呼出段階や順序・ホスト呼出動作を変える場合は GUI ABI major を上げます。サーバー ABI の版を GUI ABI の版として再利用しません。プラグインの製品版もサーバーと GUI の DLL 間で完全一致させます。
+
+WebMap は画面入口を含むため `swplugin_describe`、`swplugin_init`、`swplugin_gui_init` の三つを公開します。設定変更は一回の `config.set` で反映・保存され、画面に保存ボタンはありません。「既定に戻す」は全種類を既定値へ一度に戻します。状態の札は診断値から計算し、取得できない値をゼロとして表示しません。画面の言葉とツールチップは `docs/progress/webmap-gui-mock.html` に合わせます。
+
 ## WebMap
 
 `plugins\webmap.dll` はオプションのサンプルプラグインです。`addon.poses` と `addon.kinds` の IPC 形式は維持しています。`addonPoses` の親設定はなく、`addonMissile`、`addonShip`、`addonTank`、`addonSub`、`addonAir`、`addonOther` の六つの種類設定で投入を制御します。六つ全てを ON から OFF にしたとき WebMap の外部履歴を破棄し、以後の束を中継に投入しません。照合・信頼・中継の動作は従来どおりです。
@@ -43,4 +59,4 @@ IPC の `status.plugins[]` と `stats.get.plugins[]` は有効項目を初期化
 
 ## ABI の互換性
 
-現在のサーバー ABI は **1.0** です。追加フィールドやコールバックは末尾に加えて ABI minor を上げます。既存フィールドの配置・意味・所有権・呼出段階・順序を変える場合は ABI major を上げます。削除した値や意味を再利用しないでください。ABI を変更した場合はこの文書と `ipc-protocol.md` を同時に更新してください。
+現在のサーバー ABI と GUI ABI はそれぞれ **1.0** です。各 ABI で追加フィールドやコールバックは末尾に加えて、その ABI の minor を上げます。既存フィールドの配置・意味・所有権・呼出段階・順序を変える場合は該当する ABI の major を上げます。削除した値や意味を再利用しないでください。ABI を変更した場合はこの文書と関係するプロトコル文書を同時に更新してください。

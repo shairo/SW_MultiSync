@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include "feed.h"
+#include "webmap_gui.h"
 
 namespace {
 struct Context { const SwHostApi* host = nullptr; webmap::State state; bool configInitialized = false; };
@@ -169,4 +170,8 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
         api.on_ipc = ipc; api.on_status = status; api.on_config = config;
         api.plugin_context = context.release(); *out = api; return SWPLUGIN_OK;
     } catch (...) { return SWPLUGIN_E_INTERNAL; }
+}
+
+extern "C" SWPLUGIN_GUI_EXPORT SwResult SWPLUGIN_CALL swplugin_gui_init(SwPluginGuiApi* out) {
+    return webmap_gui::init(out);
 }

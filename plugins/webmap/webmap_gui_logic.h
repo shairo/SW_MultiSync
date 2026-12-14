@@ -1,0 +1,247 @@
+#pragma once
+
+#include <cstdio>
+#include <cerrno>
+#include <limits>
+#include <cmath>
+#include <string>
+#include "../../src/common/json.h"
+
+namespace webmap_gui {
+
+enum Tone { tone_gray, tone_green, tone_yellow, tone_red };
+static const char* const kKindKeys[6] = {
+    "addonMissile", "addonShip", "addonTank", "addonSub", "addonAir", "addonOther"
+};
+static const char* const kKindLabels[6] = { "ミサイル", "船", "戦車", "潜水艦", "航空機", "そのほか" };
+static const char* const kContact = "解決しない場合や、ゲームのアップデート後に動かなくなった場合は、連携プラグインの作者 @sk7z までご連絡ください。";
+
+struct Stage {
+    const char* name = "";
+    const char* current = "";
+    const char* choices[4] = {};
+    unsigned choiceCount = 0;
+    Tone tone = tone_gray;
+    std::string numbers;
+    std::string tip;
+};
+struct Model {
+    bool valid = false;
+    bool configValid = false;
+    bool kinds[6] = {};
+    bool connected = false;
+    bool relay = false;
+    bool trustedKnown = false;
+    bool trusted = false;
+    std::string overall = "時刻を同期中";
+    Tone overallTone = tone_yellow;
+    std::string overallTip = "WebMap からの位置を待っているか、時刻のずれを測っています。";
+    Stage stages[4];
+    std::string matchOk, matchBad, kindVehicles;
+    bool kindsKnown = false;
+};
+
+inline std::string count_text(uint64_t n) {
+    std::string s = std::to_string(n);
+    for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert((size_t)i, ",");
+    return s;
+}
+
+inline bool value_u64(const char* object, const char* key, uint64_t& out) {
+    const char* raw = json::find_value(object, key);
+    if (!raw || *raw == '-' || *raw == '"') return false;
+    errno = 0; char* end = nullptr; unsigned long long n = strtoull(raw, &end, 10);
+    if (end == raw || errno == ERANGE || (*end != ',' && *end != '}' && *end != ']' && *end != ' ' && *end != '\r' && *end != '\n' && *end != '\t')) return false;
+    out = (uint64_t)n; return true;
+}
+
+inline Stage stage(const char* name, const char* current, Tone tone, const char* tip,
+                   const char* a, const char* b = nullptr, const char* c = nullptr, const char* d = nullptr) {
+    Stage s; s.name = name; s.current = current; s.tone = tone; s.tip = tip;
+    if (a) s.choices[s.choiceCount++] = a; if (b) s.choices[s.choiceCount++] = b; if (c) s.choices[s.choiceCount++] = c; if (d) s.choices[s.choiceCount++] = d;
+    return s;
+}
+
+inline Model evaluate(const std::string& statusJson, const std::string& configJson, uint32_t snapshotFlags) {
+    Model m;
+    m.connected = true;
+    m.relay = (snapshotFlags & 0x02u) != 0;
+    const char* cfg = json::find_value(configJson.c_str(), "config");
+    m.configValid = cfg != nullptr;
+    bool anyEnabled = false;
+    for (int i = 0; i < 6; ++i) {
+        if (!cfg || !json::get_bool(cfg, (std::string("webmap.") + kKindKeys[i]).c_str(), m.kinds[i])) m.configValid = false;
+        anyEnabled = anyEnabled || m.kinds[i];
+    }
+    const char* data = json::find_value(statusJson.c_str(), "data");
+    uint64_t batches = 0, samples = 0, receiveAge = 0, sentEntries = 0, lastSentAge = 0;
+    uint64_t matched = 0, badRecent = 0, matchOk = 0, matchBad = 0, matchBand = 0, kindVehicles = 0;
+    bool offsetKnown = false, trusted = false;
+    int64_t offset = 0; double offsetValue = 0;
+    bool haveBatches = data && value_u64(data, "batches", batches);
+    bool haveSamples = data && value_u64(data, "samples", samples);
+    bool haveReceiveAge = data && value_u64(data, "receiveAgeMs", receiveAge);
+    bool haveSentEntries = data && value_u64(data, "sentEntries", sentEntries);
+    bool haveLastSentAge = data && value_u64(data, "lastSentAgeMs", lastSentAge);
+    bool haveMatched = data && value_u64(data, "vehMatched", matched);
+    bool haveBadRecent = data && value_u64(data, "vehBadRecent", badRecent);
+    bool haveMatchOk = data && value_u64(data, "matchOk", matchOk);
+    bool haveMatchBad = data && value_u64(data, "matchBad", matchBad);
+    bool haveMatchBand = data && value_u64(data, "matchBand", matchBand);
+    bool haveKindVehicles = data && value_u64(data, "kindVehicles", kindVehicles);
+    bool haveOffsetKnown = data && json::get_bool(data, "offsetKnown", offsetKnown);
+    bool haveTrusted = data && json::get_bool(data, "trusted", trusted);
+    bool haveOffset = data && json::get_num(data, "offset", offsetValue);
+    bool kindsKnown = false, haveKindsKnown = data && json::get_bool(data, "kindsKnown", kindsKnown);
+    m.trustedKnown = haveTrusted; m.trusted = trusted;
+    if (haveOffset && std::isfinite(offsetValue) && offsetValue >= (double)(std::numeric_limits<int64_t>::min)() &&
+        offsetValue < (double)(std::numeric_limits<int64_t>::max)()) offset = (int64_t)offsetValue;
+    else if (haveOffset) haveOffset = false;
+    m.kindsKnown = haveKindsKnown && kindsKnown;
+
+    const bool core = data && haveBatches && haveSamples && haveSentEntries && haveMatched && haveBadRecent &&
+        haveMatchOk && haveMatchBad && haveMatchBand && haveKindVehicles && haveOffsetKnown && haveTrusted && haveKindsKnown;
+    m.valid = m.configValid && core && (!offsetKnown || haveOffset) && (batches == 0 || haveReceiveAge);
+    const bool receiveComplete = haveBatches && haveSamples && (batches == 0 || haveReceiveAge);
+    const bool receiving = receiveComplete && batches > 0 && receiveAge < 3000;
+    const bool stale = receiveComplete && batches > 0 && receiveAge >= 3000;
+
+    Stage rx = stage("WebMap からの受信", "取得不全", tone_gray,
+        "状態の一部を取得できません。再取得しています。", "未受信", "受信中", "途絶", "取得不全");
+    if (receiveComplete && batches == 0) {
+        rx.current = "未受信"; rx.tone = tone_gray;
+        rx.tip = std::string("WebMapBridge から位置がまだ届いていません。WebMapBridge が起動して接続済みか、ゲームに WebMap のアドオンが入っているかを確認してください。") + kContact;
+        rx.numbers = count_text(batches) + " 束・" + count_text(samples) + " 件";
+    } else if (receiving || stale) {
+        rx.current = stale ? "途絶" : "受信中"; rx.tone = stale ? tone_red : tone_green;
+        rx.tip = stale ? std::string("位置が届かなくなりました。WebMapBridge が止まったか、接続が切れた可能性があります。届かない間は、ゲーム本来の位置だけで同期します。") + kContact
+                       : "WebMapBridge から車両の位置が届いています。";
+        rx.numbers = count_text(batches) + " 束・" + count_text(samples) + " 件";
+    }
+    m.stages[0] = rx;
+
+    Stage sync = stage("時刻の同期", "取得不全", tone_gray,
+        "状態の一部を取得できません。再取得しています。", "測定中", "完了", "取得不全");
+    if (haveOffsetKnown) {
+        if (!offsetKnown) {
+            sync.current = "測定中"; sync.tone = tone_yellow;
+            sync.tip = "届いた位置から、サーバーとの時刻のずれを測っています。通常は数十秒で終わります。終わるまでは WebMap の位置を使いません。";
+            uint64_t arrivals = 0, votes = 0;
+            bool haveArrivals = data && value_u64(data, "arrivalSamples", arrivals);
+            bool haveVotes = data && value_u64(data, "votes", votes);
+            if (haveArrivals && haveVotes) sync.numbers = "測定中（到着観測 " + count_text(arrivals) + " 回・位置照合 " + count_text(votes) + " 回）";
+        } else if (haveOffset) {
+            sync.current = "完了"; sync.tone = tone_green; sync.tip = "時刻のずれが分かり、補正しています。";
+            char b[96]; std::snprintf(b, sizeof b, "ずれ約 %.2f 秒（補正済み）", std::fabs((double)offset) / 60.0); sync.numbers = b;
+        }
+    }
+    m.stages[1] = sync;
+
+    Stage verify = stage("位置の検証", "取得不全", tone_gray,
+        "状態の一部を取得できません。再取得しています。", "確認中", "正常", "不一致", "取得不全");
+    if (haveOffsetKnown && haveTrusted && haveMatched && haveBadRecent) {
+        verify.numbers = "一致 " + count_text(matched) + " 台・不一致 " + count_text(badRecent) + " 台";
+        if (!offsetKnown || matched == 0) {
+            verify.current = "確認中"; verify.tone = tone_yellow;
+            verify.tip = "ゲーム内の位置と照らし合わせています。照らし合わせられる車両が近くにない間は、この状態が続きます。";
+        } else if (badRecent > 0) {
+            verify.current = "不一致"; verify.tone = tone_red;
+            verify.tip = trusted ? "位置が一致しない車両があります。その車両には WebMap の位置を使いません。"
+                : std::string("複数の車両で位置が一致しないため、WebMap の位置を使うのを止めています。ゲームや WebMap のアドオンの更新で、位置の形式が変わった可能性があります。") + kContact;
+        } else {
+            verify.current = "正常"; verify.tone = tone_green; verify.tip = "WebMap の位置とゲーム内の位置が一致しています。";
+        }
+    }
+    m.stages[2] = verify;
+
+    Stage dispatch = stage("プレイヤーへの配信", "取得不全", tone_gray,
+        "状態の一部を取得できません。再取得しています。", "停止", "配信中", "取得不全");
+    if (haveSentEntries) dispatch.numbers = count_text(sentEntries) + " 件";
+    const bool dispatchPrerequisites = m.configValid && anyEnabled && (snapshotFlags & 0x01u) && m.relay && receiving && haveTrusted && trusted;
+    if (haveSentEntries && sentEntries > 0 && !haveLastSentAge) {
+        dispatch.current = "取得不全"; dispatch.tone = tone_gray;
+        dispatch.tip = "状態の一部を取得できません。再取得しています。";
+    } else if (haveSentEntries && (!dispatchPrerequisites || sentEntries == 0)) {
+        dispatch.current = "停止"; dispatch.tone = tone_gray;
+        dispatch.tip = "WebMap の位置は配信していません。種類がどれもチェックされていないか、上の項目のどれかが終わっていません。";
+    } else if (haveSentEntries && dispatchPrerequisites && haveLastSentAge) {
+        bool active = lastSentAge < 2000;
+        dispatch.current = active ? "配信中" : "停止"; dispatch.tone = active ? tone_green : tone_gray;
+        dispatch.tip = active ? "遠くの車両の位置を WebMap の位置で補って配信しています。"
+            : "WebMap の位置は配信していません。種類がどれもチェックされていないか、上の項目のどれかが終わっていません。";
+    }
+    m.stages[3] = dispatch;
+
+    if (m.configValid && !anyEnabled) {
+        m.overall = "未使用"; m.overallTone = tone_gray; m.overallTip = "車両の種類がどれもチェックされていません。";
+    } else if (haveOffsetKnown && offsetKnown && haveTrusted && !trusted) {
+        m.overall = "停止中（位置が一致しない）"; m.overallTone = tone_red;
+        m.overallTip = std::string("複数の車両で位置が一致しないため、WebMap の位置を使うのを止めています。ゲームや WebMap のアドオンの更新で、位置の形式が変わった可能性があります。") + kContact;
+    } else if (!m.valid) {
+        m.overall = "状態を取得できません"; m.overallTone = tone_gray;
+        m.overallTip = "状態の一部を取得できません。再取得しています。";
+    } else if (!receiveComplete || batches == 0 || stale || !haveOffsetKnown || !offsetKnown) {
+        m.overall = "時刻を同期中"; m.overallTone = tone_yellow;
+        m.overallTip = "WebMap からの位置を待っているか、時刻のずれを測っています。";
+    } else {
+        m.overall = "連携中"; m.overallTone = tone_green; m.overallTip = "WebMap の位置を使える状態です。";
+    }
+    if (haveMatchOk && haveMatchBad && haveMatchBand) m.matchOk = count_text(matchOk + matchBad + matchBand);
+    if (haveMatchBad) m.matchBad = count_text(matchBad);
+    if (haveKindVehicles) m.kindVehicles = count_text(kindVehicles);
+    return m;
+}
+
+inline std::string badge_tooltip(const Model& model, unsigned stageIndex, unsigned choiceIndex) {
+    const std::string incomplete = "状態の一部を取得できません。再取得しています。";
+    if (stageIndex >= 4) return incomplete;
+    const Stage& s = model.stages[stageIndex];
+    if (choiceIndex >= s.choiceCount || !s.choices[choiceIndex]) return incomplete;
+    const std::string label = s.choices[choiceIndex];
+    if (label == s.current) return s.tip;
+    if (label == "取得不全") return incomplete;
+    if (stageIndex == 0) {
+        if (choiceIndex == 0) return std::string("WebMapBridge から位置がまだ届いていません。WebMapBridge が起動して接続済みか、ゲームに WebMap のアドオンが入っているかを確認してください。") + kContact;
+        if (choiceIndex == 1) return "WebMapBridge から車両の位置が届いています。";
+        return std::string("位置が届かなくなりました。WebMapBridge が止まったか、接続が切れた可能性があります。届かない間は、ゲーム本来の位置だけで同期します。") + kContact;
+    }
+    if (stageIndex == 1) return choiceIndex == 0
+        ? "届いた位置から、サーバーとの時刻のずれを測っています。通常は数十秒で終わります。終わるまでは WebMap の位置を使いません。"
+        : "時刻のずれが分かり、補正しています。";
+    if (stageIndex == 2) {
+        if (choiceIndex == 0) return "ゲーム内の位置と照らし合わせています。照らし合わせられる車両が近くにない間は、この状態が続きます。";
+        if (choiceIndex == 1) return "WebMap の位置とゲーム内の位置が一致しています。";
+        if (!model.trustedKnown) return incomplete;
+        return model.trusted ? "位置が一致しない車両があります。その車両には WebMap の位置を使いません。"
+            : std::string("複数の車両で位置が一致しないため、WebMap の位置を使うのを止めています。ゲームや WebMap のアドオンの更新で、位置の形式が変わった可能性があります。") + kContact;
+    }
+    return choiceIndex == 0
+        ? "WebMap の位置は配信していません。種類がどれもチェックされていないか、上の項目のどれかが終わっていません。"
+        : "遠くの車両の位置を WebMap の位置で補って配信しています。";
+}
+
+inline std::string set_request(unsigned index, bool value) {
+    if (index >= 6) return {};
+    return std::string("{\"cmd\":\"config.set\",\"key\":\"webmap.") + kKindKeys[index] + "\",\"value\":" + (value ? "1}" : "0}");
+}
+inline std::string defaults_request() { return "{\"cmd\":\"config.set\",\"plugin\":\"webmap\",\"defaults\":true}"; }
+
+struct MutationFeedback { bool success = false; bool unknown = false; std::string label, message; Tone tone = tone_gray; };
+inline MutationFeedback mutation_feedback(const std::string& reply, bool transportFailed) {
+    MutationFeedback result;
+    if (transportFailed) {
+        result.unknown = true; result.label = "変更結果不明"; result.tone = tone_yellow;
+        result.message = "変更結果が分からないため、設定を再取得しています。"; return result;
+    }
+    bool ok = false;
+    if (json::get_bool(reply.c_str(), "ok", ok) && ok) {
+        result.success = true; result.label = "変更しました"; result.tone = tone_green;
+        result.message = "変更はすぐに効き、自動で保存されます。"; return result;
+    }
+    std::string error; json::get_str(reply.c_str(), "error", error);
+    result.label = "変更できません"; result.tone = tone_red;
+    result.message = error == "config_write_failed" ? "設定ファイルに保存できませんでした。" : "設定を変更できませんでした。";
+    return result;
+}
+
+} // namespace webmap_gui
