@@ -10,10 +10,15 @@
 namespace webmap_gui {
 
 enum Tone { tone_gray, tone_green, tone_yellow, tone_red };
-static const char* const kKindKeys[6] = {
-    "addonMissile", "addonShip", "addonTank", "addonSub", "addonAir", "addonOther"
+// Screen order (the grid and the Tab order): ミサイル | 無人機 / 船 | 戦車 / 潜水艦 | 航空機 / そのほか.
+constexpr unsigned kGuiKindCount = 7;
+static const char* const kKindKeys[kGuiKindCount] = {
+    "addonMissile", "addonDrone", "addonShip", "addonTank", "addonSub", "addonAir", "addonOther"
 };
-static const char* const kKindLabels[6] = { "ミサイル", "船", "戦車", "潜水艦", "航空機", "そのほか" };
+static const char* const kKindLabels[kGuiKindCount] = { "ミサイル", "無人機", "船", "戦車", "潜水艦", "航空機", "そのほか" };
+// 非推奨の札は、MultiSync が乗っている人の位置を配信できる種類に付ける。ミサイルと無人機には付けない(WebMap だけが位置を補える)。
+static const bool kKindDeprecated[kGuiKindCount] = { false, false, true, true, true, true, true };
+static const char* const kDroneTooltip = "座席があり、誰も乗っていない航空機に WebMap の位置を使います。";
 static const char* const kContact = "解決しない場合や、ゲームのアップデート後に動かなくなった場合は、連携プラグインの作者 @sk7z までご連絡ください。";
 
 struct Stage {
@@ -28,7 +33,7 @@ struct Stage {
 struct Model {
     bool valid = false;
     bool configValid = false;
-    bool kinds[6] = {};
+    bool kinds[kGuiKindCount] = {};
     bool connected = false;
     bool relay = false;
     bool trustedKnown = false;
@@ -39,6 +44,8 @@ struct Model {
     Stage stages[4];
     std::string matchOk, matchBad, kindVehicles;
     bool kindsKnown = false;
+    bool droneKnown = false;          // the latest list carried a Drone array (kindDroneVehicles present)
+    std::string droneVehicles;
 };
 
 inline std::string count_text(uint64_t n) {
@@ -69,13 +76,13 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
     const char* cfg = json::find_value(configJson.c_str(), "config");
     m.configValid = cfg != nullptr;
     bool anyEnabled = false;
-    for (int i = 0; i < 6; ++i) {
+    for (unsigned i = 0; i < kGuiKindCount; ++i) {
         if (!cfg || !json::get_bool(cfg, (std::string("webmap.") + kKindKeys[i]).c_str(), m.kinds[i])) m.configValid = false;
         anyEnabled = anyEnabled || m.kinds[i];
     }
     const char* data = json::find_value(statusJson.c_str(), "data");
     uint64_t batches = 0, samples = 0, receiveAge = 0, sentEntries = 0, lastSentAge = 0;
-    uint64_t matched = 0, badRecent = 0, matchOk = 0, matchBad = 0, matchBand = 0, kindVehicles = 0;
+    uint64_t matched = 0, badRecent = 0, matchOk = 0, matchBad = 0, matchBand = 0, kindVehicles = 0, kindDroneVehicles = 0;
     bool offsetKnown = false, trusted = false;
     int64_t offset = 0; double offsetValue = 0;
     bool haveBatches = data && value_u64(data, "batches", batches);
@@ -89,6 +96,8 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
     bool haveMatchBad = data && value_u64(data, "matchBad", matchBad);
     bool haveMatchBand = data && value_u64(data, "matchBand", matchBand);
     bool haveKindVehicles = data && value_u64(data, "kindVehicles", kindVehicles);
+    // Optional: absent before a list with a Drone array (an older Bridge / MapViewer). Not part of `core`.
+    const bool haveKindDrone = data && value_u64(data, "kindDroneVehicles", kindDroneVehicles);
     bool haveOffsetKnown = data && json::get_bool(data, "offsetKnown", offsetKnown);
     bool haveTrusted = data && json::get_bool(data, "trusted", trusted);
     bool haveOffset = data && json::get_num(data, "offset", offsetValue);
@@ -208,6 +217,8 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
     if (haveMatchOk && haveMatchBad && haveMatchBand) m.matchOk = count_text(matchOk + matchBad + matchBand);
     if (haveMatchBad) m.matchBad = count_text(matchBad);
     if (haveKindVehicles) m.kindVehicles = count_text(kindVehicles);
+    m.droneKnown = haveKindDrone;
+    if (haveKindDrone) m.droneVehicles = count_text(kindDroneVehicles);
     return m;
 }
 
@@ -240,7 +251,7 @@ inline std::string badge_tooltip(const Model& model, unsigned stageIndex, unsign
 }
 
 inline std::string set_request(unsigned index, bool value) {
-    if (index >= 6) return {};
+    if (index >= kGuiKindCount) return {};
     return std::string("{\"cmd\":\"config.set\",\"key\":\"webmap.") + kKindKeys[index] + "\",\"value\":" + (value ? "1}" : "0}");
 }
 inline std::string defaults_request() { return "{\"cmd\":\"config.set\",\"plugin\":\"webmap\",\"defaults\":true}"; }

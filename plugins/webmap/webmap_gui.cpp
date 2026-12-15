@@ -24,8 +24,10 @@ constexpr int kDeprecatedBase = 4200;
 constexpr int kResetId = 4300;
 constexpr int kPillBase = 4400;
 constexpr int kMessageId = 4500;
+constexpr int kDroneLabelId = 43;
 constexpr int kPillCount = 14;
-constexpr wchar_t kDeprecatedReason[] = L"人が乗っている車両は、MultiSync が乗っているプレイヤーの位置をそのまま配信するため、チェックは不要です。ミサイルのような無人の車両は MultiSync だけでは位置を補えないため、WebMap の位置を使います。";
+constexpr wchar_t kDeprecatedReason[] = L"有人車両は、MultiSync が搭乗プレイヤーの位置を配信するため、通常はチェック不要です。ミサイルや無人機は、WebMap の位置で補います。";
+constexpr wchar_t kIntro[] = L"チェックした種類の遠くの車両を、WebMap の位置で補います。すべて外すと、WebMap の位置の使用を止めます。";
 constexpr wchar_t kFooter[] = L"状態の札にカーソルを当てると、理由が表示されます。ゲームのアップデートなどで連携が動かなくなった場合は、連携プラグインの作者 @sk7z までご連絡ください。";
 
 struct PillInfo { int stage, choice; };
@@ -41,8 +43,9 @@ LONG g_liveViews = 0;
 struct View {
     HWND window = nullptr, tooltip = nullptr;
     HMODULE module = nullptr;
-    HWND kind[6]{};
-    HWND deprecated[5]{};
+    HWND kind[kGuiKindCount]{};
+    HWND deprecated[kGuiKindCount]{};   // only where kKindDeprecated[i]
+    HWND droneLabel = nullptr;
     HWND pills[kPillCount]{};
     HWND reset = nullptr, overall = nullptr, title = nullptr, subtitle = nullptr;
     HWND instructions = nullptr, reason = nullptr, defaultText = nullptr, notice = nullptr;
@@ -60,10 +63,11 @@ struct View {
     SwPluginGuiHost host{};
     SwPluginGuiLayout layout{};
     uint32_t scrollY = 0;
-    static constexpr int kCardTop = 66, kCardHeight = 450, kStageTop = 108, kStageStep = 78;
-    int clientWidth = 0, clientHeight = 0, contentHeight = 520;   // fits the GUI plug-in area (about 525 px at 100 %) without scrolling
+    // Cards end at y = 542; the scroll content is 546 (the view scrolls a little even at 100 %).
+    static constexpr int kCardTop = 66, kCardHeight = 476, kStageTop = 108, kStageStep = 78;
+    int clientWidth = 0, clientHeight = 0, contentHeight = 546;
     bool connected = false, updating = false;
-    bool hasPendingTarget = false, pendingValues[6]{};
+    bool hasPendingTarget = false, pendingValues[kGuiKindCount]{};
 
     int s(int logical) const { return MulDiv(logical, (int)(layout.dpi ? layout.dpi : 96), 96); }
     static int control_id(HWND h) { return GetDlgCtrlID(h); }
@@ -74,8 +78,9 @@ struct View {
         return h;
     }
     void set_font(HWND h, HFONT font) { if (h) SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE); }
+    // Edges are scaled separately, so neighbours that touch in logical px still touch in device px (no 1 px overlap at 125 %).
     void place(HWND h, int x, int y, int w, int height) {
-        if (h) MoveWindow(h, s(x), s(y) - (int)scrollY, s(w), s(height), FALSE);   // every layout_controls() is followed by redraw()
+        if (h) MoveWindow(h, s(x), s(y) - (int)scrollY, s(x + w) - s(x), s(y + height) - s(y), FALSE);   // every layout_controls() is followed by redraw()
     }
     // The labels are transparent (WM_CTLCOLORSTATIC returns NULL_BRUSH) over the cards this window
     // paints, so a label never erases its old text: the page repaints the background under it first
@@ -107,19 +112,19 @@ struct View {
     }
     void create_tooltip(HWND tool, const wchar_t* text, UINT_PTR id) {
         if (!tooltip || !tool) return;
-        TOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        TOOLINFOW ti{}; ti.cbSize = TTTOOLINFOW_V2_SIZE; ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
         ti.hwnd = window; ti.uId = (UINT_PTR)tool; ti.lpszText = (LPWSTR)text; ti.lParam = (LPARAM)id;
         SendMessageW(tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
     }
     void update_tooltip(HWND tool, const std::wstring& text) {
         if (!tooltip || !tool) return;
-        TOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.hwnd = window; ti.uId = (UINT_PTR)tool;
+        TOOLINFOW ti{}; ti.cbSize = TTTOOLINFOW_V2_SIZE; ti.hwnd = window; ti.uId = (UINT_PTR)tool;
         ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS; ti.lpszText = (LPWSTR)text.c_str();
         SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
     }
     void show_keyboard_tip(HWND tool, bool show) {
         if (!tooltip || !tool) return;
-        TOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.hwnd = window; ti.uId = (UINT_PTR)tool;
+        TOOLINFOW ti{}; ti.cbSize = TTTOOLINFOW_V2_SIZE; ti.hwnd = window; ti.uId = (UINT_PTR)tool;
         ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
         if (show) {
             RECT r{}; GetWindowRect(tool, &r);
@@ -142,26 +147,34 @@ struct View {
         if (!tooltip) return false;
         SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, s(420));
         title = add_control(L"STATIC", L"WebMap 連携", SS_LEFT | SS_CENTERIMAGE, 1);
-        subtitle = add_control(L"STATIC", L"連携プラグイン webmap.dll 1.0.0", SS_LEFT | SS_CENTERIMAGE, 2);
+        // The version comes from webmap_version.h, the same number swplugin_describe reports.
+        const std::wstring versionText = L"連携プラグイン webmap.dll " + W(std::to_string(WEBMAP_VERSION_MAJOR) + "." +
+            std::to_string(WEBMAP_VERSION_MINOR) + "." + std::to_string(WEBMAP_VERSION_PATCH));
+        subtitle = add_control(L"STATIC", versionText.c_str(), SS_LEFT | SS_CENTERIMAGE, 2);
         overall = add_control(L"BUTTON", L"受信待ち", WS_TABSTOP | BS_OWNERDRAW, 3);
         add_focus_tooltip(overall);
-        instructions = add_control(L"STATIC", L"チェックした種類は、遠くの車両の位置を WebMap から取ります。全部外すと、ゲーム本来の位置だけで同期します。", SS_LEFT, 4);
+        instructions = add_control(L"STATIC", kIntro, SS_LEFT, 4);
         std::wstring reasonText = L"非推奨の理由: "; reasonText += kDeprecatedReason;
         reason = add_control(L"STATIC", reasonText.c_str(), SS_LEFT, 5);
         deprecTip = kDeprecatedReason;
-        for (int i = 0; i < 6; ++i) {
+        // Created in screen order: the creation order is the Tab order.
+        for (unsigned i = 0; i < kGuiKindCount; ++i) {
             int n = MultiByteToWideChar(CP_UTF8, 0, kKindLabels[i], -1, nullptr, 0);
             std::wstring label(n > 0 ? (size_t)n : 0, L'\0');
             if (n > 0) { MultiByteToWideChar(CP_UTF8, 0, kKindLabels[i], -1, &label[0], n); label.resize((size_t)n - 1); }
-            kind[i] = add_control(L"BUTTON", label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, kKindBase + i);
+            kind[i] = add_control(L"BUTTON", label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX, kKindBase + (int)i);
             if (!kind[i]) return false;
-            if (i > 0) {
-                deprecated[i - 1] = add_control(L"STATIC", L"非推奨", SS_CENTER | SS_CENTERIMAGE | WS_BORDER, kDeprecatedBase + i - 1);
-                create_tooltip(deprecated[i - 1], deprecTip.c_str(), (UINT_PTR)(100 + i));
+            if (kKindDeprecated[i]) {
+                deprecated[i] = add_control(L"STATIC", L"非推奨", SS_CENTER | SS_CENTERIMAGE | WS_BORDER, kDeprecatedBase + (int)i);
+                create_tooltip(deprecated[i], deprecTip.c_str(), (UINT_PTR)(100 + i));
             }
         }
+        {
+            const std::wstring droneTip = W(kDroneTooltip);
+            create_tooltip(kind[1], droneTip.c_str(), (UINT_PTR)200);
+        }
         reset = add_control(L"BUTTON", L"既定に戻す", WS_TABSTOP | BS_PUSHBUTTON, kResetId);
-        defaultText = add_control(L"STATIC", L"既定: ミサイルのみ", SS_LEFT | SS_CENTERIMAGE, 6);
+        defaultText = add_control(L"STATIC", L"既定はミサイルと無人機", SS_LEFT | SS_CENTERIMAGE, 6);
         notice = add_control(L"STATIC", L"変更はすぐに効き、自動で保存されます。", SS_LEFT, 7);
         feedback = add_control(L"STATIC", L"", SS_LEFT, kMessageId);
         settingsTitle = add_control(L"STATIC", L"使う位置", SS_LEFT | SS_CENTERIMAGE, 8);
@@ -174,13 +187,14 @@ struct View {
         }
         matchText = add_control(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 40);
         kindCountLabel = add_control(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 41);
+        droneLabel = add_control(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, kDroneLabelId);
         for (int i = 0; i < kPillCount; ++i) {
             pills[i] = add_control(L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW, kPillBase + i);
             if (!pills[i]) return false;
             add_focus_tooltip(pills[i]);
         }
         for (int i = 0; i < kPillCount; ++i) create_tooltip(pills[i], L"", (UINT_PTR)i);
-        return title && subtitle && overall && instructions && reason && reset && defaultText && notice && feedback && settingsTitle && statusTitle && matchText && kindCountLabel && footer;
+        return title && subtitle && overall && instructions && reason && reset && defaultText && notice && feedback && settingsTitle && statusTitle && matchText && kindCountLabel && droneLabel && footer;
     }
 
     void set_connected(bool value) {
@@ -206,7 +220,7 @@ struct View {
         std::wstring titleText = L"連携プラグイン webmap.dll";
         if (!versionText.empty()) titleText += L" " + W(versionText);
         set_text(subtitle, titleText);
-        for (int i = 0; i < 6; ++i) {
+        for (unsigned i = 0; i < kGuiKindCount; ++i) {
             set_enabled(kind[i], model.configValid && connected);
             const WPARAM check = model.kinds[i] ? BST_CHECKED : BST_UNCHECKED;
             if ((WPARAM)SendMessageW(kind[i], BM_GETCHECK, 0, 0) != check) {
@@ -229,6 +243,7 @@ struct View {
         set_text(matchText, match);
         set_text(kindCountLabel, L"種類を取得済みの車両: " + (model.kindVehicles.empty() ? L"—" : W(model.kindVehicles)) + L" 台" +
             (model.kindsKnown ? L"" : L"（種類一覧は未受信）"));
+        set_text(droneLabel, L"無人機の一覧　" + (model.droneKnown ? W(model.droneVehicles) + L" 台" : std::wstring(L"未取得")));
         for (int i = 0; i < kPillCount; ++i) {
             const PillInfo& pi = kPillInfo[i]; const Stage& st = model.stages[pi.stage];
             std::wstring label = W(st.choices[pi.choice]); set_text(pills[i], label);
@@ -260,31 +275,34 @@ struct View {
         int w = clientWidth * 96 / (int)(layout.dpi ? layout.dpi : 96);
         int rightW = max(420, w - 386);
         // Header card 8..56, status cards kCardTop..kCardTop+kCardHeight (logical px; paint() uses the same).
-        place(title, 18, 10, 300, 28);
+        place(title, 18, 10, 300, 25);   // ends above the subtitle (y 35)
         place(subtitle, 18, 35, 430, 20);
         place(overall, max(470, w - 290), 15, 270, 32);
         place(settingsTitle, 28, 76, 318, 28);
         // White setting and status cards are drawn behind their controls.
         place(instructions, 28, 106, 318, 46);
-        for (int i = 0; i < 6; ++i) {
-            int col = i % 2, row = i / 2;
+        for (unsigned i = 0; i < kGuiKindCount; ++i) {
+            // ミサイル | 無人機 / 船 | 戦車 / 潜水艦 | 航空機 / そのほか. The first row is wider (no 非推奨 badge there).
+            int col = (int)(i % 2), row = (int)(i / 2);
             int x = 28 + col * 164, y = 158 + row * 40;
-            place(kind[i], x, y, i == 0 ? 132 : 96, 28);
-            if (i > 0) place(deprecated[i - 1], x + 99, y + 2, 53, 22);
+            place(kind[i], x, y, row == 0 ? 132 : 96, 28);
+            if (kKindDeprecated[i]) place(deprecated[i], x + 99, y + 2, 53, 22);
         }
-        place(reason, 28, 276, 318, 82);
-        place(reset, 28, 366, 126, 32); place(defaultText, 166, 369, 174, 28);
-        place(notice, 28, 404, 318, 22); place(feedback, 28, 430, 318, 46);
+        place(reason, 28, 312, 318, 78);
+        place(reset, 28, 396, 126, 32); place(defaultText, 166, 398, 180, 28);
+        place(notice, 28, 434, 318, 22); place(feedback, 28, 460, 318, 46);
         place(statusTitle, 390, 76, rightW - 24, 28);
         for (int i = 0; i < 4; ++i) {
             int y = kStageTop + i * kStageStep;
-            place(stageLabels[i], 390, y, 174, 23);
-            place(stageHelp[i], 565, y, rightW - 198, 23);
+            // The help line is a single line: its column starts at 548 so it fits the long first line at 100 % (266 px).
+            place(stageLabels[i], 390, y, 130, 23);
+            place(stageHelp[i], 528, y, rightW - 162, 23);
             place(stageNumbers[i], 390, y + 52, rightW - 24, 23);
         }
         place(matchText, 390, 422, rightW - 24, 22);
         place(kindCountLabel, 390, 444, rightW - 24, 22);
-        place(footer, 390, 470, rightW - 24, 42);
+        place(droneLabel, 390, 468, rightW - 24, 22);
+        place(footer, 390, 494, rightW - 24, 42);
         for (int i = 0; i < kPillCount; ++i) {
             const PillInfo& pi = kPillInfo[i]; int rowY = kStageTop + pi.stage * kStageStep + 27;
             int col = pi.choice;
@@ -353,7 +371,7 @@ struct View {
         if (outcome.success) {
             const char* cfg = json::find_value(response.c_str(), "config");
             if (defaults && cfg) {
-                for (int i = 0; i < 6; ++i) {
+                for (unsigned i = 0; i < kGuiKindCount; ++i) {
                     bool v = false; if (json::get_bool(cfg, (std::string("webmap.") + kKindKeys[i]).c_str(), v)) {
                         model.kinds[i] = v; SendMessageW(kind[i], BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
                     }
@@ -367,14 +385,14 @@ struct View {
             if (host.request_refresh) host.request_refresh(host.gui_context);
         } else {
             // Revert to the values from the last confirmed snapshot.
-            for (int i = 0; i < 6; ++i) SendMessageW(kind[i], BM_SETCHECK, model.kinds[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+            for (unsigned i = 0; i < kGuiKindCount; ++i) SendMessageW(kind[i], BM_SETCHECK, model.kinds[i] ? BST_CHECKED : BST_UNCHECKED, 0);
         }
         redraw();
     }
 
     void command(int id, int code) {
         if (updating || code != BN_CLICKED) return;
-        if (id >= kKindBase && id < kKindBase + 6) {
+        if (id >= kKindBase && id < kKindBase + (int)kGuiKindCount) {
             unsigned index = (unsigned)(id - kKindBase);
             bool value = SendMessageW(kind[index], BM_GETCHECK, 0, 0) == BST_CHECKED;
             mutate(index, value, false);
@@ -456,8 +474,11 @@ void SWPLUGIN_CALL layout(void* context, const SwPluginGuiLayout* value) {
     if (!context || !value || value->size < sizeof(SwPluginGuiLayout)) return;
     View& view = *static_cast<View*>(context); view.layout = *value;
     view.set_font(view.window, value->font);
-    for (int i = 0; i < 6; ++i) view.set_font(view.kind[i], value->font);
+    for (unsigned i = 0; i < kGuiKindCount; ++i) view.set_font(view.kind[i], value->font);
     for (HWND h : view.deprecated) view.set_font(h, value->font);
+    view.set_font(view.droneLabel, value->font);
+    // The tooltip wrap width is in device pixels of the current DPI: set it again on every DPI change.
+    if (view.tooltip) SendMessageW(view.tooltip, TTM_SETMAXTIPWIDTH, 0, view.s(420));
     view.set_font(view.reset, value->font); view.set_font(view.defaultText, value->font);
     view.set_font(view.instructions, value->font); view.set_font(view.reason, value->font); view.set_font(view.notice, value->font);
     view.set_font(view.feedback, value->font); view.set_font(view.subtitle, value->font); view.set_font(view.stageHelp[0], value->font);
