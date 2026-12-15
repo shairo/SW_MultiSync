@@ -132,7 +132,13 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
             if (haveArrivals && haveVotes) sync.numbers = "測定中（到着観測 " + count_text(arrivals) + " 回・位置照合 " + count_text(votes) + " 回）";
         } else if (haveOffset) {
             sync.current = "完了"; sync.tone = tone_green; sync.tip = "時刻のずれが分かり、補正しています。";
-            char b[96]; std::snprintf(b, sizeof b, "ずれ約 %.2f 秒（補正済み）", std::fabs((double)offset) / 60.0); sync.numbers = b;
+            // offset K = server tick - WebMap tick: negative means WebMap's tick count is ahead.
+            const unsigned long long ticks = (unsigned long long)(offset < 0 ? -(offset + 1) + 1 : offset);
+            char b[160];
+            if (offset == 0) std::snprintf(b, sizeof b, "ずれ 0 tick（一致）");
+            else std::snprintf(b, sizeof b, "ずれ %s%llu tick（約 %.2f 秒、WebMap が%s・補正済み）",
+                offset < 0 ? "−" : "+", ticks, (double)ticks / 60.0, offset < 0 ? "進み" : "遅れ");
+            sync.numbers = b;
         }
     }
     m.stages[1] = sync;

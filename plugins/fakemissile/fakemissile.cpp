@@ -269,7 +269,7 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo
     info.required_major = SWPLUGIN_ABI_MAJOR; info.required_minor = 1;
     info.required_capabilities = SWPLUGIN_CAP_APPEARANCE;
     info.version = SwVersion{ sizeof(SwVersion), 1, 0, 0 };
-    info.id = text(kId); info.name = text("ミサイルの見え方");
+    info.id = text(kId); info.name = text("ミサイル噴煙補正");
     info.dependency_count = 1; info.dependencies = dependencies;
     *out = info; return SWPLUGIN_OK;
 }

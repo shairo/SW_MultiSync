@@ -63,6 +63,15 @@ void test_dispatch() {
     m = webmap_gui::evaluate(status(data(0, 1, 2, 0, true, true)), config(), 3);
     check(m.stages[3].numbers == "10 件", "実際の送信累計を表示");
 }
+void test_offset_text() {
+    auto with_offset = [](const char* k) {
+        std::string d = data(); d.replace(d.find("\"offset\":1"), 10, std::string("\"offset\":") + k);
+        return webmap_gui::evaluate(status(d), config(), 3).stages[1].numbers;
+    };
+    check(with_offset("-1") == "ずれ −1 tick（約 0.02 秒、WebMap が進み・補正済み）", "ずれは tick と符号と向き(WebMap が進み)");
+    check(with_offset("3") == "ずれ +3 tick（約 0.05 秒、WebMap が遅れ・補正済み）", "ずれは tick と符号と向き(WebMap が遅れ)");
+    check(with_offset("0") == "ずれ 0 tick（一致）", "ずれ 0 は一致");
+}
 void test_missing() {
     std::string missingReceive = data(0, 10); size_t pos = missingReceive.find("\"receiveAgeMs\":0,");
     missingReceive.erase(pos, strlen("\"receiveAgeMs\":0,"));
@@ -96,7 +105,7 @@ void test_mutations() {
 }
 
 int main() {
-    test_states(); test_dispatch(); test_missing(); test_mutations();
+    test_states(); test_dispatch(); test_offset_text(); test_missing(); test_mutations();
     if (failures) std::cout << "RESULT: FAIL (" << failures << "/" << checks << ")\n";
     else std::cout << "RESULT: ok (" << checks << " checks)\n";
     return failures ? 1 : 0;
