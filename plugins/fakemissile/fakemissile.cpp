@@ -290,7 +290,7 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
             &kInterfaceVersion, sizeof(WmFakeOrdersApiV1), verify_interface, nullptr);
         if (r != SWPLUGIN_OK) { log_interface_failure(host, r); return r; }
         const SwResult cfgs[] = {
-            register_cfg(host, "enabled", SWPLUGIN_CFG_BOOL, 1, 0, 1, "有効", "アドオンの命令に従ってミサイルの見え方を変えます。"),
+            register_cfg(host, "enabled", SWPLUGIN_CFG_BOOL, 1, 0, 1, "有効", "アドオンの命令に従って、ミサイルの噴煙の位置を補正します。"),
             register_cfg(host, "trailM", SWPLUGIN_CFG_F64, 5, 0, 1000, "後ろへ引く距離", "追従先の進行方向と逆へ引く距離です。単位はメートルです。"),
             register_cfg(host, "parkDepthM", SWPLUGIN_CFG_F64, 300, 0, 10000, "船の下の待機深さ", "船の位置から真下へ離す距離です。"),
             register_cfg(host, "standbyDepthM", SWPLUGIN_CFG_F64, 500, 0, 10000, "自分の下の待機深さ", "元の位置から真下へ離す距離です。"),
