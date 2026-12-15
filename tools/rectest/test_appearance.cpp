@@ -462,9 +462,37 @@ void layout_change_forces_snap() {
     check("after the layout snap, the new layout continues with flag=0", !after.empty() && flag_of(after, 40) == 0);
 }
 
+// A far-away F (a FakeMissile fake ~20 km away) gets native entries rarely, and partial walks cancel its idle hold.
+// FOLLOW places F from T alone, so F's stale pose must not stop the rule while T is fresh.
+void follow_with_stale_far_follower() {
+    auto run = [](bool removeF) {
+        appearance::State s; appearance::set_world(s, 10, true, 1);
+        send_ch2(s, 5, 10, ch2(10, { entry(20, 8.0, 5.0, 37.0, 1, 0, 17347, 1) }), 1);   // F once, idle X, far away
+        SwAppearance r = follow_rule(20, 21, 3000); r.world_offset_m[1] = -10;
+        if (appearance::set_rule(s, 1, "fm", &r) != SWPLUGIN_OK) return std::make_pair(false, true);
+        appearance::note_partial(s, 5);
+        if (removeF) appearance::remove_peer_vehicle(s, 5, 20);
+        send_ch2(s, 5, 799, ch2(799, { entry(21, 18800.0, 1.5, -6000.0) }), 2);          // T fresh, F not in the frame
+        appearance::set_world(s, 800, true, 1);
+        uint32_t nc = 0; appearance::Transaction tx{};
+        uint8_t* raw = appearance::prepare_type8(s, 5, 800, type8(800).data(), 20, -1, 5, 4096, 4096, 60, 3, tx, nc);
+        std::vector<uint8_t> out; if (raw) { out.assign(raw, raw + nc); std::free(raw); }
+        if (tx.valid) appearance::commit(s, tx, true);
+        std::vector<rec::Entry18> es; double p[3]{}; float q[4]{};
+        const rec::Entry18* e = message_walk(out, 20, es) ? find_entry(es, 20) : nullptr;
+        bool placed = e && out.size() > 8 && pose_at(std::vector<uint8_t>(out.begin() + 8, out.end()), *e, p, q) &&
+            p[0] == 18800.0 && p[1] == 1.5 - 10 && p[2] == -6000.0 && e->flag == 1 && e->gap == 5;
+        return std::make_pair(placed, s.peers[5].pairs.count(20) && s.peers[5].pairs[20].applied);
+    };
+    auto kept = run(false);
+    check("stale far F (790 ticks, partial walk since): FOLLOW still places it under T with snap", kept.first && kept.second);
+    auto gone = run(true);
+    check("guard: F removed for the recipient (0x2C) is not placed", !gone.first && !gone.second);
+}
+
 int main() {
     rule_validation(); ch2_rewrite_and_order(); follow_same_frame(); type8_append_and_merge(); lifecycle_and_limits();
-    lost_target_releases_once(); held_idle_pose_outlives_746_ticks(); rejoin_discards_old_session_commit();
+    lost_target_releases_once(); held_idle_pose_outlives_746_ticks(); follow_with_stale_far_follower(); rejoin_discards_old_session_commit();
     concurrent_overwrite_forces_snap(true); concurrent_overwrite_forces_snap(false);
     layout_change_forces_snap();
     if (failures) { std::printf("RESULT: FAIL (%d checks)\n", failures); return 2; }

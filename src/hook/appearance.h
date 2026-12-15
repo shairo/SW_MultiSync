@@ -339,10 +339,23 @@ inline bool target_lost(const State& s, const Peer& peer, const Rule& rule,
     if (rule.mode != SWPLUGIN_VIEW_FOLLOW) return false;
     Pose t{}; return !lookup_pose(s, peer, current, rule.target, tick, t);
 }
+// F's layout for a FOLLOW rule when F has no fresh pose for this recipient. FOLLOW places F from T alone, so F's
+// own pose only supplies its layout (body count, heavy) and how old it is does not matter: a far-away F gets
+// native entries rarely, and a partial walk cancels its idle hold. The template (or the track) is dropped when F is
+// removed for this recipient (0x2C) and ignored after a world change. A removal hidden by a partial walk would
+// only make the recipient skip the entries (an unknown vehicle id is skipped silently, type18-relay.md).
+inline bool follower_layout(const State& s, const Peer& peer, uint32_t id, Pose& p) {
+    auto t = peer.templates.find(id);
+    if (t != peer.templates.end() && t->second.generation == s.worldGeneration) { p = t->second.pose; return true; }
+    auto n = peer.normal.find(id);
+    if (n != peer.normal.end() && n->second.count > 0 && n->second.generation == s.worldGeneration) { p = n->second.newest; return true; }
+    return false;
+}
 inline bool calculate(const State& s, const Peer& peer, const Rule& rule,
                       const std::map<uint32_t, Pose>& current, uint32_t tick, Pose& base, Pose& result) {
     auto lookup = [&](uint32_t id, Pose& p) -> bool { return lookup_pose(s, peer, current, id, tick, p); };
-    if (!lookup(rule.vehicle, base)) return false;
+    if (!lookup(rule.vehicle, base) &&
+        (rule.mode != SWPLUGIN_VIEW_FOLLOW || !follower_layout(s, peer, rule.vehicle, base))) return false;
     result = base;
     if (rule.mode == SWPLUGIN_VIEW_WORLD) {
         memcpy(result.position, rule.position, sizeof result.position);
