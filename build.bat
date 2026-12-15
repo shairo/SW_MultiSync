@@ -1,7 +1,6 @@
 @echo off
 setlocal
 set VS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools
-if not exist "%VS%\VC\Auxiliary\Build\vcvars64.bat" set VS=C:\Program Files\Microsoft Visual Studio\2022\Community
 rem vcvars64 tries vswhere.exe (not on PATH here) before its fixed-path fallback; hide that noise.
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 if errorlevel 1 (echo vcvars64 failed & exit /b 1)
