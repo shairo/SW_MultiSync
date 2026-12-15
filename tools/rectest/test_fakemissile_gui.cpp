@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <cstdio>
+#include <cstdlib>
 #include "../../plugins/fakemissile/fakemissile_gui_logic.h"
 
 using namespace fakemissile_gui;
@@ -355,6 +356,16 @@ void layout_tests(Gui& gui, int dpi, int clientHeight, bool scroll) {
         }, (LPARAM)&seen);
         check(!seen.found, "the order lifetime (staleTicks) has no field on the screen");
     }
+    // The largest version text wraps the subtitle and pushes the view down; an ordinary one keeps
+    // the header on one line, with the title and subtitle where the WebMap screen has them.
+    const LONG grownTop = gui.rect(settingsTitle).top;
+    gui.update(status("ready","current",true,false,128,UINT64_MAX,2,128,INT32_MAX,false));
+    gui.fit_all();
+    const auto atLogical = [&](LONG actual, int logical) { return std::abs(actual - MulDiv(logical, dpi, 96)) <= 1; };
+    check(atLogical(gui.rect(title).top, 10) && atLogical(gui.rect(title).left, 18) && atLogical(gui.rect(subtitle).top, 36) &&
+        atLogical(gui.rect(subtitle).bottom, 56) && atLogical(gui.rect(settingsTitle).top, 76),
+        "ordinary versions keep the header where the WebMap screen has it");
+    check(grownTop > gui.rect(settingsTitle).top, "a wrapped subtitle lays the view out again and pushes it down");
     SCROLLINFO range{sizeof range, SIF_ALL};
     GetScrollInfo(gui.view.child, SB_VERT, &range);
     if ((range.nMax + 1 > (int)range.nPage) != scroll)
@@ -371,11 +382,11 @@ void layout_tests(Gui& gui, int dpi, int clientHeight, bool scroll) {
     check(range.nPos == (scroll ? range.nMax + 1 - (int)range.nPage : 0), "scroll reaches end");
     const int scrolled = range.nPos;
     gui.flush(); gui.monitor.reset();
-    gui.update(status("ready","current",true,false,128,UINT64_MAX,2,128,INT32_MAX,true));
+    gui.update(status("ready","current",true,false,128,UINT64_MAX,2,128,INT32_MAX,false));
     gui.flush();
     check(gui.monitor.moving == 0 && gui.monitor.fullPaint == 0, "identical snapshot neither moves nor paints whole view");
     for (bool painted : gui.monitor.paints) check(!painted, "identical snapshot leaves controls untouched");
-    gui.update(status("ready","current",true,false,1,1,2,128,INT32_MAX,true));
+    gui.update(status("ready","current",true,false,1,1,2,128,INT32_MAX,false));
     gui.flush();
     check(gui.monitor.moving == 0 && gui.monitor.fullPaint == 0 && gui.monitor.paints[totals],
         "shortening a count repaints its field");

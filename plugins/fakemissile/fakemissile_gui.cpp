@@ -16,7 +16,7 @@ constexpr unsigned editorCount = _countof(editors);
 static_assert(stale == editorCount && settingCount == editorCount + 1);
 struct Placement { int x, y, w, h; };
 constexpr Placement positions[] = {
-    {18,9,-330,21},{18,30,-330,34},{-290,15,270,32},
+    {18,10,-330,25},{18,36,-330,20},{-290,15,270,32},
     {28,76,318,28},{28,104,318,26},{28,132,318,40},{28,174,318,22},
     {28,199,160,26},{190,199,112,26},{310,199,36,26},
     {28,228,318,22},{28,253,160,26},{190,253,112,26},{310,253,36,26},{28,281,318,38},
@@ -211,6 +211,9 @@ struct View {
     }
 
     void render() {
+        // The subtitle is laid out from its own text (one line, as on the WebMap screen), so a new
+        // version text lays the view out again; other updates never move controls.
+        const bool relayout = width > 0 && wide(model.subtitle) != controls[subtitle].label;
         label(subtitle, model.subtitle);
         badge(overall, badges[model.overall].label, true,
             model.overall == unavailable && model.incomplete ? gray : badges[model.overall].tone, model.overall_tip());
@@ -221,6 +224,7 @@ struct View {
                 i == unavailable && model.providerMissing ? gray : badges[i].tone, model.tip(stage, i));
         }
         label(counts, model.orderCounts); label(age, model.age); label(totals, model.totals);
+        if (relayout) reflow(true);
     }
     void restore(unsigned index) {
         dirty[index] = false;
@@ -411,9 +415,6 @@ struct View {
                 needed = (std::max)(needed, measured(dc, i, text, available));
             };
             switch (i) {
-            case subtitle:
-                sample("連携プラグイン fakemissile.dll 4294967295.4294967295.4294967295（webmap 4294967295.4294967295.4294967295 を使用）");
-                break;
             case counts:
                 // Each kind can reach 128 in a separate snapshot.
                 sample(order_text({"128", "0", "0"})); sample(order_text({"0", "128", "0"}));
