@@ -104,8 +104,15 @@ static HWND mk(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int 
     return c;
 }
 static void set(int id, const std::wstring& t) {
-    wchar_t cur[1024]; GetWindowTextW(H(id), cur, 1024);
-    if (t != cur) SetWindowTextW(H(id), t.c_str());     // avoid flicker on unchanged text
+    HWND h = H(id); if (!h) return;
+    std::wstring cur((size_t)GetWindowTextLengthW(h) + 1, L'\0');
+    cur.resize((size_t)GetWindowTextW(h, &cur[0], (int)cur.size()));
+    if (t == cur) return;                                // avoid flicker on unchanged text (any length)
+    wchar_t cls[16]{}; GetClassNameW(h, cls, 16);
+    const bool edit = _wcsicmp(cls, L"Edit") == 0 && (GetWindowLongPtrW(h, GWL_STYLE) & ES_MULTILINE);
+    const LRESULT top = edit ? SendMessageW(h, EM_GETFIRSTVISIBLELINE, 0, 0) : 0;
+    SetWindowTextW(h, t.c_str());
+    if (edit && top > 0) SendMessageW(h, EM_LINESCROLL, 0, top);   // a 1 s refresh keeps the reader's scroll position
 }
 static std::wstring W(const std::string& s) {          // UTF-8 -> UTF-16
     int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
@@ -944,8 +951,8 @@ static void build_ui() {
     HWND subTabs = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, X, Y, WID, 32, ID_PLUGIN_TABS, kPluginTab);
     SetWindowPos(subTabs, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 40, WID, 58, ID_PLUGIN_STATE, kPluginTab);
-    // Status rows: room for 7 lines (a plug-in's rows plus its dependencies) without clipping.
-    mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 100, WID, 136, ID_PLUGIN_ROWS, kPluginTab);
+    // Status rows: 7 lines show at once; the ABI allows 16 rows plus 16 dependencies, so the rest scroll.
+    mk(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, X, Y + 100, WID, 136, ID_PLUGIN_ROWS, kPluginTab);
     HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 242, WID, 148, ID_PLUGIN_LV, kPluginTab, WS_EX_CLIENTEDGE);
     lv_cols(ml, { {L"設定キー", 220}, {L"値", 100}, {L"型", 80}, {L"説明", 440} });
     // bool settings get a check box (click = config.set); the others keep the edit box below
@@ -1154,6 +1161,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (!br[0]) for (int i = 0; i < 4; i++) br[i] = CreateSolidBrush(bg[i]);
             SetBkColor((HDC)wp, bg[it->second]); SetTextColor((HDC)wp, fg[it->second]);
             return (LRESULT)br[it->second];
+        }
+        if (GetDlgCtrlID((HWND)lp) == ID_PLUGIN_ROWS) {   // read-only scrolling edit: opaque, or scrolled lines smear
+            SetBkColor((HDC)wp, GetSysColor(COLOR_WINDOW)); return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
         }
         SetBkMode((HDC)wp, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_WINDOW); }
     case WM_DESTROY: KillTimer(h, ID_TIMER); PostQuitMessage(0); return 0;

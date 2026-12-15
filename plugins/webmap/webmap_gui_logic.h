@@ -133,7 +133,7 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
         } else if (haveOffset) {
             sync.current = "完了"; sync.tone = tone_green; sync.tip = "時刻のずれが分かり、補正しています。";
             // offset K = server tick - WebMap tick: negative means WebMap's tick count is ahead.
-            const unsigned long long ticks = (unsigned long long)(offset < 0 ? -(offset + 1) + 1 : offset);
+            const unsigned long long ticks = offset < 0 ? 0ULL - (unsigned long long)offset : (unsigned long long)offset;
             char b[160];
             if (offset == 0) std::snprintf(b, sizeof b, "ずれ 0 tick（一致）");
             else std::snprintf(b, sizeof b, "ずれ %s%llu tick（約 %.2f 秒、WebMap が%s・補正済み）",

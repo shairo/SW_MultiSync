@@ -268,6 +268,9 @@ struct PluginView {
     void resize(const SwPluginGuiLayout& layout) {
         if (!created || !view.child) return;
         layoutInfo = layout;
+        // The host owns the child's placement: it fills the plug-in area, so a window or DPI change resizes it
+        // before the screen lays itself out again.
+        MoveWindow(view.child, 0, 0, (int)layout.width_px, (int)layout.height_px, TRUE);
         try { api.layout(view.view_context, &layoutInfo); } catch (...) { error = "専用画面の配置に失敗しました。"; }
     }
 

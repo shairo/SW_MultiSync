@@ -170,6 +170,12 @@ void test_lifecycle(const std::wstring& folder, HWND parent, const std::string& 
     std::string status = item("fixture.dll"); SwPluginGuiSnapshot snap = snapshot(status);
     check(!view.update(snap, "different-instance"), "snapshot from another connection instance rejected");
     check(view.update(snap, "instance-123"), "matching connection snapshot updated");
+    {   // the host places the child: after a resize it fills the new plug-in area (window / DPI change)
+        SwPluginGuiLayout bigger{}; bigger.size = sizeof bigger; bigger.dpi = 144; bigger.width_px = 640; bigger.height_px = 480;
+        view.resize(bigger);
+        RECT rc{}; GetClientRect(view.child(), &rc);
+        check(rc.right - rc.left == 640 && rc.bottom - rc.top == 480, "resize moves the screen's child window to the new area size");
+    }
     view.set_visible(false); view.set_connected(false); view.shutdown();
     std::ifstream stream(tracePath, std::ios::binary); std::string line; std::vector<std::string> events;
     bool serverEntryCalled = false, sameThread = true;
@@ -181,7 +187,7 @@ void test_lifecycle(const std::wstring& folder, HWND parent, const std::string& 
             events.push_back(line.substr(0, split));
         }
     }
-    const std::vector<std::string> expected = {"create", "layout", "connected:1", "update", "visible:1", "update", "visible:0", "connected:0", "destroy"};
+    const std::vector<std::string> expected = {"create", "layout", "connected:1", "update", "visible:1", "update", "layout", "visible:0", "connected:0", "destroy"};
     check(events.size() >= expected.size() && std::equal(expected.begin(), expected.end(), events.begin()),
         "create/layout/connect/update/visible/disconnect/destroy order");
     check(sameThread, "all GUI callbacks stay on the host UI thread");
