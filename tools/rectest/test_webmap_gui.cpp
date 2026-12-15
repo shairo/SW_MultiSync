@@ -304,8 +304,10 @@ void screen_tests(Gui& gui) {
         for (HWND h : gui.all()) {
             const RECT r = gui.rect(h);
             if (!gui.fits(h, r)) allFit = false;
-            // The cards: x from 12 to 828 logical px, bottom at most 542 (the cards' bottom edge, webmap_gui.cpp).
-            if (r.left < gui.scale(12) || r.right > gui.scale(828) || r.bottom > gui.scale(542)) {
+            // The cards end at the client's right edge minus 12 logical px (paint: rightW = clientWidth - s(374) - s(12)),
+            // so the bound is the real client width, which the vertical scroll bar reduces; bottom at most 542.
+            RECT client{}; GetClientRect(gui.view.child, &client);
+            if (r.left < gui.scale(12) || r.right > client.right - gui.scale(12) || r.bottom > gui.scale(542)) {
                 allInside = false;
                 std::printf("  outside: control %d rect %ld %ld %ld %ld (device px)\n", GetDlgCtrlID(h), r.left, r.top, r.right, r.bottom);
             }
