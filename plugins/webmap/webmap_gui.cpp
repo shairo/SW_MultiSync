@@ -50,6 +50,9 @@ struct View {
     HWND stageLabels[4]{}, stageHelp[4]{}, stageNumbers[4]{};
     HWND kindCountLabel = nullptr;
     std::wstring pillTips[kPillCount];
+    int pillDrawn[kPillCount] = {};   // look last drawn: 0 = never, -1 = inactive, tone + 1 = active
+    int overallDrawn = 0;             // overall tone + 1 last drawn, 0 = never
+    bool laidOut = false;
     std::wstring overallTip;
     std::wstring deprecTip;
     std::wstring resultMessage;
@@ -85,8 +88,16 @@ struct View {
         int n = GetWindowTextLengthW(h); std::wstring old((size_t)n + 1, L'\0');
         if (n) GetWindowTextW(h, &old[0], n + 1); old.resize((size_t)n);
         if (old == text) return;
-        SetWindowTextW(h, text.c_str());
+        SetWindowTextW(h, text.c_str()); redraw_control(h);
+    }
+    // Repaint the page background under one control, then the control (only what changed).
+    void redraw_control(HWND h) {
+        if (!h || !window) return;
         RECT r{}; GetWindowRect(h, &r); MapWindowPoints(HWND_DESKTOP, window, reinterpret_cast<POINT*>(&r), 2); redraw(&r);
+    }
+    void set_enabled(HWND h, bool enabled) {
+        if (!h || (IsWindowEnabled(h) != FALSE) == enabled) return;
+        EnableWindow(h, enabled ? TRUE : FALSE); redraw_control(h);
     }
     static COLORREF color(Tone tone, bool background) {
         if (background) {
@@ -196,11 +207,15 @@ struct View {
         if (!versionText.empty()) titleText += L" " + W(versionText);
         set_text(subtitle, titleText);
         for (int i = 0; i < 6; ++i) {
-            if (!model.configValid) EnableWindow(kind[i], FALSE);
-            else EnableWindow(kind[i], connected ? TRUE : FALSE);
-            SendMessageW(kind[i], BM_SETCHECK, model.kinds[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+            set_enabled(kind[i], model.configValid && connected);
+            const WPARAM check = model.kinds[i] ? BST_CHECKED : BST_UNCHECKED;
+            if ((WPARAM)SendMessageW(kind[i], BM_GETCHECK, 0, 0) != check) {
+                SendMessageW(kind[i], BM_SETCHECK, check, 0); redraw_control(kind[i]);
+            }
         }
-        set_text(overall, W(model.overall)); overallTip = W(model.overallTip); update_tooltip(overall, overallTip);
+        set_text(overall, W(model.overall));
+        if (overallDrawn != (int)model.overallTone + 1) { overallDrawn = (int)model.overallTone + 1; InvalidateRect(overall, nullptr, FALSE); }
+        overallTip = W(model.overallTip); update_tooltip(overall, overallTip);
         for (int i = 0; i < 4; ++i) {
             const Stage& st = model.stages[i];
             set_text(stageLabels[i], W(st.name));
@@ -223,15 +238,19 @@ struct View {
             (void)bg; (void)fg;
             std::string tip = badge_tooltip(model, (unsigned)pi.stage, (unsigned)pi.choice);
             pillTips[i] = W(tip); update_tooltip(pills[i], pillTips[i]);
-            InvalidateRect(pills[i], nullptr, TRUE);
+            const int drawn = active ? (int)st.tone + 1 : -1;   // owner-drawn: repaint only when its look changes
+            if (pillDrawn[i] != drawn) { pillDrawn[i] = drawn; InvalidateRect(pills[i], nullptr, FALSE); }
         }
-        EnableWindow(reset, connected && model.configValid ? TRUE : FALSE);
+        set_enabled(reset, connected && model.configValid);
         if (!resultMessage.empty()) { set_text(feedback, resultMessage); resultMessage.clear(); }
-        layout_controls(); redraw();
+        if (!laidOut) { layout_controls(); redraw(); }
+        // No layout or full repaint here otherwise: this runs on every poll, and set_text/set_enabled above
+        // repaint only the controls that changed (a full repaint every second flickers).
     }
 
     void layout_controls() {
         if (!window) return;
+        laidOut = true;
         RECT rc{}; GetClientRect(window, &rc); clientWidth = rc.right; clientHeight = rc.bottom;
         const int content = s(contentHeight);
         SCROLLINFO si{}; si.cbSize = sizeof si; si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
