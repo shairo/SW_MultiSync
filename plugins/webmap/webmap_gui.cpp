@@ -71,13 +71,21 @@ struct View {
     }
     void set_font(HWND h, HFONT font) { if (h) SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE); }
     void place(HWND h, int x, int y, int w, int height) {
-        if (h) MoveWindow(h, s(x), s(y) - (int)scrollY, s(w), s(height), TRUE);
+        if (h) MoveWindow(h, s(x), s(y) - (int)scrollY, s(w), s(height), FALSE);   // every layout_controls() is followed by redraw()
+    }
+    // The labels are transparent (WM_CTLCOLORSTATIC returns NULL_BRUSH) over the cards this window
+    // paints, so a label never erases its old text: the page repaints the background under it first
+    // (the window has no WS_CLIPCHILDREN for that reason), then the children on top.
+    void redraw(const RECT* area = nullptr) {
+        if (window) RedrawWindow(window, area, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
     void set_text(HWND h, const std::wstring& text) {
         if (!h) return;
         int n = GetWindowTextLengthW(h); std::wstring old((size_t)n + 1, L'\0');
         if (n) GetWindowTextW(h, &old[0], n + 1); old.resize((size_t)n);
-        if (old != text) SetWindowTextW(h, text.c_str());
+        if (old == text) return;
+        SetWindowTextW(h, text.c_str());
+        RECT r{}; GetWindowRect(h, &r); MapWindowPoints(HWND_DESKTOP, window, reinterpret_cast<POINT*>(&r), 2); redraw(&r);
     }
     static COLORREF color(Tone tone, bool background) {
         if (background) {
@@ -218,7 +226,7 @@ struct View {
         }
         EnableWindow(reset, connected && model.configValid ? TRUE : FALSE);
         if (!resultMessage.empty()) { set_text(feedback, resultMessage); resultMessage.clear(); }
-        layout_controls(); InvalidateRect(window, nullptr, TRUE);
+        layout_controls(); redraw();
     }
 
     void layout_controls() {
@@ -340,7 +348,7 @@ struct View {
             // Revert to the values from the last confirmed snapshot.
             for (int i = 0; i < 6; ++i) SendMessageW(kind[i], BM_SETCHECK, model.kinds[i] ? BST_CHECKED : BST_UNCHECKED, 0);
         }
-        InvalidateRect(window, nullptr, TRUE);
+        redraw();
     }
 
     void command(int id, int code) {
@@ -362,7 +370,7 @@ struct View {
         default: return;
         }
         int maxScroll = max(0, s(contentHeight) - clientHeight); next = max(0, min(maxScroll, next));
-        if (next == old) return; scrollY = (uint32_t)next; layout_controls(); InvalidateRect(window, nullptr, TRUE);
+        if (next == old) return; scrollY = (uint32_t)next; layout_controls(); redraw();
     }
 };
 
@@ -376,7 +384,8 @@ LRESULT CALLBACK panel_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (!self) return DefWindowProcW(h, msg, wp, lp);
     switch (msg) {
     case WM_CREATE: return self->create_controls() ? 0 : -1;
-    case WM_SIZE: self->layout_controls(); InvalidateRect(h, nullptr, TRUE); return 0;
+    case WM_SIZE: self->layout_controls(); self->redraw(); return 0;
+    case WM_ERASEBKGND: return 1;   // paint() fills the whole client area
     case WM_VSCROLL: { SCROLLINFO si{}; si.cbSize = sizeof si; si.fMask = SIF_TRACKPOS; GetScrollInfo(h, SB_VERT, &si); self->scroll(LOWORD(wp), si.nTrackPos); return 0; }
     case WM_MOUSEWHEEL: self->scroll(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? SB_LINEUP : SB_LINEDOWN, 0); return 0;
     case WM_COMMAND: self->command(LOWORD(wp), HIWORD(wp)); return 0;
@@ -412,7 +421,7 @@ SwResult SWPLUGIN_CALL create(const SwPluginGuiCreate* input, SwPluginGuiView* o
     }
     View* view = new (std::nothrow) View(); if (!view) return SWPLUGIN_E_INTERNAL;
     view->module = input->module; view->host = *input->host; view->layout = input->layout;
-    view->window = CreateWindowExW(WS_EX_CONTROLPARENT, kClassName, L"", WS_CHILD | WS_CLIPCHILDREN | WS_VSCROLL,
+    view->window = CreateWindowExW(WS_EX_CONTROLPARENT, kClassName, L"", WS_CHILD | WS_VSCROLL,   // no WS_CLIPCHILDREN: see redraw()
         0, 0, input->layout.width_px, input->layout.height_px, input->parent, nullptr, input->module, view);
     if (!view->window) {
         delete view;
@@ -436,7 +445,7 @@ void SWPLUGIN_CALL layout(void* context, const SwPluginGuiLayout* value) {
     view.set_font(view.settingsTitle, value->heading_font);
     view.set_font(view.overall, value->font); view.set_font(view.matchText, value->font); view.set_font(view.kindCountLabel, value->font);
     for (HWND h : view.pills) view.set_font(h, value->font);
-    view.layout_controls(); InvalidateRect(view.window, nullptr, TRUE);
+    view.layout_controls(); view.redraw();
 }
 void SWPLUGIN_CALL update(void* context, const SwPluginGuiSnapshot* snapshot) {
     if (context) static_cast<View*>(context)->update_from(snapshot);

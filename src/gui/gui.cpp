@@ -937,7 +937,10 @@ static void build_ui() {
     // --- plug-in sub-tabs and a shared page host. The generic view remains visible when a DLL
     // has no GUI entry, fails the local match, or is disabled/isolated.
     mk(L"STATIC", L"", WS_CLIPCHILDREN, X, Y + 34, WID, 460, ID_PLUGIN_AREA, kPluginTab, WS_EX_CONTROLPARENT);
-    mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, X, Y, WID, 32, ID_PLUGIN_TABS, kPluginTab);
+    // The main tab control (WS_CLIPSIBLINGS, created first) sits above its later siblings, and this
+    // strip clips itself against it, so without HWND_TOP the sub-tabs are never drawn.
+    HWND subTabs = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, X, Y, WID, 32, ID_PLUGIN_TABS, kPluginTab);
+    SetWindowPos(subTabs, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 40, WID, 58, ID_PLUGIN_STATE, kPluginTab);
     mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 100, WID, 94, ID_PLUGIN_ROWS, kPluginTab);
     HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 202, WID, 188, ID_PLUGIN_LV, kPluginTab, WS_EX_CLIENTEDGE);
