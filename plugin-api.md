@@ -47,7 +47,7 @@ IPC の `status.plugins[]` と `stats.get.plugins[]` は有効項目を初期化
 
 ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を上げます。既存項目の配置・意味・所有権・呼出段階や順序・ホスト呼出動作を変える場合は GUI ABI major を上げます。サーバー ABI の版を GUI ABI の版として再利用しません。プラグインの製品版もサーバーと GUI の DLL 間で完全一致させます。
 
-WebMap は画面入口を含むため `swplugin_describe`、`swplugin_init`、`swplugin_gui_init` の三つを公開します。設定変更は一回の `config.set` で反映・保存され、画面に保存ボタンはありません。「既定に戻す」は全種類を既定値へ一度に戻します。状態の札は診断値から計算し、取得できない値をゼロとして表示しません。画面の言葉とツールチップは `docs/progress/webmap-gui-mock.html` に合わせます。
+WebMap と FakeMissile は画面入口を含むため `swplugin_describe`、`swplugin_init`、`swplugin_gui_init` の三つを公開します。サーバー DLL は GUI ABI の入口を呼ばず、GUI はサーバー ABI の二つの入口を呼びません。設定変更は一回の `config.set` で反映・保存され、画面に保存ボタンはありません。WebMap の「既定に戻す」は全種類を一度に戻します。状態の札は診断値から計算し、取得できない値をゼロとして表示しません。WebMap の画面文言は `docs/progress/webmap-gui-mock.html`、FakeMissile の専用画面文言は `docs/progress/fakemissile-gui-design.md` に合わせます。
 
 ## WebMap
 
@@ -57,7 +57,11 @@ WebMap は画面入口を含むため `swplugin_describe`、`swplugin_init`、`s
 
 WebMap 製品版 **1.1.0** は `webmap.fake_orders` **1.0.0** の読み取り専用表を提供します。宣言は [fake_orders_api.h](plugins/webmap/fake_orders_api.h) にあります。受理した `addon.poses` 束から `al=[[F,T],…]`、`pk=[[F,S],…]`、`fk=[F,…]` を置き換えます。各 ID は `1..UINT32_MAX-1`、各一覧は128件、車両 ID の和集合も128件までです。省略は空として扱い、不正な fake 欄はその束の三一覧を空にします。位置データの受理結果は変えません。
 
-`plugins\fakemissile.dll` は製品版 **1.0.0** です。必須依存 `webmap >= 1.0.0` を宣言し、初期化時に `webmap.fake_orders` の版と表サイズを検査します。WebMap と同じ `plugins\` に置くと、受理済みの命令から `FOLLOW`、`SELF_OFFSET` の見え方ルールを登録します。優先順位は alias、park、standby です。WebMap の車種別位置投入設定と FakeMissile の `enabled` 設定は独立しています。FakeMissile の設定は `plugins\fakemissile.ini` に保存され、既定で有効です。
+`plugins\fakemissile.dll` は製品版 **1.1.0** です。サーバー ABI 1.1 と `SWPLUGIN_CAP_APPEARANCE`、GUI ABI 1.0 を使い、必須依存 `webmap >= 1.0.0` を宣言します。初期化時に `webmap.fake_orders` の版と表サイズを検査します。WebMap と同じサーバー側 `plugins\` に置くと、受理済みの命令から `FOLLOW`、`SELF_OFFSET` の見え方ルールを登録します。GUI の専用画面を使う場合は、サーバー側と同じ製品版の DLL を GUI 実行ファイルの `plugins\` にも置きます。サーバーと GUI が使う DLL の製品版は完全一致が必要です。
+
+同一車両の命令は alias、船下待機、待機位置の順で選びます。`parkUnderShip=false` の場合は船下待機を候補から除外します。`parkDepthM` は船下・待機位置の両方に使う深さです。既定は `enabled=1`、`trailM=5`、`parkDepthM=300`、`parkUnderShip=1`、`staleTicks=300` です。`standbyDepthM` は設定として登録せず、有効値にも移行しません。INI に残っている場合は未知行として保存時に保持されます。FakeMissile の設定は `plugins\fakemissile.ini` に保存され、各設定は `config.set` で変更・保存できます。WebMap の車種別位置投入設定と FakeMissile の設定は独立しています。
+
+FakeMissile の `status.plugins[].data` は機械可読の診断値です。`providerState` と `orderState` は TEXT、`lastOrderAgeTicks` は条件付き U64、`followOrders`・`parkOrders`・`standbyOrders` は U64、`enabled` と `applyFailed` は BOOL、`appliedVehicles` と `errors` は U64 です。命令件数は有効な束の候補選択後の値で、`enabled` に依存しません。`lastOrderAgeTicks` は既知世界の同世代で年齢を計算できる場合だけ含まれます。専用画面や汎用状態行はこの型付き値を使い、人間向け行の文章は状態判定に使いません。
 
 標準配布 ZIP に WebMap / FakeMissile DLL は含まれません。必要な場合はそれぞれのプラグイン DLL を `plugins\` に配置してください。
 

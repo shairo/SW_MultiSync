@@ -36,12 +36,13 @@ cl %CL_OPT% /Fo:"%OUT%\obj\test_plugin_versions.obj" /Fe:"%OUT%\test_plugin_vers
 "%OUT%\test_plugin_versions.exe" "%OUT%\obj\webmap.dll" || set /a FAIL+=1
 
 echo === FakeMissile DLLs ===
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /c /Fo:"%OUT%\obj\fakemissile.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile.dll" /IMPLIB:"%OUT%\obj\fakemissile.lib" "%OUT%\obj\fakemissile.obj" kernel32.lib || exit /b 1
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DFAKEMISSILE_TEST_INITFAIL /c /Fo:"%OUT%\obj\fakemissile_initfail.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile_initfail.dll" /IMPLIB:"%OUT%\obj\fakemissile_initfail.lib" "%OUT%\obj\fakemissile_initfail.obj" kernel32.lib || exit /b 1
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DFAKEMISSILE_TEST_TRACE_SHUTDOWN /c /Fo:"%OUT%\obj\fakemissile_trace.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile_trace.dll" /IMPLIB:"%OUT%\obj\fakemissile_trace.lib" "%OUT%\obj\fakemissile_trace.obj" kernel32.lib || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\fakemissile_gui.obj" "%ROOT%\plugins\fakemissile\fakemissile_gui.cpp" || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\fakemissile.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile.dll" /IMPLIB:"%OUT%\obj\fakemissile.lib" "%OUT%\obj\fakemissile.obj" "%OUT%\obj\fakemissile_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DFAKEMISSILE_TEST_INITFAIL /c /Fo:"%OUT%\obj\fakemissile_initfail.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile_initfail.dll" /IMPLIB:"%OUT%\obj\fakemissile_initfail.lib" "%OUT%\obj\fakemissile_initfail.obj" "%OUT%\obj\fakemissile_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib || exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DFAKEMISSILE_TEST_TRACE_SHUTDOWN /c /Fo:"%OUT%\obj\fakemissile_trace.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile_trace.dll" /IMPLIB:"%OUT%\obj\fakemissile_trace.lib" "%OUT%\obj\fakemissile_trace.obj" "%OUT%\obj\fakemissile_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib || exit /b 1
 cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DWEBMAP_TEST_TRACE_SHUTDOWN /c /Fo:"%OUT%\obj\webmap_trace.obj" "%ROOT%\plugins\webmap\webmap.cpp" || exit /b 1
 link /NOLOGO /DLL /OUT:"%OUT%\obj\webmap_trace.dll" /IMPLIB:"%OUT%\obj\webmap_trace.lib" "%OUT%\obj\webmap_trace.obj" "%OUT%\obj\webmap_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib ole32.lib || exit /b 1
 
@@ -75,6 +76,13 @@ call :fixture no_init 3 /DTEST_MISSING_INIT || exit /b 1
 echo === real DLL test harness ===
 cl %CL_OPT% /c /Fo:"%OUT%\obj\test_plugin_dllload.obj" "%ROOT%\tools\rectest\test_plugin_dllload.cpp" || exit /b 1
 link /NOLOGO /OUT:"%OUT%\test_plugin_dllload.exe" "%OUT%\obj\test_plugin_dllload.obj" ws2_32.lib || exit /b 1
+
+echo === FakeMissile server behavior ===
+cl %CL_OPT% /c /Fo:"%OUT%\obj\test_fakemissile.obj" "%ROOT%\tools\rectest\test_fakemissile.cpp" || exit /b 1
+link /NOLOGO /OUT:"%OUT%\test_fakemissile.exe" "%OUT%\obj\test_fakemissile.obj" ws2_32.lib || exit /b 1
+type nul > "%OUT%\fakemissile-test.ini"
+"%OUT%\test_fakemissile.exe" "%OUT%\obj\webmap.dll" "%OUT%\obj\fakemissile.dll" "%OUT%\fakemissile-test.ini"
+if errorlevel 1 exit /b 1
 
 call :case_order || set /a FAIL+=1
 call :case_missing || set /a FAIL+=1

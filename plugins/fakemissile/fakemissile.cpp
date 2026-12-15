@@ -1,4 +1,5 @@
 // FakeMissile policy plug-in. WebMap owns addon parsing; this DLL owns precedence and expiry.
+#define NOMINMAX
 #include <windows.h>
 #include <algorithm>
 #include <cmath>
@@ -6,13 +7,16 @@
 #include <cstring>
 #include <memory>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "../../src/pluginapi/swplugin.h"
 #include "../webmap/fake_orders_api.h"
 
+#include "fakemissile_gui_logic.h"
+
 namespace {
-const char* kId = "fakemissile";
+using namespace fakemissile;
 const SwText kProvider = { sizeof(SwText), 6, "webmap" };
 const SwText kInterface = { sizeof(SwText), 11, "fake_orders" };
 const SwVersion kInterfaceVersion = { sizeof(SwVersion), 1, 0, 0 };
@@ -27,16 +31,19 @@ struct SnapshotCopy {
 struct Context {
     const SwHostApi* host = nullptr;
     std::vector<Order> orders;
-    std::vector<uint32_t> owned;
+    struct Owned { uint32_t target, expiry; uint64_t generation; };
+    std::map<uint32_t, Owned> owned;
+    SwWorldTick world{};
+    enum Provider { waiting, ready, error } provider = waiting;
+    bool applyFailed = false, retryScheduled = false;
     uint64_t serial = UINT64_MAX;
     uint64_t generation = 0;
     uint32_t receivedTick = 0;
     uint32_t enabled = 1, staleTicks = 300;
-    double trailM = 5, parkDepthM = 300, standbyDepthM = 500;
+    double trailM = 5, parkDepthM = 300, parkUnderShip = 1;
     uint32_t retryTick = 0;
-    uint32_t errors = 0, selectedAlias = 0, selectedPark = 0, selectedStandby = 0;
-    uint32_t lastTick = 0;
-    bool received = false, dirty = true, expired = false, providerReady = true, configReady = false;
+    uint64_t errors = 0;
+    bool received = false, dirty = true, expired = false, configReady = false;
 };
 
 SwText text(const char* s) { return SwText{ sizeof(SwText), (uint32_t)std::strlen(s), s }; }
@@ -84,12 +91,17 @@ SwResult collect_orders(void* user, const SwInterfaceView* view) {
     copy.snapshot = out; copy.orders.clear();
     if (out.serial == copy.afterSerial) { copy.valid = true; return SWPLUGIN_OK; }
     copy.orders.reserve(out.count);
+    std::set<uint32_t> vehicles;
+    std::set<std::pair<uint32_t, uint32_t>> vehicleKinds;
     for (uint32_t i = 0; i < out.count; ++i) {
         if (orders[i].size < sizeof(WmFakeOrderV1) || orders[i].vehicle_id == 0 || orders[i].vehicle_id == UINT32_MAX ||
             (orders[i].kind != WM_FAKE_ALIAS && orders[i].kind != WM_FAKE_PARK && orders[i].kind != WM_FAKE_STANDBY) ||
             (orders[i].kind == WM_FAKE_STANDBY ? orders[i].target_id != 0 :
                 (orders[i].target_id == 0 || orders[i].target_id == UINT32_MAX ||
                  (orders[i].kind == WM_FAKE_ALIAS && orders[i].vehicle_id == orders[i].target_id))))
+            return SWPLUGIN_E_ABI;
+        vehicles.insert(orders[i].vehicle_id);
+        if (vehicles.size() > 128 || !vehicleKinds.emplace(orders[i].vehicle_id, orders[i].kind).second)
             return SWPLUGIN_E_ABI;
         copy.orders.push_back(Order{ orders[i].kind, orders[i].vehicle_id, orders[i].target_id });
     }
@@ -109,7 +121,7 @@ SwAppearance make_rule(const Context& c, const Order& order, uint32_t expiry) {
     } else if (order.kind == WM_FAKE_PARK) {
         a.mode = SWPLUGIN_VIEW_FOLLOW; a.target_id = order.target; a.world_offset_m[1] = -c.parkDepthM;
     } else {
-        a.mode = SWPLUGIN_VIEW_SELF_OFFSET; a.transform.position_m[1] = -c.standbyDepthM;
+        a.mode = SWPLUGIN_VIEW_SELF_OFFSET; a.transform.position_m[1] = -c.parkDepthM;
     }
     return a;
 }
@@ -117,71 +129,91 @@ SwResult clear_one(Context& c, uint32_t id) {
     SwAppearance a{}; a.size = sizeof a; a.vehicle_id = id; a.mode = SWPLUGIN_VIEW_CLEAR;
     return c.host->set_appearance(c.host->host_context, &a);
 }
-void clear_owned(Context& c) {
-    std::vector<uint32_t> remaining;
-    for (uint32_t id : c.owned) {
-        SwResult rc = clear_one(c, id);
-        if (rc != SWPLUGIN_OK) { ++c.errors; remaining.push_back(id); }
+
+struct Attempts {
+    Context& c;
+    bool tried = false, failed = false;
+    SwResult record(SwResult result) {
+        tried = true;
+        if (result != SWPLUGIN_OK) {
+            failed = true;
+            if (c.errors != UINT64_MAX) ++c.errors;
+        }
+        return result;
     }
-    c.owned = std::move(remaining); c.selectedAlias = c.selectedPark = c.selectedStandby = 0;
+    ~Attempts() { if (tried) c.applyFailed = failed; }
+};
+void clear_owned(Context& c) {
+    Attempts attempts{c};
+    for (auto it = c.owned.begin(); it != c.owned.end();) {
+        if (attempts.record(clear_one(c, it->first)) == SWPLUGIN_OK) it = c.owned.erase(it);
+        else ++it;
+    }
 }
 void update_config(Context& c) {
-    double enabled, trail, park, standby, stale;
-    if (!get_config(c.host, "enabled", enabled) || !get_config(c.host, "trailM", trail) ||
-        !get_config(c.host, "parkDepthM", park) || !get_config(c.host, "standbyDepthM", standby) ||
-        !get_config(c.host, "staleTicks", stale)) return;
-    uint32_t old = c.enabled; c.enabled = enabled == 1 ? 1u : 0u;
-    c.trailM = trail; c.parkDepthM = park; c.standbyDepthM = standby; c.staleTicks = (uint32_t)stale;
+    double values[settingCount];
+    for (unsigned i = 0; i < settingCount; ++i)
+        if (!get_config(c.host, settings[i].key, values[i])) return;
+    const bool wasEnabled = c.enabled != 0;
+    c.enabled = values[enabled] == 1;
+    c.trailM = values[trail]; c.parkDepthM = values[depth];
+    c.parkUnderShip = values[underShip]; c.staleTicks = (uint32_t)values[stale];
     c.configReady = true; c.dirty = true;
-    if (old && !c.enabled) clear_owned(c);
+    if (wasEnabled && !c.enabled) clear_owned(c);
 }
-
-void reconcile(Context& c, uint32_t tick, uint64_t generation, bool force) {
-    if (!c.enabled) { if (!c.owned.empty()) clear_owned(c); c.dirty = false; return; }
-    const int32_t age = c.received ? (int32_t)(tick - c.receivedTick) : INT32_MAX;
-    const bool usable = c.providerReady && c.received && c.generation == generation &&
-        c.orders.size() <= WM_FAKE_MAX_ORDERS && age >= 0 && age <= (int32_t)c.staleTicks;
-    c.expired = c.received && !usable;
+int32_t order_age(const Context& c) {
+    if (!c.world.known || !c.received || c.world.generation != c.generation) return -1;
+    return (int32_t)(c.world.tick - c.receivedTick);
+}
+bool usable(const Context& c) {
+    const int32_t age = order_age(c);
+    return c.provider == Context::ready && age >= 0 && age <= (int32_t)c.staleTicks;
+}
+std::map<uint32_t, Order> select_orders(const Context& c) {
     std::map<uint32_t, Order> desired;
-    if (usable) {
-        for (const Order& order : c.orders) {
-            auto it = desired.find(order.vehicle);
-            if (it == desired.end() || order.kind < it->second.kind) desired[order.vehicle] = order;
-        }
+    if (!usable(c)) return desired;
+    for (const Order& order : c.orders) {
+        if (!c.parkUnderShip && order.kind == WM_FAKE_PARK) continue;
+        auto it = desired.find(order.vehicle);
+        if (it == desired.end() || order.kind < it->second.kind) desired[order.vehicle] = order;
     }
-    c.selectedAlias = c.selectedPark = c.selectedStandby = 0;
-    for (const auto& q : desired) {
-        if (q.second.kind == WM_FAKE_ALIAS) ++c.selectedAlias;
-        else if (q.second.kind == WM_FAKE_PARK) ++c.selectedPark;
-        else ++c.selectedStandby;
-    }
-    if (!force) return;
-    // Remove stale or no-longer-selected owned rows before acquiring in F order.
-    std::vector<uint32_t> remove;
-    for (uint32_t id : c.owned) if (!desired.count(id)) remove.push_back(id);
-    for (uint32_t id : remove) {
-        if (clear_one(c, id) == SWPLUGIN_OK) c.owned.erase(std::remove(c.owned.begin(), c.owned.end(), id), c.owned.end());
-        else ++c.errors;
-    }
-    const uint32_t expiry = usable ? c.receivedTick + c.staleTicks + 1 : 0;
+    return desired;
+}
+void reconcile(Context& c) {
+    if (!c.enabled) { clear_owned(c); c.dirty = false; return; }
+    const auto desired = select_orders(c);
+    Attempts attempts{c};
     bool retry = false;
-    for (const auto& q : desired) {
-        Order order = q.second;
-        SwAppearance a = make_rule(c, order, expiry);
-        SwResult rc = c.host->set_appearance(c.host->host_context, &a);
+    for (auto it = c.owned.begin(); it != c.owned.end();) {
+        if (desired.count(it->first)) { ++it; continue; }
+        if (attempts.record(clear_one(c, it->first)) == SWPLUGIN_OK) it = c.owned.erase(it);
+        else { ++it; retry = true; }
+    }
+    const uint32_t expiry = c.receivedTick + c.staleTicks + 1;
+    for (const auto& entry : desired) {
+        const Order& order = entry.second;
+        const SwAppearance rule = make_rule(c, order, expiry);
+        const auto rc = attempts.record(c.host->set_appearance(c.host->host_context, &rule));
         if (rc == SWPLUGIN_OK) {
-            if (std::find(c.owned.begin(), c.owned.end(), order.vehicle) == c.owned.end()) c.owned.push_back(order.vehicle);
-        } else {
-            ++c.errors;
-            if (rc == SWPLUGIN_E_CONFLICT || rc == SWPLUGIN_E_LIMIT) retry = true;
-            if (std::find(c.owned.begin(), c.owned.end(), order.vehicle) != c.owned.end()) {
-                if (clear_one(c, order.vehicle) == SWPLUGIN_OK)
-                    c.owned.erase(std::remove(c.owned.begin(), c.owned.end(), order.vehicle), c.owned.end());
-            }
+            c.owned[order.vehicle] = {order.target, expiry, c.world.generation};
+            continue;
+        }
+        retry |= rc == SWPLUGIN_E_CONFLICT || rc == SWPLUGIN_E_LIMIT;
+        if (c.owned.count(order.vehicle)) {
+            if (attempts.record(clear_one(c, order.vehicle)) == SWPLUGIN_OK) c.owned.erase(order.vehicle);
+            else retry = true;
         }
     }
-    std::sort(c.owned.begin(), c.owned.end());
-    c.retryTick = retry ? tick + 15 : 0; c.dirty = false;
+    c.retryTick = c.world.tick + 15;
+    c.retryScheduled = retry;
+    c.dirty = false;
+}
+void discard_orders(Context& c, Context::Provider provider) {
+    c.provider = provider;
+    c.serial = UINT64_MAX;
+    c.orders.clear();
+    c.received = false;
+    c.dirty = true;
 }
 
 void SWPLUGIN_CALL shutdown(void* p) {
@@ -194,33 +226,36 @@ void SWPLUGIN_CALL shutdown(void* p) {
 }
 void SWPLUGIN_CALL tick(void* p, const SwWorldTick* world) {
     if (!p || !world || world->size < sizeof(SwWorldTick)) return;
-    Context& c = *static_cast<Context*>(p); c.lastTick = world->tick;
-    if (!world->known) { if (!c.owned.empty()) clear_owned(c); c.dirty = true; return; }
-    SnapshotCopy copy{}; copy.afterSerial = c.serial;
-    SwResult rc = with_orders(c, collect_orders, &copy);
-    if (rc != SWPLUGIN_OK || !copy.valid) {
-        c.providerReady = false; c.orders.clear(); c.received = false; c.dirty = true;
-        clear_owned(c); return;
+
+    Context& c = *static_cast<Context*>(p);
+    c.world = *world;
+    if (!world->known) { discard_orders(c, Context::waiting); clear_owned(c); return; }
+    for (auto it = c.owned.begin(); it != c.owned.end();) {
+        if (it->second.generation != world->generation || (int32_t)(world->tick - it->second.expiry) >= 0)
+            it = c.owned.erase(it);
+        else ++it;
     }
-    c.providerReady = true;
+    SnapshotCopy copy{}; copy.afterSerial = c.serial;
+    const SwResult rc = with_orders(c, collect_orders, &copy);
+    SwWorldTick current{}; current.size = sizeof current;
+    if (c.host->get_world_tick(c.host->host_context, &current) != SWPLUGIN_OK || !current.known ||
+        current.generation != world->generation) {
+        c.world.known = 0;
+        discard_orders(c, Context::waiting); clear_owned(c); return;
+    }
+    if (rc != SWPLUGIN_OK || !copy.valid) {
+        discard_orders(c, Context::error); clear_owned(c); return;
+    }
+    c.provider = Context::ready;
     if (copy.snapshot.serial != c.serial) {
         c.serial = copy.snapshot.serial; c.orders = std::move(copy.orders);
         c.generation = copy.snapshot.world_generation; c.receivedTick = copy.snapshot.received_tick;
         c.received = copy.snapshot.received_tick_known != 0; c.dirty = true;
     }
-    // Recheck generation and phase after the borrowed provider function has returned.
-    SwWorldTick current{}; current.size = sizeof current;
-    if (c.host->get_world_tick(c.host->host_context, &current) != SWPLUGIN_OK || !current.known ||
-        current.generation != world->generation) {
-        c.providerReady = false; c.orders.clear(); c.received = false; c.dirty = true; clear_owned(c); return;
-    }
-    const int32_t orderAge = (int32_t)(world->tick - c.receivedTick);
-    const bool expiredNow = c.received && (c.generation != world->generation || orderAge < 0 ||
-        orderAge > (int32_t)c.staleTicks);
-    const bool expiredBefore = c.expired;
-    if (expiredNow != expiredBefore) c.dirty = true;
-    reconcile(c, world->tick, world->generation, c.dirty || expiredNow != expiredBefore ||
-        (c.retryTick && (int32_t)(world->tick - c.retryTick) >= 0));
+    const bool expiredNow = c.received && !usable(c);
+    if (c.dirty || expiredNow != c.expired || (!c.enabled && !c.owned.empty()) ||
+        (c.retryScheduled && (int32_t)(world->tick - c.retryTick) >= 0)) reconcile(c);
+    c.expired = expiredNow;
 }
 void SWPLUGIN_CALL config(void* p, const SwConfigChange* change) {
     if (!p || !change || change->size < sizeof(SwConfigChange)) return;
@@ -228,34 +263,65 @@ void SWPLUGIN_CALL config(void* p, const SwConfigChange* change) {
 }
 void SWPLUGIN_CALL world_reset(void* p, const SwWorldReset* event) {
     if (!p) return;
-    Context& c = *static_cast<Context*>(p); c.orders.clear(); c.owned.clear(); c.serial = UINT64_MAX;
-    c.generation = event ? event->generation : 0; c.received = false; c.providerReady = true;
-    c.expired = false; c.retryTick = 0; c.dirty = true;
+
+    Context& c = *static_cast<Context*>(p);
+    discard_orders(c, Context::waiting);
+    c.owned.clear();
+    c.world = {};
+    c.world.generation = event ? event->generation : 0;
+    c.expired = c.retryScheduled = c.applyFailed = false;
 }
 void SWPLUGIN_CALL removed(void* p, const SwVehicleRemoved* event) {
-    if (!p || !event || event->scope != SWPLUGIN_REMOVE_WORLD) return;
+    if (!p || !event || event->size < sizeof(SwVehicleRemoved) || event->scope != SWPLUGIN_REMOVE_WORLD) return;
     Context& c = *static_cast<Context*>(p);
     c.orders.erase(std::remove_if(c.orders.begin(), c.orders.end(), [&](const Order& q) {
         return q.vehicle == event->vehicle_id || q.target == event->vehicle_id;
     }), c.orders.end());
-    c.owned.erase(std::remove(c.owned.begin(), c.owned.end(), event->vehicle_id), c.owned.end());
+    for (auto it = c.owned.begin(); it != c.owned.end();) {
+        if (it->first == event->vehicle_id || it->second.target == event->vehicle_id) it = c.owned.erase(it);
+        else ++it;
+    }
     c.dirty = true;
 }
 void SWPLUGIN_CALL status(void* p, SwWriteSink* sink) {
     if (!p || !sink) return;
-    Context& c = *static_cast<Context*>(p); char value[160];
-    const char* state = !c.enabled ? "停止（設定で無効）" : !c.providerReady ? "WebMap の接続待ち" : !c.received ? "アドオンの命令待ち" :
-        c.expired ? "命令の期限切れ" : c.owned.empty() ? "命令あり・補正する車両なし" : "補正中";
-    write_row(c.host, sink, "state", state);
-    std::snprintf(value, sizeof value, "追従 %u 件・船の下で待機 %u 件・自分の下で待機 %u 件",
-        c.selectedAlias, c.selectedPark, c.selectedStandby);
-    write_row(c.host, sink, "orders", value);
-    std::snprintf(value, sizeof value, "%zu 台", c.owned.size()); write_row(c.host, sink, "applied", value);
-    if (!c.received) std::snprintf(value, sizeof value, "未受信");
-    else if (c.expired) std::snprintf(value, sizeof value, "期限切れ（世界 tick %u）", c.receivedTick);
-    else std::snprintf(value, sizeof value, "%u tick 前（世界 tick %u）", c.lastTick - c.receivedTick, c.receivedTick);
-    write_row(c.host, sink, "lastBatch", value);
-    std::snprintf(value, sizeof value, "%u 回", c.errors); write_row(c.host, sink, "errors", value);
+    const Context& c = *static_cast<Context*>(p);
+    const auto field = [&](const char* key, uint32_t type, uint64_t n, const char* string = "") {
+        SwValue value{}; value.size = sizeof value; value.type = type;
+        value.u64 = n; value.i64 = type == SWPLUGIN_VALUE_BOOL ? (int64_t)n : 0;
+        value.text = text(string);
+        SwText name = text(key);
+        c.host->write_field(c.host->host_context, sink, &name, &value);
+    };
+    const bool active = usable(c);
+    const char* provider = c.provider == Context::ready ? "ready" : c.provider == Context::error ? "error" : "waiting";
+    const char* order = active ? "current" : c.provider == Context::ready && c.received ? "expired" : "waiting";
+    uint64_t counts[3]{};
+    for (const auto& item : select_orders(c)) ++counts[item.second.kind - 1];
+    const auto age = order_age(c);
+    field("providerState", SWPLUGIN_VALUE_TEXT, 0, provider);
+    field("orderState", SWPLUGIN_VALUE_TEXT, 0, order);
+    if (age >= 0) field("lastOrderAgeTicks", SWPLUGIN_VALUE_U64, age);
+    field("followOrders", SWPLUGIN_VALUE_U64, counts[0]);
+    field("parkOrders", SWPLUGIN_VALUE_U64, counts[1]);
+    field("standbyOrders", SWPLUGIN_VALUE_U64, counts[2]);
+    if (c.configReady) field("enabled", SWPLUGIN_VALUE_BOOL, c.enabled);
+    field("appliedVehicles", SWPLUGIN_VALUE_U64, c.owned.size());
+    field("applyFailed", SWPLUGIN_VALUE_BOOL, c.applyFailed);
+    field("errors", SWPLUGIN_VALUE_U64, c.errors);
+
+    using namespace fakemissile_gui;
+    const auto state = c.applyFailed ? failed : c.configReady && !c.enabled ? stopped :
+        !c.configReady || c.provider == Context::error ? unavailable :
+        c.provider == Context::waiting ? connecting : !c.received ? waiting :
+        !active ? expired : c.owned.empty() ? empty : applying;
+    write_row(c.host, sink, "state", badges[state].label);
+    write_row(c.host, sink, "orders", order_text({count_text(counts[0]), count_text(counts[1]), count_text(counts[2])}).c_str());
+    write_row(c.host, sink, "applied", (count_text(c.owned.size()) + " 台").c_str());
+    const std::string last = age >= 0 ? count_text(age) + " tick 前（世界 tick " + count_text(c.receivedTick) + "）" :
+        !c.received && c.provider != Context::error ? "未受信" : dash;
+    write_row(c.host, sink, "lastBatch", last.c_str());
+    write_row(c.host, sink, "errors", (count_text(c.errors) + " 回").c_str());
 }
 
 } // namespace
@@ -268,8 +334,8 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo
     SwPluginInfo info{}; info.size = sizeof info;
     info.required_major = SWPLUGIN_ABI_MAJOR; info.required_minor = 1;
     info.required_capabilities = SWPLUGIN_CAP_APPEARANCE;
-    info.version = SwVersion{ sizeof(SwVersion), 1, 0, 0 };
-    info.id = text(kId); info.name = text("ミサイル噴煙補正");
+    info.version = version;
+    info.id = text(id); info.name = text("ミサイル噴煙補正");
     info.dependency_count = 1; info.dependencies = dependencies;
     *out = info; return SWPLUGIN_OK;
 }
@@ -279,7 +345,7 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
         host->abi_major != SWPLUGIN_ABI_MAJOR || host->abi_minor < 1 ||
         (host->capabilities & SWPLUGIN_CAP_APPEARANCE) == 0 || !host->set_appearance ||
         !host->with_interface || !host->get_config || !host->register_config || !host->register_status_row ||
-        !host->get_world_tick || !host->write_row)
+        !host->get_world_tick || !host->write_row || !host->write_field)
         return SWPLUGIN_E_ABI;
 #if defined(FAKEMISSILE_TEST_INITFAIL)
     return SWPLUGIN_E_INTERNAL;
@@ -289,19 +355,15 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
         SwResult r = host->with_interface(host->host_context, &kProvider, &kInterface,
             &kInterfaceVersion, sizeof(WmFakeOrdersApiV1), verify_interface, nullptr);
         if (r != SWPLUGIN_OK) { log_interface_failure(host, r); return r; }
-        const SwResult cfgs[] = {
-            register_cfg(host, "enabled", SWPLUGIN_CFG_BOOL, 1, 0, 1, "有効", "アドオンの命令に従って、ミサイルの噴煙の位置を補正します。"),
-            register_cfg(host, "trailM", SWPLUGIN_CFG_F64, 5, 0, 1000, "後ろへ引く距離", "追従先の進行方向と逆へ引く距離です。単位はメートルです。"),
-            register_cfg(host, "parkDepthM", SWPLUGIN_CFG_F64, 300, 0, 10000, "船の下の待機深さ", "船の位置から真下へ離す距離です。"),
-            register_cfg(host, "standbyDepthM", SWPLUGIN_CFG_F64, 500, 0, 10000, "自分の下の待機深さ", "元の位置から真下へ離す距離です。"),
-            register_cfg(host, "staleTicks", SWPLUGIN_CFG_I32, 300, 1, 3600, "命令の有効期間", "最後の束を受け取ってから命令を使う期間です。単位は世界 tick です。")
-        };
-        for (SwResult q : cfgs) if (q != SWPLUGIN_OK) return q;
+        for (const auto& def : settings) {
+            r = register_cfg(host, def.key, def.type, def.initial, def.min, def.max, def.label, def.help);
+            if (r != SWPLUGIN_OK) return r;
+        }
         const SwResult rows[] = {
             [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("state"); row.label = text("補正の状態"); return host->register_status_row(host->host_context, &row); }(),
             [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("orders"); row.label = text("アドオンからの命令"); return host->register_status_row(host->host_context, &row); }(),
             [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("applied"); row.label = text("補正中の車両"); return host->register_status_row(host->host_context, &row); }(),
-            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("lastBatch"); row.label = text("最後に命令を受け取った時刻"); return host->register_status_row(host->host_context, &row); }(),
+            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("lastBatch"); row.label = text("最後の命令"); return host->register_status_row(host->host_context, &row); }(),
             [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("errors"); row.label = text("補正の設定・解除に失敗した回数"); return host->register_status_row(host->host_context, &row); }()
         };
         for (SwResult q : rows) if (q != SWPLUGIN_OK) return q;
@@ -310,4 +372,8 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
         api.on_world_reset = world_reset; api.on_vehicle_removed = removed;
         *out = api; return SWPLUGIN_OK;
     } catch (...) { return SWPLUGIN_E_INTERNAL; }
+}
+
+extern "C" SWPLUGIN_GUI_EXPORT SwResult SWPLUGIN_CALL swplugin_gui_init(SwPluginGuiApi* out) {
+    return fakemissile_gui::init(out);
 }
