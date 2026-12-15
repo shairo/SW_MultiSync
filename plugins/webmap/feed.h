@@ -3,9 +3,10 @@
 // The addon (script.lua) reads server.getVehiclePos for every vehicle every 3 ticks and sends [id, x, y, z, qx, qy, qz, qw]
 // with its own counter tc (and ep = the addon generation, fl = 0 when nothing was queued in Stormworks). The world tick is
 // tc + K. K comes from two estimators (arrival: the newest world tick minus tc, from fl == 0 batches; matched: a native
-// heavy-body pose of the msgType 18 stream against the addon track). Once K is known, the matching of native poses against
-// the track decides trust: 3 different vehicles that agree. Per vehicle, 3 disagreeing native poses in a row switch its
-// addon feed off. Design: docs/progress/webmap-vpos.md (sections 1 to 3).
+// heavy-body pose of the msgType 18 stream against the addon track). The feed is used as soon as K is known; the matching
+// of native poses against the track only refuses it (see trusted() below): the whole feed stops while the vehicles that
+// disagreed lately are at least kRefuseVehicles and outnumber the vehicles that agreed. Per vehicle, 3 disagreeing native
+// poses in a row switch its addon feed off. Design: docs/progress/webmap-vpos.md (sections 1 to 3).
 //
 // Holds no globals: the plug-in owns one State and talks to the host only through SwHostApi.
 #pragma once
