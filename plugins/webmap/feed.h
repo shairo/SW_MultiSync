@@ -51,8 +51,9 @@ constexpr double kRestDist    = 0.05;   // ... "equal": within this (m)
 constexpr int    kQuatOrders  = 4;      // quaternion orderings tried (see order_quat)
 
 // Kinds (IPC addon.kinds, MapViewer vehicle_kinds). Vehicles in no list are Other.
-enum Kind : uint8_t { kKindOther = 0, kKindMissile, kKindShip, kKindTank, kKindSub, kKindAir, kKindCount };
-inline const char* const kKindNames[kKindCount] = { "Other", "Missile", "Ship", "Tank", "SubMarine", "AirCraft" };
+// Kind values are stored in the kindOf map: keep the existing values, append new kinds only.
+enum Kind : uint8_t { kKindOther = 0, kKindMissile, kKindShip, kKindTank, kKindSub, kKindAir, kKindDrone, kKindCount };
+inline const char* const kKindNames[kKindCount] = { "Other", "Missile", "Ship", "Tank", "SubMarine", "AirCraft", "Drone" };
 
 struct Sample { uint32_t tc; double pos[3]; float q[4]; };     // q as sent: qx, qy, qz, qw
 struct Veh {
@@ -80,6 +81,7 @@ struct State {
     std::unordered_map<uint32_t, uint32_t> matchedMoving;          // ... of a match while moving >= 2 x kOkDist per tick (a K one tick off would miss)
     uint32_t nowT = 0;                                             // newest world tick of a native pose seen (on_t18)
     std::unordered_map<uint32_t, uint8_t> kindOf; bool kindsKnown = false;
+    bool kindDroneKnown = false; uint64_t kindDroneCount = 0;      // latest list carried a Drone array / its classified count
     // ---- verification ----
     uint64_t matchOk = 0, matchBad = 0, matchBand = 0;
     uint64_t quatHits[kQuatOrders] = {};                           // ordering that matched (argmax |dot|, on a match)
@@ -94,7 +96,7 @@ struct State {
     uint64_t receiveAtMs = 0;
     bool haveReceiveAt = false;
     bool cfgMissile = true, cfgShip = false, cfgTank = false;
-    bool cfgSub = false, cfgAir = false, cfgOther = false;
+    bool cfgSub = false, cfgAir = false, cfgOther = false, cfgDrone = true;
 };
 
 // The feed is used as soon as K is known (the old vpos rule: the arrival K alone is enough; a moving vehicle's match
@@ -171,7 +173,7 @@ inline void reset_offset(State& a) {
 inline void on_world_reset(State& a) {
     reset_offset(a);
     a.anyEp = false; a.lastEp = 0; a.anyTc = false; a.lastTc = 0;
-    a.kindOf.clear(); a.kindsKnown = false;
+    a.kindOf.clear(); a.kindsKnown = false; a.kindDroneKnown = false; a.kindDroneCount = 0;
     memset(a.quatHits, 0, sizeof a.quatHits); a.quatOrder = 0;
     a.nowT = 0; a.dropFed = true;
 }
@@ -323,9 +325,34 @@ inline void on_game_pose(State& a, const SwGamePose& e) {
     if (a.kKnown && !verify(a, h, e.vehicle_id, e.tick, P, rot)) push_pending(a, e.vehicle_id, e.tick, P, rot, false);
 }
 
-// IPC `addon.kinds` (MapViewer, via the Bridge): {"cmd":"addon.kinds","Missile":[id,...],"Ship":[...],...}. Replaces the
-// whole list. Returns the number of ids read.
-inline int on_kinds(State& a, const char* line) {
+// The seven switches as one array, indexed by Kind.
+struct Switches { bool on[kKindCount]; };
+inline Switches switches(const State& a) {
+    Switches s{};
+    s.on[kKindOther] = a.cfgOther; s.on[kKindMissile] = a.cfgMissile; s.on[kKindShip] = a.cfgShip;
+    s.on[kKindTank] = a.cfgTank;   s.on[kKindSub] = a.cfgSub;         s.on[kKindAir] = a.cfgAir;
+    s.on[kKindDrone] = a.cfgDrone;
+    return s;
+}
+inline uint8_t kind_of(const std::unordered_map<uint32_t, uint8_t>& kinds, uint32_t V) {
+    // Vehicles in no list are Other (also before the first list: MapViewer not running / old).
+    auto it = kinds.find(V);
+    return it == kinds.end() ? (uint8_t)kKindOther : it->second;
+}
+inline bool kind_on(const State& a, uint32_t V) {
+    // No list yet: every vehicle is Other, so the switches mean what they say (only addonOther feeds then; the kinds
+    // not checked yet stay off).
+    return switches(a).on[kind_of(a.kindOf, V)];
+}
+inline bool any_kind_on(const State& a) {
+    return a.cfgMissile || a.cfgShip || a.cfgTank || a.cfgSub || a.cfgAir || a.cfgDrone || a.cfgOther;
+}
+
+// IPC `addon.kinds` (MapViewer, via the Bridge): {"cmd":"addon.kinds","Missile":[id,...],"Ship":[...],...,"Drone":[...]}.
+// Replaces the whole list. Returns the number of ids read. A vehicle that was on under the old list and is off under the
+// new one (Other for ids in neither list) loses its WebMap history at once (drop_external), not at the next batch.
+// `kindDroneKnown` is set only when the list carries a Drone array (an omitted key means an older Bridge or MapViewer).
+inline int on_kinds(State& a, const SwHostApi* host, void* hostContext, const char* line) {
     std::unordered_map<uint32_t, uint8_t> kinds;
     int n = 0;
     for (int k = kKindMissile; k < kKindCount; k++) {
@@ -336,27 +363,19 @@ inline int on_kinds(State& a, const char* line) {
             if (v >= 0 && v <= 4294967295.0) { kinds[(uint32_t)v] = (uint8_t)k; n++; }
         });
     }
+    const Switches sw = switches(a);
+    for (const auto& kv : a.kindOf)                                  // ids of the old list (Other when the new one lacks them)
+        if (sw.on[kv.second] && !sw.on[kind_of(kinds, kv.first)]) host->drop_external(hostContext, kv.first);
+    for (const auto& kv : kinds)                                     // ids new to the list were Other before
+        if (!a.kindOf.count(kv.first) && sw.on[kKindOther] && !sw.on[kv.second]) host->drop_external(hostContext, kv.first);
+    const char* drone = json::find_value(line, kKindNames[kKindDrone]);
+    a.kindDroneKnown = drone && *drone == '[';
     a.kindOf.swap(kinds);
     a.kindsKnown = true;
     a.kindUpdates++;
+    a.kindDroneCount = 0;
+    for (const auto& kv : a.kindOf) if (kv.second == kKindDrone) a.kindDroneCount++;
     return n;
-}
-inline bool kind_on(const State& a, uint32_t V) {
-    // No list yet (MapViewer not running / old, or before its first list): every vehicle is Other, so the switches mean
-    // what they say (only addonOther feeds then; the kinds not checked yet stay off).
-    uint8_t k = kKindOther;
-    auto it = a.kindOf.find(V); if (it != a.kindOf.end()) k = it->second;
-    switch (k) {
-    case kKindMissile: return a.cfgMissile;
-    case kKindShip:    return a.cfgShip;
-    case kKindTank:    return a.cfgTank;
-    case kKindSub:     return a.cfgSub;
-    case kKindAir:     return a.cfgAir;
-    default:           return a.cfgOther;
-    }
-}
-inline bool any_kind_on(const State& a) {
-    return a.cfgMissile || a.cfgShip || a.cfgTank || a.cfgSub || a.cfgAir || a.cfgOther;
 }
 
 // IPC `addon.poses`: {"cmd":"addon.poses","ep":E,"tc":N,"fl":F,"data":[[id,x,y,z,qx,qy,qz,qw],...]} ("ep", "fl" optional).
@@ -470,6 +489,7 @@ inline void write_status(const State& a, const SwHostApi* host, void* hostContex
     WM_F64("dMin", dMin); WM_F64("dMedian", median_of(ds)); WM_F64("dotMedian", median_of(dots));
     WM_I64("vehBad", vehBad); WM_U64("pending", a.pending.size());
     WM_BOOL("kindsKnown", a.kindsKnown); WM_U64("kindVehicles", a.kindOf.size()); WM_U64("kindUpdates", a.kindUpdates); WM_U64("kindSkipped", a.kindSkipped);
+    if (a.kindDroneKnown) WM_U64("kindDroneVehicles", a.kindDroneCount);   // only after a list that carried a Drone array
     WM_U64("addonSamples", c.samples); WM_U64("addonNoTmpl", c.no_template); WM_U64("addonIdle", c.idle);
     WM_U64("addonHeavy", c.heavy_not_zero); WM_U64("addonOld", c.old); WM_U64("addonDropped", c.dropped); WM_U64("addonGone", c.gone);
     WM_U64("addonStale", c.stale); WM_U64("addonHandback", c.handback); WM_U64("emptyStops", c.empty_stops);

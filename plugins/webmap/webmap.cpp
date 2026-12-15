@@ -93,7 +93,7 @@ SwResult SWPLUGIN_CALL ipc(void* p, const SwIpcRequest* req) {
         return SWPLUGIN_OK;
     }
     if (command == "addon.kinds") {
-        int n = webmap::on_kinds(c.state, line.c_str());
+        int n = webmap::on_kinds(c.state, h, h->host_context, line.c_str());
         field(h, h->host_context, req->reply, "vehicles", SWPLUGIN_VALUE_I64, n);
         return SWPLUGIN_OK;
     }
@@ -123,7 +123,11 @@ void SWPLUGIN_CALL status(void* p, SwWriteSink* sink) {
     std::snprintf(value, sizeof value, "受理 %llu 件、期限切れ %llu 件、ゲーム側へ返却 %llu 件",
         (unsigned long long)ext.samples, (unsigned long long)ext.stale, (unsigned long long)ext.handback);
     write_row(h, sink, "relay", value);
-    std::snprintf(value, sizeof value, "%u 台、種類一覧%s", (unsigned)s.kindOf.size(), s.kindsKnown ? "受信済み" : "未受信");
+    if (s.kindDroneKnown)
+        std::snprintf(value, sizeof value, "%u 台、無人機 %llu 台、種類一覧%s", (unsigned)s.kindOf.size(),
+            (unsigned long long)s.kindDroneCount, s.kindsKnown ? "受信済み" : "未受信");
+    else
+        std::snprintf(value, sizeof value, "%u 台、種類一覧%s", (unsigned)s.kindOf.size(), s.kindsKnown ? "受信済み" : "未受信");
     write_row(h, sink, "kinds", value);
     field(h, h->host_context, sink, "fakeOrdersBatches", SWPLUGIN_VALUE_U64, 0, c.fakeOrders.acceptedBatches);
     field(h, h->host_context, sink, "fakeOrdersInvalid", SWPLUGIN_VALUE_U64, 0, c.fakeOrders.invalidBatches);
@@ -134,14 +138,24 @@ void SWPLUGIN_CALL config(void* p, const SwConfigChange* change) {
     if (!p || !change || change->size < sizeof(SwConfigChange)) return;
     Context& c = *static_cast<Context*>(p); webmap::State& s = c.state;
     const bool wasAny = webmap::any_kind_on(s);
-    bool missile = false, ship = false, tank = false, sub = false, air = false, other = false;
+    const webmap::Switches before = webmap::switches(s);
+    bool missile = false, drone = false, ship = false, tank = false, sub = false, air = false, other = false;
     const SwHostApi* h = c.host;
-    if (!get_bool(h, "addonMissile", missile) || !get_bool(h, "addonShip", ship) ||
+    if (!get_bool(h, "addonMissile", missile) || !get_bool(h, "addonDrone", drone) || !get_bool(h, "addonShip", ship) ||
         !get_bool(h, "addonTank", tank) || !get_bool(h, "addonSub", sub) ||
         !get_bool(h, "addonAir", air) || !get_bool(h, "addonOther", other)) return;
-    s.cfgMissile = missile; s.cfgShip = ship; s.cfgTank = tank; s.cfgSub = sub; s.cfgAir = air; s.cfgOther = other;
+    s.cfgMissile = missile; s.cfgDrone = drone; s.cfgShip = ship; s.cfgTank = tank; s.cfgSub = sub; s.cfgAir = air; s.cfgOther = other;
     const bool nowAny = webmap::any_kind_on(s);
-    if (c.configInitialized && wasAny && !nowAny) h->drop_all_external(h->host_context);
+    if (c.configInitialized && wasAny && !nowAny) {
+        h->drop_all_external(h->host_context);
+    } else if (c.configInitialized) {
+        // A switch that went from on to off drops the tracked vehicles of that kind now (not at their next batch).
+        const webmap::Switches after = webmap::switches(s);
+        for (const auto& kv : s.veh) {
+            const uint8_t k = webmap::kind_of(s.kindOf, kv.first);
+            if (before.on[k] && !after.on[k]) h->drop_external(h->host_context, kv.first);
+        }
+    }
     c.configInitialized = true;
 }
 }
@@ -180,10 +194,11 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
         }
         const SwResult configs[] = {
             config_def(host, "addonMissile", "ミサイル", "ミサイルと判定された車両に外部の位置を使います。", 1),
+            config_def(host, "addonDrone", "無人機", "座席があり、誰も乗っていない航空機に WebMap の位置を使います。", 1),
             config_def(host, "addonShip", "船", "船に外部の位置を使います。", 0),
             config_def(host, "addonTank", "戦車", "戦車に外部の位置を使います。現在は車体の姿勢が対象です。", 0),
             config_def(host, "addonSub", "潜水艦", "潜水艦に外部の位置を使います。", 0),
-            config_def(host, "addonAir", "航空機", "航空機に外部の位置を使います。", 0),
+            config_def(host, "addonAir", "航空機", "WebMap の種類一覧で『航空機』に分類された車両に外部の位置を使います。", 0),
             config_def(host, "addonOther", "そのほか", "種類の一覧が届くまでは全車両を「そのほか」として扱います。MapViewer を使わない場合は有効にしてください。", 0)
         };
         for (SwResult r : configs) if (r != SWPLUGIN_OK) return r;
