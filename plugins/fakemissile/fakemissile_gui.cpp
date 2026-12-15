@@ -16,17 +16,17 @@ constexpr unsigned editorCount = _countof(editors);
 static_assert(stale == editorCount && settingCount == editorCount + 1);
 struct Placement { int x, y, w, h; };
 constexpr Placement positions[] = {
-    {28,9,-220,21},{28,30,-220,34},{-178,15,150,32},
+    {18,9,-330,21},{18,30,-330,34},{-290,15,270,32},
     {28,76,318,28},{28,104,318,26},{28,132,318,40},{28,174,318,22},
     {28,199,160,26},{190,199,112,26},{310,199,36,26},
     {28,228,318,22},{28,253,160,26},{190,253,112,26},{310,253,36,26},{28,281,318,38},
     {28,322,318,26},{28,350,318,39},
     {28,392,126,30},{162,392,184,30},{28,425,318,20},{28,446,318,34},
-    {390,76,-418,28},{390,108,192,23},{590,108,-618,23},
+    {390,76,-418,28},{390,108,130,23},{528,108,-548,23},
     {390,135,86,25},{482,135,86,25},{574,135,86,25},
-    {390,181,192,23},{590,181,-618,23},
+    {390,181,130,23},{528,181,-548,23},
     {390,208,86,25},{482,208,86,25},{574,208,86,25},{390,237,-418,40},{390,279,-418,22},
-    {390,308,192,23},{590,308,-618,23},
+    {390,308,130,23},{528,308,-548,23},
     {390,335,86,25},{482,335,86,25},{574,335,86,25},{666,335,86,25},
     {390,364,-418,42},{390,421,-418,72}
 };
@@ -344,7 +344,6 @@ struct View {
                 cls = L"BUTTON"; style |= WS_TABSTOP;
                 style |= check_box(i) ? BS_AUTOCHECKBOX : pill(i) ? BS_OWNERDRAW : BS_PUSHBUTTON;
             } else {
-                if (i == providerHelp || i == ordersHelp || i == applyHelp) style |= SS_RIGHT;
                 style |= SS_NOPREFIX;
                 if (!wrapping(i)) style |= SS_CENTERIMAGE;
                 if (i == trailLabel) style |= SS_NOTIFY;
@@ -455,7 +454,7 @@ struct View {
         }
         SelectObject(dc, original); ReleaseDC(window, dc);
         leftExtra = left; rightExtra = right;
-        contentHeight = scale(500 + headExtra + (std::max)(left, right));
+        contentHeight = scale(520 + headExtra + (std::max)(left, right));
         scrollY = (std::clamp)(scrollY, 0, (std::max)(0, contentHeight - height));
         for (unsigned i = 0; i < itemCount; ++i) controls[i].rect = bounds(placed[i], w);
     }
@@ -530,8 +529,8 @@ struct View {
         HBRUSH border = CreateSolidBrush(RGB(222,226,230));
         FillRect(dc, &client, surface);
         int w = MulDiv(client.right, 96, layout.dpi ? layout.dpi : 96);
-        const Placement frames[] = {{12,8,w-24,56+headExtra}, {12,66+headExtra,350,430+leftExtra},
-            {374,66+headExtra,w-386,430+rightExtra}};
+        const Placement frames[] = {{12,8,w-24,56+headExtra}, {12,66+headExtra,350,450+leftExtra},
+            {374,66+headExtra,w-386,450+rightExtra}};
         for (const auto& frame : frames) {
             const RECT rect = bounds(frame, w);
             FillRect(dc, &rect, white);
