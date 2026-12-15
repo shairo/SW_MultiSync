@@ -386,7 +386,10 @@ int run_webmap_tests(SOCKET s) {
                 json::find_value(f, "label_en") || json::find_value(f, "help_en") || json::find_value(f, "labelJa")) japaneseOnly = false;
         }
     });
-    check(pluginFields == 6 && japaneseOnly, "WebMap registers six Japanese-only settings");
+    check(pluginFields == 7 && japaneseOnly, "WebMap registers seven Japanese-only settings");
+    // No webmap.ini and a legacy swhook.ini without the key: the 無人機 switch is on by default.
+    check(get_config_value(r, "webmap.addonDrone", 1) && has_plugin_field(r, "webmap", "webmap.addonDrone"),
+          "無人機 (addonDrone) defaults to 1 when the INI has no such key");
     r = call(s, "{\"cmd\":\"addon.poses\",\"tc\":1,\"data\":[]}");
     check(ok(r) && number(r.c_str(), "records") == 0 && number(r.c_str(), "fed") == 0,
           "addon.poses command and response remain compatible");
@@ -417,6 +420,24 @@ int run_webmap_tests(SOCKET s) {
 }
 }
 
+// webmap_drone_zero: an explicit `addonDrone = 0` in plugins\webmap.ini is read as 0, saved as 1 by config.set, and
+// the defaults button puts 無人機 and ミサイル back on.
+int run_webmap_drone_zero(SOCKET s, const std::string& webmapIni) {
+    int before = failures;
+    std::string r = call(s, "{\"cmd\":\"config.get\"}");
+    check(ok(r) && get_config_value(r, "webmap.addonDrone", 0) && get_config_value(r, "webmap.addonMissile", 1),
+          "an explicit addonDrone = 0 in webmap.ini is read as 0");
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"webmap.addonDrone\",\"value\":1}");
+    check(ok(r) && read_bytes(webmapIni).find("addonDrone") != std::string::npos &&
+          get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "webmap.addonDrone", 1),
+          "config.set addonDrone = 1 is applied and saved");
+    r = call(s, "{\"cmd\":\"config.set\",\"plugin\":\"webmap\",\"defaults\":true}");
+    r = call(s, "{\"cmd\":\"config.get\"}");
+    check(ok(r) && get_config_value(r, "webmap.addonDrone", 1) && get_config_value(r, "webmap.addonMissile", 1),
+          "the defaults button turns 無人機 and ミサイル back on");
+    return failures - before;
+}
+
 int main(int argc, char** argv) {
     if (argc != 5) {
         std::puts("usage: test_plugin_dllload <swhook.dll> <port> <case> <swhook.ini>"); return 2;
@@ -433,6 +454,9 @@ int main(int argc, char** argv) {
                           "parkDepthM = 437.5\r\nstandbyDepthM = 777\r\ntrailM = 12.5\r\nstaleTicks = 200\r\n"),
               "write FakeMissile compatibility INI before loading the host");
     }
+    const std::string webmapIni = root + "\\plugins\\webmap.ini";
+    if (mode == "webmap_drone_zero")
+        check(write_bytes(webmapIni, "addonDrone = 0\r\n"), "write WebMap INI with an explicit addonDrone = 0 before loading the host");
     HMODULE hook = nullptr; SOCKET s = INVALID_SOCKET;
     if (!start_host(hookPath.c_str(), port, hook, s)) { WSACleanup(); return 2; }
     check(ok(call(s, "{\"cmd\":\"ping\"}")), "IPC ping responds");
@@ -507,6 +531,8 @@ int main(int argc, char** argv) {
         bool lh = low && dependency_state(*low, "provider", lr, le);
         check(low && low->state == "active" && lh && !lr && le == "dependency_version",
               "an optional provider below the minimum version stays unresolved even if it initialized first");
+    } else if (mode == "webmap_drone_zero") {
+        run_webmap_drone_zero(s, webmapIni);
     } else if (mode == "legacy") {
         run_webmap_tests(s);
     } else if (mode == "fake_missing") {

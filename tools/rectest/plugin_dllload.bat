@@ -98,6 +98,7 @@ call :case_disabled || set /a FAIL+=1
 call :case_empty || set /a FAIL+=1
 call :case_reload || set /a FAIL+=1
 call :case_legacy || set /a FAIL+=1
+call :case_webmap_drone_zero || set /a FAIL+=1
 call :case_config || set /a FAIL+=1
 call :case_fake_missing || set /a FAIL+=1
 call :case_fake_legacy || set /a FAIL+=1
@@ -109,9 +110,9 @@ set RESULT_COUNT=0
 for /f "usebackq delims=" %%L in (`findstr /s /c:"RESULT:" "%OUT%\results\*.txt"`) do set /a RESULT_COUNT+=1
 set OK_COUNT=0
 for /f "usebackq delims=" %%L in (`findstr /s /c:"RESULT: ok" "%OUT%\results\*.txt"`) do set /a OK_COUNT+=1
-if not "%RESULT_COUNT%"=="21" (echo RESULT line count mismatch: %RESULT_COUNT% of 21 & set /a FAIL+=1)
+if not "%RESULT_COUNT%"=="22" (echo RESULT line count mismatch: %RESULT_COUNT% of 22 & set /a FAIL+=1)
 if not "%OK_COUNT%"=="%RESULT_COUNT%" (echo RESULT ok count mismatch: %OK_COUNT% of %RESULT_COUNT% & set /a FAIL+=1)
-echo RESULT lines: %RESULT_COUNT% / 21; ok: %OK_COUNT%
+echo RESULT lines: %RESULT_COUNT% / 22; ok: %OK_COUNT%
 echo === plugin_dllload: %FAIL% case(s) failed ===
 exit /b %FAIL%
 
@@ -252,6 +253,12 @@ copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
 >>"%D%\swhook.ini" echo [mod.webmap]
 >>"%D%\swhook.ini" echo addonTank=1
 call :run legacy 28414
+exit /b %ERRORLEVEL%
+
+:case_webmap_drone_zero
+call :begin webmap_drone_zero 28422 1
+copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
+call :run webmap_drone_zero 28422
 exit /b %ERRORLEVEL%
 
 :case_config

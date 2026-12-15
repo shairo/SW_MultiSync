@@ -1,5 +1,17 @@
+// test_webmap_gui: WebMap screen state logic (no window) and the real Win32 screen (fit, overlap, Tab order, the
+// Drone toggle and revert) at 100, 125, 150 and 200 %. webmap_gui.cpp is compiled in with this file (plugin_gui_tests.bat).
+#define NOMINMAX
+#include <windows.h>
+#include <commctrl.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "../../src/pluginapi/swplugin_gui.h"
 #include "../../plugins/webmap/webmap_gui_logic.h"
 #include <iostream>
+
+namespace webmap_gui { SwResult init(SwPluginGuiApi* out); }
 
 namespace {
 int checks = 0, failures = 0;
@@ -20,8 +32,10 @@ std::string data(unsigned receiveAge = 0, unsigned sentAge = 0, unsigned matched
     return text;
 }
 std::string status(const std::string& d) { return "{\"data\":{" + d + "}}"; }
+// The seven switches. Missile and Drone follow `enabled`; the others stay off.
 std::string config(bool enabled = true) {
-    return std::string("{\"config\":{\"webmap.addonMissile\":") + (enabled ? "1" : "0") +
+    const char* on = enabled ? "1" : "0";
+    return std::string("{\"config\":{\"webmap.addonMissile\":") + on + ",\"webmap.addonDrone\":" + on +
         ",\"webmap.addonShip\":0,\"webmap.addonTank\":0,\"webmap.addonSub\":0,"
         "\"webmap.addonAir\":0,\"webmap.addonOther\":0},\"fields\":[]}";
 }
@@ -97,11 +111,36 @@ void test_missing() {
         has_choice(m.stages[2], "取得不全") && has_choice(m.stages[3], "取得不全"),
         "全状態札に取得不全の表示候補がある");
 }
+void test_kinds() {
+    // Seven switches in screen order; the Drone switch is read like the others.
+    check(webmap_gui::kGuiKindCount == 7 && std::string(webmap_gui::kKindKeys[1]) == "addonDrone" &&
+        std::string(webmap_gui::kKindLabels[1]) == "無人機" && std::string(webmap_gui::kKindKeys[0]) == "addonMissile" &&
+        std::string(webmap_gui::kKindKeys[6]) == "addonOther", "seven kinds: Missile, Drone, Ship, Tank, Sub, Air, Other");
+    check(!webmap_gui::kKindDeprecated[0] && !webmap_gui::kKindDeprecated[1] &&
+        webmap_gui::kKindDeprecated[2] && webmap_gui::kKindDeprecated[5] && webmap_gui::kKindDeprecated[6],
+        "非推奨の札はミサイルと無人機以外");
+    auto m = webmap_gui::evaluate(status(data(0, 100)), config(), 3);
+    check(m.valid && m.kinds[0] && m.kinds[1] && !m.kinds[2], "Missile and Drone ON by default");
+    std::string missingDrone = config();
+    missingDrone.erase(missingDrone.find("\"webmap.addonDrone\":1,"), 22);
+    check(!webmap_gui::evaluate(status(data(0, 100)), missingDrone, 3).configValid, "config without addonDrone is invalid");
+    m = webmap_gui::evaluate(status(data(0, 100) + ",\"kindDroneVehicles\":12"), config(), 3);
+    check(m.droneKnown && m.droneVehicles == "12", "kindDroneVehicles present: known count");
+    m = webmap_gui::evaluate(status(data(0, 100) + ",\"kindDroneVehicles\":0"), config(), 3);
+    check(m.droneKnown && m.droneVehicles == "0", "an empty Drone array is 0, not unknown");
+    m = webmap_gui::evaluate(status(data(0, 100)), config(), 3);
+    check(!m.droneKnown && m.droneVehicles.empty() && m.valid, "kindDroneVehicles omitted: unknown, and the screen stays valid");
+    check(webmap_gui::set_request(1, true) == "{\"cmd\":\"config.set\",\"key\":\"webmap.addonDrone\",\"value\":1}",
+        "無人機のチェックは addonDrone を一度だけ送る");
+    check(webmap_gui::set_request(6, false) == "{\"cmd\":\"config.set\",\"key\":\"webmap.addonOther\",\"value\":0}",
+        "そのほかは index 6");
+    check(webmap_gui::set_request(7, false).empty(), "index 7 is refused");
+}
 void test_mutations() {
     check(webmap_gui::set_request(0, true) == "{\"cmd\":\"config.set\",\"key\":\"webmap.addonMissile\",\"value\":1}",
         "チェック変更は対象キーを一度だけ送る");
-    check(webmap_gui::set_request(5, false) == "{\"cmd\":\"config.set\",\"key\":\"webmap.addonOther\",\"value\":0}",
-        "その他の種類も対象キーだけ送る");
+    check(webmap_gui::set_request(5, false) == "{\"cmd\":\"config.set\",\"key\":\"webmap.addonAir\",\"value\":0}",
+        "航空機は index 5");
     check(webmap_gui::defaults_request() == "{\"cmd\":\"config.set\",\"plugin\":\"webmap\",\"defaults\":true}",
         "既定に戻す要求は一件");
     auto f = webmap_gui::mutation_feedback("{\"ok\":true,\"config\":{}}", false);
@@ -111,10 +150,240 @@ void test_mutations() {
     f = webmap_gui::mutation_feedback("", true);
     check(f.unknown && f.tone == webmap_gui::tone_yellow && f.label == "変更結果不明", "通信異常の結果不明札");
 }
+
+// ---- the real screen -------------------------------------------------------------------------------------
+struct GuiMock {
+    enum Response { accept, reject, transport } response = accept;
+    unsigned calls = 0, refreshes = 0;
+    std::string last;
+    static SwResult SWPLUGIN_CALL ipc(void* ctx, const SwText* request, char* output, uint32_t capacity, uint32_t* length) {
+        auto& m = *static_cast<GuiMock*>(ctx);
+        ++m.calls; m.last.assign(request->data, request->bytes); *length = 0;
+        if (m.response == transport) return SWPLUGIN_GUI_E_TRANSPORT;
+        const std::string result = m.response == reject ? R"({"ok":false,"error":"out_of_range"})" : R"({"ok":true,"config":{}})";
+        if (result.size() > capacity) return SWPLUGIN_GUI_E_TRANSPORT;
+        memcpy(output, result.data(), result.size()); *length = (uint32_t)result.size();
+        return SWPLUGIN_OK;
+    }
+    static SwResult SWPLUGIN_CALL refresh(void* ctx) { ++static_cast<GuiMock*>(ctx)->refreshes; return SWPLUGIN_OK; }
+};
+std::wstring text_of(HWND h) {
+    std::wstring value((size_t)GetWindowTextLengthW(h) + 1, L'\0');
+    value.resize((size_t)GetWindowTextW(h, value.data(), (int)value.size()));
+    return value;
+}
+// The ids are the ones webmap_gui.cpp creates. Multi-line text is measured with word wrap.
+bool multiline_id(int id) { return id == 4 || id == 5 || id == 42 || id == 4500; }
+bool owner_drawn_id(int id) { return id == 3 || (id >= 4400 && id < 4414); }
+bool checkbox_id(int id) { return id >= 4100 && id < 4107; }
+constexpr int kLogicalHeight = 525;     // the plug-in area at 100 % (the cards end at 542, see webmap_gui.cpp)
+
+struct Gui {
+    SwPluginGuiApi api{};
+    SwPluginGuiView view{};
+    HWND parent = nullptr;
+    HFONT font = nullptr, heading = nullptr;
+    int dpi = 96;
+    GuiMock mock;
+    bool load() {
+        api.size = sizeof api;
+        const bool ok = webmap_gui::init(&api) == SWPLUGIN_OK && api.create && api.layout && api.update && api.set_connected;
+        check(ok, "webmap GUI init");
+        return ok;
+    }
+    int scale(int n) const { return MulDiv(n, dpi, 96); }
+    bool create(int testDpi) {
+        dpi = testDpi;
+        NONCLIENTMETRICSW metrics{sizeof metrics};
+        if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof metrics, &metrics, 0)) return false;
+        metrics.lfMessageFont.lfHeight = -scale(13);
+        font = CreateFontIndirectW(&metrics.lfMessageFont);
+        metrics.lfMessageFont.lfHeight = -scale(16); metrics.lfMessageFont.lfWeight = FW_BOLD;
+        heading = CreateFontIndirectW(&metrics.lfMessageFont);
+        parent = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+            -20000, -20000, scale(840), scale(kLogicalHeight), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!parent || !font || !heading) return false;
+        SwPluginGuiHost host{sizeof host, SWPLUGIN_GUI_ABI_MAJOR, SWPLUGIN_GUI_ABI_MINOR, 0, &mock, GuiMock::ipc, GuiMock::refresh};
+        SwPluginGuiCreate create{};
+        create.size = sizeof create; create.parent = parent; create.module = GetModuleHandleW(nullptr); create.host = &host;
+        create.layout = {sizeof(SwPluginGuiLayout), (uint32_t)dpi, scale(840), scale(kLogicalHeight), font, heading};
+        view.size = sizeof view;
+        if (api.create(&create, &view) != SWPLUGIN_OK || !view.child) return false;
+        api.layout(view.view_context, &create.layout);
+        api.set_connected(view.view_context, 1);
+        api.set_visible(view.view_context, 1);
+        return true;
+    }
+    void update(const std::string& statusJson, const std::string& configJson = config()) {
+        SwText s{sizeof(SwText), (uint32_t)statusJson.size(), statusJson.c_str()};
+        SwText c{sizeof(SwText), (uint32_t)configJson.size(), configJson.c_str()};
+        SwPluginGuiSnapshot snapshot{sizeof snapshot, SWPLUGIN_GUI_SNAPSHOT_HOOKED | SWPLUGIN_GUI_SNAPSHOT_RELAY, s, c};
+        api.update(view.view_context, &snapshot);
+    }
+    void close() {
+        if (view.child) { api.destroy(view.view_context); view = {}; }
+        if (parent) DestroyWindow(parent);
+        if (font) DeleteObject(font);
+        if (heading) DeleteObject(heading);
+        parent = nullptr; font = heading = nullptr;
+    }
+    ~Gui() { close(); }
+    // The first control with this id (id 8 is shared by the two section titles, see webmap_gui.cpp).
+    HWND item(int id) const { return GetDlgItem(view.child, id); }
+    std::vector<HWND> all() const {
+        std::vector<HWND> out;
+        EnumChildWindows(view.child, [](HWND h, LPARAM p) -> BOOL {
+            reinterpret_cast<std::vector<HWND>*>(p)->push_back(h); return TRUE;
+        }, reinterpret_cast<LPARAM>(&out));
+        return out;
+    }
+    RECT rect(HWND h) const {
+        RECT r{}; GetWindowRect(h, &r); MapWindowPoints(HWND_DESKTOP, view.child, reinterpret_cast<POINT*>(&r), 2); return r;
+    }
+    // Does the text of control `h` fit its rectangle in the font the control really uses?
+    bool fits(HWND h, RECT r) const {
+        const std::wstring text = text_of(h);
+        if (text.empty()) return true;
+        const int id = GetDlgCtrlID(h);
+        const auto f = (HFONT)SendMessageW(h, WM_GETFONT, 0, 0);
+        if (owner_drawn_id(id)) InflateRect(&r, -scale(3), -scale(1));   // draw_button() insets the text
+        else if (checkbox_id(id)) r.left += scale(20);                   // the check box itself
+        HDC dc = GetDC(h); HGDIOBJ old = SelectObject(dc, f);
+        const int w = r.right - r.left, hh = r.bottom - r.top;
+        RECT need{0, 0, w, 0};
+        DrawTextW(dc, text.c_str(), -1, &need, DT_CALCRECT | DT_NOPREFIX | (multiline_id(id) ? DT_WORDBREAK : DT_SINGLELINE));
+        SelectObject(dc, old); ReleaseDC(h, dc);
+        const bool ok = w > 0 && hh > 0 && need.right <= w && need.bottom <= hh;
+        if (!ok) std::printf("  DPI %d control %d: allocated %d x %d, measured %ld x %ld [%ls]\n",
+            dpi, id, w, hh, need.right, need.bottom, text.c_str());
+        return ok;
+    }
+};
+
+void tooltip_tests(const Gui& gui) {
+    // The screen's own tooltip is the one that knows the Drone check (other tooltip windows on this thread do not).
+    wchar_t buffer[1024]{};
+    TOOLINFOW ti{};
+    ti.cbSize = TTTOOLINFOW_V2_SIZE; ti.hwnd = gui.view.child; ti.uId = reinterpret_cast<UINT_PTR>(gui.item(4101));
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS; ti.lpszText = buffer;
+    struct Find { TOOLINFOW* info; HWND tooltip = nullptr; } find{&ti};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM arg) -> BOOL {
+        auto& f = *reinterpret_cast<Find*>(arg);
+        wchar_t cls[64]{};
+        GetClassNameW(hwnd, cls, _countof(cls));
+        if (std::wcscmp(cls, TOOLTIPS_CLASSW) != 0) return TRUE;
+        if (SendMessageW(hwnd, TTM_GETTOOLINFOW, 0, (LPARAM)f.info) == 0) return TRUE;
+        f.tooltip = hwnd;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&find));
+    check(find.tooltip != nullptr, "tooltip window knows the Drone check");
+    if (!find.tooltip) return;
+    check(SendMessageW(find.tooltip, TTM_GETMAXTIPWIDTH, 0, 0) == gui.scale(420), "tooltip wrap width follows the DPI (420 logical px)");
+    check(std::wstring(buffer) == L"座席があり、誰も乗っていない航空機に WebMap の位置を使います。", "無人機のチェックにツールチップ");
+}
+
+void drone_label_tests(Gui& gui) {
+    gui.update(status(data(0, 100) + ",\"kindDroneVehicles\":3"));
+    check(text_of(gui.item(43)) == L"無人機の一覧　3 台", "無人機の一覧 N 台");
+    gui.update(status(data(0, 100)));
+    check(text_of(gui.item(43)) == L"無人機の一覧　未取得", "無人機の一覧 未取得 (kindDroneVehicles omitted)");
+    gui.update(status(data(0, 100) + ",\"kindDroneVehicles\":0"));
+    check(text_of(gui.item(43)) == L"無人機の一覧　0 台", "無人機の一覧 0 台 (empty Drone array)");
+}
+
+void screen_tests(Gui& gui) {
+    const int dpi = gui.dpi;
+    const std::vector<std::string> samples = {
+        status(data(0, 100) + ",\"kindDroneVehicles\":12345"),
+        status("\"batches\":0,\"samples\":0,\"sentEntries\":0,\"vehMatched\":0,\"vehBadRecent\":0,\"matchOk\":0,\"matchBad\":0,"
+               "\"matchBand\":0,\"kindVehicles\":0,\"offsetKnown\":false,\"trusted\":false,\"kindsKnown\":false,\"kindDroneVehicles\":0"),
+    };
+    bool allFit = true, allInside = true;
+    for (const std::string& s : samples) {
+        gui.update(s);
+        for (HWND h : gui.all()) {
+            const RECT r = gui.rect(h);
+            if (!gui.fits(h, r)) allFit = false;
+            // The cards: x from 12 to 828 logical px, bottom at most 542 (the cards' bottom edge, webmap_gui.cpp).
+            if (r.left < gui.scale(12) || r.right > gui.scale(828) || r.bottom > gui.scale(542)) {
+                allInside = false;
+                std::printf("  outside: control %d rect %ld %ld %ld %ld (device px)\n", GetDlgCtrlID(h), r.left, r.top, r.right, r.bottom);
+            }
+        }
+    }
+    check(allFit, "every control's text fits its rectangle (100-200 % real font)");
+    check(allInside, "every control lies inside the cards (bottom at most 542 logical px)");
+    {   // No two controls overlap (touching edges are fine).
+        const auto hs = gui.all();
+        bool overlap = false;
+        for (size_t i = 0; i < hs.size(); ++i)
+            for (size_t j = 0; j < i; ++j) {
+                RECT a = gui.rect(hs[i]), b = gui.rect(hs[j]), out{};
+                if (IntersectRect(&out, &a, &b)) { overlap = true; std::printf("  overlap: %d and %d\n", GetDlgCtrlID(hs[i]), GetDlgCtrlID(hs[j])); }
+            }
+        check(!overlap, "no two controls overlap");
+    }
+    {   // Tab moves through the seven checkboxes in screen order: ミサイル, 無人機, 船, 戦車, 潜水艦, 航空機, そのほか.
+        std::vector<int> order{4100};
+        const HWND start = gui.item(4100);
+        HWND h = start;
+        for (int guard = 0; guard < 64; ++guard) {
+            h = GetNextDlgTabItem(gui.view.child, h, FALSE);
+            if (!h || h == start) break;
+            const int id = GetDlgCtrlID(h);
+            if (id >= 4100 && id < 4107) order.push_back(id);
+        }
+        bool inOrder = order.size() == 7;
+        for (size_t i = 0; inOrder && i < order.size(); ++i) inOrder = order[i] == 4100 + (int)i;
+        check(inOrder, "Tab moves through the checkboxes in screen order");
+    }
+    check(gui.item(4200) == nullptr && gui.item(4201) == nullptr && gui.item(4202) && gui.item(4204) && gui.item(4206),
+        "非推奨 badges only under 船・戦車・潜水艦・航空機・そのほか");
+    tooltip_tests(gui);
+    drone_label_tests(gui);
+    {   // The content is 546 logical px and the view shows its client height: the scroll range matches.
+        SCROLLINFO range{sizeof range, SIF_ALL};
+        GetScrollInfo(gui.view.child, SB_VERT, &range);
+        RECT client{}; GetClientRect(gui.view.child, &client);
+        check(range.nMax == gui.scale(546) && (int)range.nPage == client.bottom, "scroll range is the 546 px content");
+    }
+    std::printf("DPI %d: screen checked\n", dpi);
+}
+
+void toggle_tests(Gui& gui) {
+    gui.update(status(data(0, 100)), config());
+    HWND drone = gui.item(4101);
+    check(SendMessageW(drone, BM_GETCHECK, 0, 0) == BST_CHECKED, "the 無人機 check reads ON from the config");
+    SendMessageW(drone, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(gui.view.child, WM_COMMAND, MAKEWPARAM(4101, BN_CLICKED), (LPARAM)drone);
+    check(gui.mock.last == webmap_gui::set_request(1, false) && gui.mock.calls == 1,
+        "clicking 無人機 sends addonDrone once");
+    // The last confirmed value is OFF (the accepted click above). Turning ON is rejected: the check goes back to OFF.
+    gui.mock.response = GuiMock::reject;
+    SendMessageW(drone, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(gui.view.child, WM_COMMAND, MAKEWPARAM(4101, BN_CLICKED), (LPARAM)drone);
+    check(gui.mock.last == webmap_gui::set_request(1, true) && SendMessageW(drone, BM_GETCHECK, 0, 0) == BST_UNCHECKED,
+        "a rejected 無人機 change reverts to the last confirmed value");
+    gui.mock.response = GuiMock::accept;
+}
+
+void layout_all() {
+    for (int dpi : {96, 120, 144, 192}) {
+        Gui gui;
+        if (!gui.load() || !gui.create(dpi)) { check(false, "create the actual Win32 screen"); continue; }
+        screen_tests(gui);
+    }
+    Gui gui;
+    if (gui.load() && gui.create(96)) toggle_tests(gui);
+    else check(false, "create the screen for the toggle test");
+}
 }
 
 int main() {
-    test_states(); test_dispatch(); test_offset_text(); test_missing(); test_mutations();
+    INITCOMMONCONTROLSEX common{ sizeof common, ICC_WIN95_CLASSES };   // the tooltip window class
+    InitCommonControlsEx(&common);
+    test_states(); test_dispatch(); test_offset_text(); test_missing(); test_kinds(); test_mutations();
+    layout_all();
     if (failures) std::cout << "RESULT: FAIL (" << failures << "/" << checks << ")\n";
     else std::cout << "RESULT: ok (" << checks << " checks)\n";
     return failures ? 1 : 0;

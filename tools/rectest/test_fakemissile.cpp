@@ -65,7 +65,7 @@ bool load_module(pluginhost::Host& host, Module& module, const char* path,
         dep.minimum = { input.minimum_version.major, input.minimum_version.minor, input.minimum_version.patch };
         dep.optional = (input.flags & SWPLUGIN_DEP_OPTIONAL) != 0;
         if (dep.id == "webmap" && metadata.id == "fakemissile") {
-            dep.resolved = true; dep.actualVersion = "1.1.0";
+            dep.resolved = true; dep.actualVersion = "1.2.0";
         }
         metadata.dependencies.push_back(std::move(dep));
     }
@@ -149,8 +149,8 @@ int main(int argc, char** argv) {
     pluginhost::Metadata webmap, fake;
     const bool webmapLoaded = load_module(host, webmapModule, argv[1], webmapIni, webmap);
     check(webmapLoaded &&
-          webmap.id == "webmap" && webmap.versionText == "1.1.0" && webmap.requiredMinor == 0,
-          "WebMap 1.1.0 loads with server ABI 1.0 and publishes fake_orders");
+          webmap.id == "webmap" && webmap.versionText == "1.2.0" && webmap.requiredMinor == 0,
+          "WebMap 1.2.0 loads with server ABI 1.0 and publishes fake_orders");
     const bool fakeLoaded = load_module(host, fakeModule, argv[2], fakeIni, fake);
     check(fakeLoaded &&
           fake.id == "fakemissile" && fake.versionText == "1.1.0" && fake.requiredMinor == 1 &&
@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
     check(relay.appearances.rules.size() == 1 && rule(relay, 1500) && !rule(relay, 1501),
           "same-ep delayed tc cannot replace accepted FakeMissile orders");
 
-    const char* wmKinds[] = { "addonMissile", "addonShip", "addonTank", "addonSub", "addonAir", "addonOther" };
+    const char* wmKinds[] = { "addonMissile", "addonDrone", "addonShip", "addonTank", "addonSub", "addonAir", "addonOther" };
     bool allOff = true;
     for (const char* key : wmKinds) allOff = allOff && host.set_config(std::string("webmap.") + key, 0) == SWPLUGIN_OK;
     check(allOff && batch(host, 202, 51, ",\"fk\":[1502]", 2) && rule(relay, 1502),

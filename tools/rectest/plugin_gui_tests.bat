@@ -27,8 +27,10 @@ if errorlevel 1 exit /b 1
 "%OUT%\gui_abi_cpp.exe"
 if errorlevel 1 exit /b 1
 
-echo === WebMap GUI state logic ===
-cl %CL_OPT% /Fo:"%OUT%\obj\test_webmap_gui.obj" /Fe:"%OUT%\test_webmap_gui.exe" "%ROOT%\tools\rectest\test_webmap_gui.cpp"
+echo === WebMap GUI state logic and screen ===
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\webmap_gui_screen.obj" "%ROOT%\plugins\webmap\webmap_gui.cpp"
+if errorlevel 1 exit /b 1
+cl %CL_OPT% /Fo:"%OUT%\obj\test_webmap_gui.obj" /Fe:"%OUT%\test_webmap_gui.exe" "%ROOT%\tools\rectest\test_webmap_gui.cpp" "%OUT%\obj\webmap_gui_screen.obj" /link user32.lib gdi32.lib comctl32.lib
 if errorlevel 1 exit /b 1
 "%OUT%\test_webmap_gui.exe"
 if errorlevel 1 exit /b 1

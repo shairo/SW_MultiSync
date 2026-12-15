@@ -168,7 +168,7 @@ bool load_fake_missile(pluginhost::Host& host, const char* path, DynamicPlugin& 
         pluginhost::Dependency dep; dep.id = plugin_text(input.id);
         dep.minimum = { input.minimum_version.major, input.minimum_version.minor, input.minimum_version.patch };
         dep.optional = (input.flags & SWPLUGIN_DEP_OPTIONAL) != 0;
-        if (dep.id == "webmap") { dep.resolved = true; dep.actualVersion = "1.1.0"; }
+        if (dep.id == "webmap") { dep.resolved = true; dep.actualVersion = "1.2.0"; }
         meta.dependencies.push_back(std::move(dep));
     }
     return host.load(meta, init, L"build\\r1\\plugin_test_config_missing\\fakemissile.ini") == SWPLUGIN_OK;
@@ -181,7 +181,10 @@ int main(int argc, char** argv) {
     uint32_t stopAt = 0; bool stopSeen = false; uint32_t stopTick = 0; uint64_t afterStop = 0; bool badquat = false; uint64_t emptyActive = 0;
     uint32_t K = 12345; bool fl1 = false, corrupt = false; uint32_t offAt = 0; bool other0 = false; bool offSeen = false; uint32_t offTick = 0; uint64_t afterOff = 0;
     const char* fakeMissilePath = nullptr;
+    uint32_t kindSwitchAt = 0, kindBackAt = 0; bool backSeen = false; uint32_t backTick = 0; uint64_t addonAfterBack = 0;
     for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--kind-switch") && i + 1 < argc) { kindSwitchAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }   // Drone -> AirCraft (addonAir = 0)
+        else if (!strcmp(argv[i], "--kind-back") && i + 1 < argc) { kindBackAt = (uint32_t)strtoul(argv[++i], nullptr, 10); }  // AirCraft -> Drone again
         if (!strcmp(argv[i], "--fl1")) fl1 = true;
         else if (!strcmp(argv[i], "--corrupt")) corrupt = true;
         else if (!strcmp(argv[i], "--K") && i + 1 < argc) { K = (uint32_t)strtoul(argv[++i], nullptr, 10); }
@@ -295,13 +298,20 @@ int main(int argc, char** argv) {
         return s;
     };
 
+    // addon.kinds line that puts every vehicle of the near peer into one kind list (for --kind-switch / --kind-back)
+    auto kinds_line = [&](const char* kind) {
+        std::string ids;
+        for (auto& kv : nat) { if (!ids.empty()) ids += ","; ids += std::to_string(kv.first); }
+        return std::string("{\"cmd\":\"addon.kinds\",\"") + kind + "\":[" + ids + "]}";
+    };
+
     // ---- shared host + WebMap plugin ----
     relay18::Params p = base_params();
     DynamicPlugin fakeModule;
     relay18::State r;
     pluginhost::Host host(r);
-    pluginhost::Metadata meta; meta.id = "webmap"; meta.name = "WebMap"; meta.versionText = "1.1.0";
-    meta.version = { 1, 1, 0 }; meta.file = "webmap.dll"; meta.requiredMajor = SWPLUGIN_ABI_MAJOR;
+    pluginhost::Metadata meta; meta.id = "webmap"; meta.name = "WebMap"; meta.versionText = "1.2.0";
+    meta.version = { 1, 2, 0 }; meta.file = "webmap.dll"; meta.requiredMajor = SWPLUGIN_ABI_MAJOR;
     meta.requiredMinor = 0; meta.requiredCapabilities = SWPLUGIN_CAP_EXTERNAL;
     if (host.load(meta, swplugin_init, L"build\\r1\\plugin_test_config_missing\\webmap.ini") != SWPLUGIN_OK) {
         printf("could not initialize the WebMap plugin\n"); return 2;
@@ -316,6 +326,9 @@ int main(int argc, char** argv) {
     } else if (!other0 && host.set_config("webmap.addonOther", 1) != SWPLUGIN_OK) {
         printf("could not set test default\n"); return 2;
     }
+    if (kindSwitchAt && !boolean(host.ipc(kinds_line("Drone").c_str()), "ok")) {
+        printf("could not send the Drone list\n"); return 2;
+    }
     uint64_t batchesOut = 0, recordsOut = 0, fedOut = 0, badOut = 0;
     bool knownSeen = false, trustSeen = false; uint32_t knownAt = 0, trustAt = 0; std::string knownSrc;
     bool refuseSeen = false; uint32_t refuseAt = 0; uint64_t afterRefuse = 0, beforeRefuse = 0;   // --corrupt
@@ -324,6 +337,12 @@ int main(int argc, char** argv) {
         std::string line = build_line(b);
         if (offAt && b.arrival >= offAt && !offSeen) {
             offSeen = set_all_kinds(host, false); offTick = b.arrival;
+        }
+        if (kindSwitchAt && b.arrival >= kindSwitchAt && !offSeen) {   // the vehicles leave the on-kind (reuses the --off-at checks)
+            offSeen = boolean(host.ipc(kinds_line("AirCraft").c_str()), "ok"); offTick = b.arrival;
+        }
+        if (kindBackAt && b.arrival >= kindBackAt && !backSeen) {
+            backSeen = boolean(host.ipc(kinds_line("Drone").c_str()), "ok"); backTick = b.arrival;
         }
         host.set_world_tick(b.arrival);
         std::string reply = host.ipc(line.c_str());
@@ -483,6 +502,7 @@ int main(int argc, char** argv) {
                 if (offSeen && (int32_t)(tick - offTick) > 0 && sit != r.srcs.end() && sit->second.extTick != 0) afterOff++;
                 if (stopSeen && (int32_t)(tick - stopTick) > relay18::kExtStaleTicks + 10 && sit != r.srcs.end() && sit->second.extTick != 0) afterStop++;
                 bool fed = sit != r.srcs.end() && sit->second.ext_fed(tick);
+                if (backSeen && (int32_t)(tick - backTick) > 0 && fed && i < (size_t)wm.entries) addonAfterBack++;
                 if (!fed || i >= (size_t)wm.entries) continue;
                 stat.addonAdds++; stat.addonVids.insert(ad.vid);
                 if (refuseSeen && (int32_t)(tick - refuseAt) > 10) afterRefuse++; else beforeRefuse++;
@@ -596,6 +616,17 @@ int main(int argc, char** argv) {
             if (!offSeen) fail("--off-at tick never reached");
             if (afterOff) fail("external relay entries remained after every vehicle kind was switched off");
             if (!r.cnt.extDropped) fail("no addon history dropped after every vehicle kind was switched off");
+        }
+        if (kindSwitchAt) {
+            printf("  --kind-switch %u: AirCraft list (addonAir = 0) at %u, entries from addon-holding histories after it %llu, histories dropped %llu; "
+                   "--kind-back %u: list back to Drone at %u, addon-fed entries after it %llu\n",
+                   kindSwitchAt, offTick, (unsigned long long)afterOff, (unsigned long long)r.cnt.extDropped,
+                   kindBackAt, backTick, (unsigned long long)addonAfterBack);
+            if (!offSeen) fail("--kind-switch tick never reached");
+            if (afterOff) fail("external relay entries remained after the vehicles left the on-kind (Drone)");
+            if (!r.cnt.extDropped) fail("no addon history dropped at the Drone -> AirCraft switch");
+            if (kindBackAt && !backSeen) fail("--kind-back tick never reached");
+            if (kindBackAt && !addonAfterBack) fail("no addon-fed entry after the list returned to Drone");
         }
     }
     if (fakeMissileLoaded && !r.appearances.rules.empty()) fail("FakeMissile without fake order registered an appearance rule");
