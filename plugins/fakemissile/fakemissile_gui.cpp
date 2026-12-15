@@ -10,15 +10,18 @@ namespace {
 constexpr wchar_t className[] = L"SWMultiSync.FakeMissile";
 unsigned liveViews = 0;
 
-constexpr Item editors[] = {enableBox, trailEdit, depthEdit, shipBox, staleEdit};
+// staleTicks has no field on this screen (the ini and config.set still carry it); it is the last setting.
+constexpr Item editors[] = {enableBox, trailEdit, depthEdit, shipBox};
+constexpr unsigned editorCount = _countof(editors);
+static_assert(stale == editorCount && settingCount == editorCount + 1);
 struct Placement { int x, y, w, h; };
 constexpr Placement positions[] = {
     {28,9,-220,21},{28,30,-220,34},{-178,15,150,32},
     {28,76,318,28},{28,104,318,26},{28,132,318,40},{28,174,318,22},
     {28,199,160,26},{190,199,112,26},{310,199,36,26},
     {28,228,318,22},{28,253,160,26},{190,253,112,26},{310,253,36,26},{28,281,318,38},
-    {28,322,318,26},{28,350,318,39},{28,392,160,26},{190,392,112,26},{310,392,36,26},
-    {28,425,126,30},{162,425,184,30},{28,458,318,20},{28,479,318,34},
+    {28,322,318,26},{28,350,318,39},
+    {28,392,126,30},{162,392,184,30},{28,425,318,20},{28,446,318,34},
     {390,76,-418,28},{390,108,192,23},{590,108,-618,23},
     {390,135,86,25},{482,135,86,25},{574,135,86,25},
     {390,181,192,23},{590,181,-618,23},
@@ -40,7 +43,7 @@ bool wrapping(unsigned item) {
     }
 }
 bool heading(unsigned item) { return item == title || item == settingsTitle || item == statusTitle; }
-bool edit(unsigned item) { return item == trailEdit || item == depthEdit || item == staleEdit; }
+bool edit(unsigned item) { return item == trailEdit || item == depthEdit; }
 bool check_box(unsigned item) { return item == enableBox || item == shipBox; }
 std::wstring wide(const std::string& value) {
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), (int)value.size(), nullptr, 0);
@@ -236,7 +239,7 @@ struct View {
         }
     }
     void restore_all(bool discard) {
-        for (unsigned i = 0; i < settingCount; ++i) if (discard || !dirty[i]) restore(i);
+        for (unsigned i = 0; i < editorCount; ++i) if (discard || !dirty[i]) restore(i);
     }
     void enable_controls() {
         const bool enable = connected && valid && !busy && !refreshPending;
@@ -287,7 +290,7 @@ struct View {
         if (busy || assigning || id == 0 || id > itemCount) return;
         unsigned i = id - 1;
         if (i == defaults && code == BN_CLICKED) { mutate(settingCount, {}); return; }
-        for (unsigned index = 0; index < settingCount; ++index) {
+        for (unsigned index = 0; index < editorCount; ++index) {
             if (editors[index] != i) continue;
             if (check_box(i) && code == BN_CLICKED) {
                 if (can_send()) mutate(index, SendMessageW(controls[i].window, BM_GETCHECK, 0, 0) == BST_CHECKED ? "1" : "0");
@@ -344,14 +347,14 @@ struct View {
                 if (i == providerHelp || i == ordersHelp || i == applyHelp) style |= SS_RIGHT;
                 style |= SS_NOPREFIX;
                 if (!wrapping(i)) style |= SS_CENTERIMAGE;
-                if (i == trailLabel || i == staleLabel) style |= SS_NOTIFY;
+                if (i == trailLabel) style |= SS_NOTIFY;
             }
             HWND hwnd = CreateWindowExW(ex, cls, L"", style, 0, 0, 0, 0, window,
                 (HMENU)(UINT_PTR)(i + 1), module, nullptr);
             if (!hwnd) return false;
             controls[i].window = hwnd;
             if ((style & WS_TABSTOP) && !SetWindowSubclass(hwnd, control_proc, i + 1, (DWORD_PTR)this)) return false;
-            if (pill(i) || i == trailLabel || i == trailEdit || i == staleLabel || i == staleEdit) {
+            if (pill(i) || i == trailLabel || i == trailEdit) {
                 auto hover = tool(i, false);
                 if (!SendMessageW(tooltip, TTM_ADDTOOLW, 0, (LPARAM)&hover)) { SetLastError(ERROR_INVALID_DATA); return false; }
                 if (pill(i)) {
@@ -363,14 +366,12 @@ struct View {
         label(title, "ミサイル噴煙補正");
         label(settingsTitle, "補正の設定"); label(statusTitle, "補正の状態");
         label(followTitle, "追従"); label(parkTitle, "待機");
-        label(trailUnit, "m"); label(depthUnit, "m"); label(staleUnit, "tick");
+        label(trailUnit, "m"); label(depthUnit, "m");
         label(enableBox, settings[enabled].label); label(enableHelp, settings[enabled].help);
         label(trailLabel, settings[trail].label);
         label(depthLabel, settings[depth].label); label(depthHelp, settings[depth].help);
         label(shipBox, settings[underShip].label); label(shipHelp, settings[underShip].help);
-        label(staleLabel, settings[stale].label);
         controls[trailLabel].tip = controls[trailEdit].tip = wide(settings[trail].help);
-        controls[staleLabel].tip = controls[staleEdit].tip = wide(settings[stale].help);
         label(defaults, "既定に戻す"); label(enterHelp, "数値は入力欄から離れるか Enter で確定");
         label(saveHelp, "変更はすぐに効き、自動で保存されます。");
         label(providerTitle, "WebMap との接続"); label(providerHelp, "命令の受け取り口");
@@ -454,7 +455,7 @@ struct View {
         }
         SelectObject(dc, original); ReleaseDC(window, dc);
         leftExtra = left; rightExtra = right;
-        contentHeight = scale(520 + headExtra + (std::max)(left, right));
+        contentHeight = scale(500 + headExtra + (std::max)(left, right));
         scrollY = (std::clamp)(scrollY, 0, (std::max)(0, contentHeight - height));
         for (unsigned i = 0; i < itemCount; ++i) controls[i].rect = bounds(placed[i], w);
     }
@@ -529,8 +530,8 @@ struct View {
         HBRUSH border = CreateSolidBrush(RGB(222,226,230));
         FillRect(dc, &client, surface);
         int w = MulDiv(client.right, 96, layout.dpi ? layout.dpi : 96);
-        const Placement frames[] = {{12,8,w-24,56+headExtra}, {12,66+headExtra,350,450+leftExtra},
-            {374,66+headExtra,w-386,450+rightExtra}};
+        const Placement frames[] = {{12,8,w-24,56+headExtra}, {12,66+headExtra,350,430+leftExtra},
+            {374,66+headExtra,w-386,430+rightExtra}};
         for (const auto& frame : frames) {
             const RECT rect = bounds(frame, w);
             FillRect(dc, &rect, white);
@@ -550,7 +551,7 @@ LRESULT CALLBACK control_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
             break;
         case WM_KEYDOWN:
             if (edit(item) && (wp == VK_RETURN || wp == VK_ESCAPE)) {
-                for (unsigned i = 0; i < settingCount; ++i) if (editors[i] == item) {
+                for (unsigned i = 0; i < editorCount; ++i) if (editors[i] == item) {
                     if (wp == VK_RETURN) self.commit(i, false);
                     else { self.restore(i); self.label(feedback, ""); }
                 }
@@ -604,7 +605,7 @@ LRESULT CALLBACK panel_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CTLCOLORSTATIC:
-            for (Item i : {trailEdit, depthEdit, staleEdit}) {
+            for (Item i : {trailEdit, depthEdit}) {
                 if (view->controls[i].window == (HWND)lp) return DefWindowProcW(hwnd, msg, wp, lp);
             }
             SetTextColor((HDC)wp, RGB(73,80,87)); SetBkMode((HDC)wp, TRANSPARENT);

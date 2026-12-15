@@ -250,7 +250,7 @@ struct Gui {
             "actual control borrows the correct font");
         const bool badge = item == overall || (item >= providerFirst && item <= providerLast) ||
             (item >= ordersFirst && item <= ordersLast) || (item >= applyFirst && item <= applyLast);
-        const bool edit = item == trailEdit || item == depthEdit || item == staleEdit;
+        const bool edit = item == trailEdit || item == depthEdit;
         if (badge) InflateRect(&rect, -scale(4), -scale(2));
         else if (item == enableBox || item == shipBox) rect.left += scale(20);
         else if (item == defaults) InflateRect(&rect, -scale(4), -scale(4));
@@ -343,9 +343,18 @@ void layout_tests(Gui& gui, int dpi, int clientHeight, bool scroll) {
         check(gui.fit(depthEdit, value, gui.rect(depthEdit)), "canonical edit text fits");
     for (const auto& badge : badges) check(gui.fit(overall, wide(badge.label), gui.rect(overall)), "overall badge text fits");
     RECT shortRect = gui.rect(subtitle); shortRect.bottom = shortRect.top + 1;
-    RECT narrowRect = gui.rect(staleUnit); narrowRect.right = narrowRect.left + 1;
+    RECT narrowRect = gui.rect(depthUnit); narrowRect.right = narrowRect.left + 1;
     check(!gui.fit(subtitle, text(gui.hwnd(subtitle)), shortRect, false), "negative control detects insufficient height");
-    check(!gui.fit(staleUnit, L"tick", narrowRect, false), "negative control detects insufficient one-line width");
+    check(!gui.fit(depthUnit, L"m", narrowRect, false), "negative control detects insufficient one-line width");
+    {   // staleTicks stays in the ini and config.set only: no control on the screen shows it.
+        struct Seen { std::wstring label; bool found = false; } seen{wide(settings[stale].label)};
+        EnumChildWindows(gui.view.child, [](HWND child, LPARAM data) -> BOOL {
+            auto& s = *reinterpret_cast<Seen*>(data);
+            if (text(child).find(s.label) != std::wstring::npos) s.found = true;
+            return TRUE;
+        }, (LPARAM)&seen);
+        check(!seen.found, "the order lifetime (staleTicks) has no field on the screen");
+    }
     SCROLLINFO range{sizeof range, SIF_ALL};
     GetScrollInfo(gui.view.child, SB_VERT, &range);
     if ((range.nMax + 1 > (int)range.nPage) != scroll)
