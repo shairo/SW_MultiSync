@@ -143,7 +143,7 @@ struct View {
         SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, s(420));
         title = add_control(L"STATIC", L"WebMap 連携", SS_LEFT | SS_CENTERIMAGE, 1);
         subtitle = add_control(L"STATIC", L"連携プラグイン webmap.dll 1.0.0", SS_LEFT | SS_CENTERIMAGE, 2);
-        overall = add_control(L"BUTTON", L"時刻を同期中", WS_TABSTOP | BS_OWNERDRAW, 3);
+        overall = add_control(L"BUTTON", L"受信待ち", WS_TABSTOP | BS_OWNERDRAW, 3);
         add_focus_tooltip(overall);
         instructions = add_control(L"STATIC", L"チェックした種類は、遠くの車両の位置を WebMap から取ります。全部外すと、ゲーム本来の位置だけで同期します。", SS_LEFT, 4);
         std::wstring reasonText = L"非推奨の理由: "; reasonText += kDeprecatedReason;

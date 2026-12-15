@@ -33,9 +33,9 @@ struct Model {
     bool relay = false;
     bool trustedKnown = false;
     bool trusted = false;
-    std::string overall = "時刻を同期中";
-    Tone overallTone = tone_yellow;
-    std::string overallTip = "WebMap からの位置を待っているか、時刻のずれを測っています。";
+    std::string overall = "受信待ち";
+    Tone overallTone = tone_gray;
+    std::string overallTip = "WebMap から位置が届くのを待っています。";
     Stage stages[4];
     std::string matchOk, matchBad, kindVehicles;
     bool kindsKnown = false;
@@ -123,7 +123,12 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
     Stage sync = stage("時刻の同期", "取得不全", tone_gray,
         "状態の一部を取得できません。再取得しています。", "測定中", "完了", "取得不全");
     if (haveOffsetKnown) {
-        if (!offsetKnown) {
+        if (!offsetKnown && receiveComplete && !receiving) {
+            // Nothing arrives, so nothing is being measured: no badge is lit.
+            sync.current = ""; sync.tone = tone_gray;
+            sync.tip = "WebMap から位置が届くと、時刻のずれを測り始めます。";
+            sync.numbers = "位置が届くのを待っています";
+        } else if (!offsetKnown) {
             sync.current = "測定中"; sync.tone = tone_yellow;
             sync.tip = "届いた位置から、サーバーとの時刻のずれを測っています。通常は数十秒で終わります。終わるまでは WebMap の位置を使いません。";
             uint64_t arrivals = 0, votes = 0;
@@ -147,7 +152,10 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
         "状態の一部を取得できません。再取得しています。", "確認中", "正常", "不一致", "取得不全");
     if (haveOffsetKnown && haveTrusted && haveMatched && haveBadRecent) {
         verify.numbers = "一致 " + count_text(matched) + " 台・不一致 " + count_text(badRecent) + " 台";
-        if (!offsetKnown || matched == 0) {
+        if (!offsetKnown && receiveComplete && !receiving) {
+            verify.current = ""; verify.tone = tone_gray;
+            verify.tip = "WebMap から位置が届き、時刻のずれが分かってから確認します。";
+        } else if (!offsetKnown || matched == 0) {
             verify.current = "確認中"; verify.tone = tone_yellow;
             verify.tip = "ゲーム内の位置と照らし合わせています。照らし合わせられる車両が近くにない間は、この状態が続きます。";
         } else if (badRecent > 0) {
@@ -186,7 +194,12 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
     } else if (!m.valid) {
         m.overall = "状態を取得できません"; m.overallTone = tone_gray;
         m.overallTip = "状態の一部を取得できません。再取得しています。";
-    } else if (!receiveComplete || batches == 0 || stale || !haveOffsetKnown || !offsetKnown) {
+    } else if (receiveComplete && (batches == 0 || stale)) {
+        m.overall = "受信待ち"; m.overallTone = tone_gray;
+        m.overallTip = batches == 0
+            ? "WebMap から位置がまだ届いていません。WebMapBridge が起動して接続済みかを確認してください。届くまでは、ゲーム本来の位置だけで同期します。"
+            : "WebMap から位置が届かなくなりました。届くまでは、ゲーム本来の位置だけで同期します。";
+    } else if (!receiveComplete || !haveOffsetKnown || !offsetKnown) {
         m.overall = "時刻を同期中"; m.overallTone = tone_yellow;
         m.overallTip = "WebMap からの位置を待っているか、時刻のずれを測っています。";
     } else {

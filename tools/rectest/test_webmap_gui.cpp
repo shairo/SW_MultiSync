@@ -33,6 +33,15 @@ void test_states() {
     auto m = webmap_gui::evaluate(status("\"batches\":0,\"samples\":0,\"sentEntries\":0,\"vehMatched\":0,\"vehBadRecent\":0,\"matchOk\":0,\"matchBad\":0,\"matchBand\":0,\"kindVehicles\":0,\"offsetKnown\":false,\"trusted\":false,\"kindsKnown\":false"), config(), 3);
     check(m.stages[0].current == "未受信" && m.stages[0].tip.find("@sk7z") != std::string::npos, "未受信札と連絡先の文");
     check(webmap_gui::badge_tooltip(m, 0, 0) == m.stages[0].tip, "未受信札の文を画面部品から分離");
+    check(m.overall == "受信待ち" && m.overallTone == webmap_gui::tone_gray, "未受信の全体札は受信待ち(同期中ではない)");
+    check(!*m.stages[1].current && m.stages[1].tone == webmap_gui::tone_gray &&
+        !*m.stages[2].current, "未受信では時刻の同期・位置の検証の札をどれも点けない");
+    m = webmap_gui::evaluate(status(data(3000, 100, 0, 0, false, false)), config(), 3);
+    check(m.overall == "受信待ち" && !*m.stages[1].current, "途絶して時刻が未確定なら受信待ち・測定中にしない");
+    m = webmap_gui::evaluate(status(data(3000, 100)), config(), 3);
+    check(m.overall == "受信待ち" && m.stages[1].current == "完了", "途絶しても分かった時刻のずれは残す");
+    m = webmap_gui::evaluate(status(data(0, 100, 0, 0, false, false)), config(), 3);
+    check(m.overall == "時刻を同期中" && m.overallTone == webmap_gui::tone_yellow, "受信中で時刻が未確定なら時刻を同期中");
     m = webmap_gui::evaluate(status(data(2999, 100)), config(), 3);
     check(m.stages[0].current == "受信中", "受信 2,999 ms は受信中");
     m = webmap_gui::evaluate(status(data(3000, 100)), config(), 3);
