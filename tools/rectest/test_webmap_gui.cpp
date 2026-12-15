@@ -176,7 +176,7 @@ std::wstring text_of(HWND h) {
 bool multiline_id(int id) { return id == 4 || id == 5 || id == 42 || id == 4500; }
 bool owner_drawn_id(int id) { return id == 3 || (id >= 4400 && id < 4414); }
 bool checkbox_id(int id) { return id >= 4100 && id < 4107; }
-constexpr int kLogicalHeight = 525;     // the plug-in area at 100 % (the cards end at 542, see webmap_gui.cpp)
+constexpr int kLogicalHeight = 525;     // the plug-in area at 100 % (the cards end at 516, see webmap_gui.cpp)
 
 struct Gui {
     SwPluginGuiApi api{};
@@ -283,12 +283,15 @@ void tooltip_tests(const Gui& gui) {
 }
 
 void drone_label_tests(Gui& gui) {
+    // The count shares the kinds line (item 41): no row of its own, so the card keeps its height.
     gui.update(status(data(0, 100) + ",\"kindDroneVehicles\":3"));
-    check(text_of(gui.item(43)) == L"無人機の一覧　3 台", "無人機の一覧 N 台");
+    const std::wstring withDrone = text_of(gui.item(41));
+    check(withDrone.find(L"（うち無人機 3 台）") != std::wstring::npos, "kinds line: うち無人機 N 台");
     gui.update(status(data(0, 100)));
-    check(text_of(gui.item(43)) == L"無人機の一覧　未取得", "無人機の一覧 未取得 (kindDroneVehicles omitted)");
+    check(text_of(gui.item(41)).find(L"（無人機の一覧は未受信）") != std::wstring::npos, "kinds line: 無人機の一覧は未受信 (kindDroneVehicles omitted)");
     gui.update(status(data(0, 100) + ",\"kindDroneVehicles\":0"));
-    check(text_of(gui.item(43)) == L"無人機の一覧　0 台", "無人機の一覧 0 台 (empty Drone array)");
+    check(text_of(gui.item(41)).find(L"（うち無人機 0 台）") != std::wstring::npos, "kinds line: うち無人機 0 台 (empty Drone array)");
+    check(gui.item(43) == nullptr, "no separate unmanned-aircraft row");
 }
 
 void screen_tests(Gui& gui) {
@@ -305,16 +308,16 @@ void screen_tests(Gui& gui) {
             const RECT r = gui.rect(h);
             if (!gui.fits(h, r)) allFit = false;
             // The cards end at the client's right edge minus 12 logical px (paint: rightW = clientWidth - s(374) - s(12)),
-            // so the bound is the real client width, which the vertical scroll bar reduces; bottom at most 542.
+            // so the bound is the real client width, which the vertical scroll bar reduces; bottom at most 516.
             RECT client{}; GetClientRect(gui.view.child, &client);
-            if (r.left < gui.scale(12) || r.right > client.right - gui.scale(12) || r.bottom > gui.scale(542)) {
+            if (r.left < gui.scale(12) || r.right > client.right - gui.scale(12) || r.bottom > gui.scale(516)) {
                 allInside = false;
                 std::printf("  outside: control %d rect %ld %ld %ld %ld (device px)\n", GetDlgCtrlID(h), r.left, r.top, r.right, r.bottom);
             }
         }
     }
     check(allFit, "every control's text fits its rectangle (100-200 % real font)");
-    check(allInside, "every control lies inside the cards (bottom at most 542 logical px)");
+    check(allInside, "every control lies inside the cards (bottom at most 516 logical px)");
     {   // No two controls overlap (touching edges are fine).
         const auto hs = gui.all();
         bool overlap = false;
@@ -343,11 +346,14 @@ void screen_tests(Gui& gui) {
         "非推奨 badges only under 船・戦車・潜水艦・航空機・そのほか");
     tooltip_tests(gui);
     drone_label_tests(gui);
-    {   // The content is 546 logical px and the view shows its client height: the scroll range matches.
+    {   // The content is 520 logical px and the view shows its client height: the scroll range matches.
         SCROLLINFO range{sizeof range, SIF_ALL};
         GetScrollInfo(gui.view.child, SB_VERT, &range);
         RECT client{}; GetClientRect(gui.view.child, &client);
-        check(range.nMax == gui.scale(546) && (int)range.nPage == client.bottom, "scroll range is the 546 px content");
+        // At 100 % the 520 px content fits the 525 px area: no scroll bar (the unmanned-aircraft count shares a line).
+        const bool scrollBar = (GetWindowLongW(gui.view.child, GWL_STYLE) & WS_VSCROLL) != 0;
+        if (gui.scale(520) <= client.bottom) check(!scrollBar, "the content fits: no vertical scroll bar");
+        else check(scrollBar && range.nMax == gui.scale(520) && (int)range.nPage == client.bottom, "scroll range is the 520 px content");
     }
     std::printf("DPI %d: screen checked\n", dpi);
 }

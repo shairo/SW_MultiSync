@@ -24,7 +24,6 @@ constexpr int kDeprecatedBase = 4200;
 constexpr int kResetId = 4300;
 constexpr int kPillBase = 4400;
 constexpr int kMessageId = 4500;
-constexpr int kDroneLabelId = 43;
 constexpr int kPillCount = 14;
 constexpr wchar_t kDeprecatedReason[] = L"有人車両は、MultiSync が搭乗プレイヤーの位置を配信するため、通常はチェック不要です。ミサイルや無人機は、WebMap の位置で補います。";
 constexpr wchar_t kIntro[] = L"チェックした種類の遠くの車両を、WebMap の位置で補います。すべて外すと、WebMap の位置の使用を止めます。";
@@ -45,7 +44,6 @@ struct View {
     HMODULE module = nullptr;
     HWND kind[kGuiKindCount]{};
     HWND deprecated[kGuiKindCount]{};   // only where kKindDeprecated[i]
-    HWND droneLabel = nullptr;
     HWND pills[kPillCount]{};
     HWND reset = nullptr, overall = nullptr, title = nullptr, subtitle = nullptr;
     HWND instructions = nullptr, reason = nullptr, defaultText = nullptr, notice = nullptr;
@@ -63,9 +61,9 @@ struct View {
     SwPluginGuiHost host{};
     SwPluginGuiLayout layout{};
     uint32_t scrollY = 0;
-    // Cards end at y = 542; the scroll content is 546 (the view scrolls a little even at 100 %).
-    static constexpr int kCardTop = 66, kCardHeight = 476, kStageTop = 108, kStageStep = 78;
-    int clientWidth = 0, clientHeight = 0, contentHeight = 546;
+    // Cards end at y = 516; the scroll content is 520, which fits the GUI plug-in area (about 525 px at 100 %) without scrolling.
+    static constexpr int kCardTop = 66, kCardHeight = 450, kStageTop = 108, kStageStep = 78;
+    int clientWidth = 0, clientHeight = 0, contentHeight = 520;
     bool connected = false, updating = false;
     bool hasPendingTarget = false, pendingValues[kGuiKindCount]{};
 
@@ -187,14 +185,13 @@ struct View {
         }
         matchText = add_control(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 40);
         kindCountLabel = add_control(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 41);
-        droneLabel = add_control(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, kDroneLabelId);
         for (int i = 0; i < kPillCount; ++i) {
             pills[i] = add_control(L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW, kPillBase + i);
             if (!pills[i]) return false;
             add_focus_tooltip(pills[i]);
         }
         for (int i = 0; i < kPillCount; ++i) create_tooltip(pills[i], L"", (UINT_PTR)i);
-        return title && subtitle && overall && instructions && reason && reset && defaultText && notice && feedback && settingsTitle && statusTitle && matchText && kindCountLabel && droneLabel && footer;
+        return title && subtitle && overall && instructions && reason && reset && defaultText && notice && feedback && settingsTitle && statusTitle && matchText && kindCountLabel && footer;
     }
 
     void set_connected(bool value) {
@@ -241,9 +238,11 @@ struct View {
         std::wstring match = L"照合回数: " + (model.matchOk.empty() ? L"—" : W(model.matchOk)) +
             L"　うち不一致: " + (model.matchBad.empty() ? L"—" : W(model.matchBad));
         set_text(matchText, match);
+        // The unmanned-aircraft count shares the kinds line, so the status card keeps its height (no extra row).
         set_text(kindCountLabel, L"種類を取得済みの車両: " + (model.kindVehicles.empty() ? L"—" : W(model.kindVehicles)) + L" 台" +
-            (model.kindsKnown ? L"" : L"（種類一覧は未受信）"));
-        set_text(droneLabel, L"無人機の一覧　" + (model.droneKnown ? W(model.droneVehicles) + L" 台" : std::wstring(L"未取得")));
+            (!model.kindsKnown ? std::wstring(L"（種類一覧は未受信）")
+             : model.droneKnown ? L"（うち無人機 " + W(model.droneVehicles) + L" 台）"
+             : std::wstring(L"（無人機の一覧は未受信）")));
         for (int i = 0; i < kPillCount; ++i) {
             const PillInfo& pi = kPillInfo[i]; const Stage& st = model.stages[pi.stage];
             std::wstring label = W(st.choices[pi.choice]); set_text(pills[i], label);
@@ -301,8 +300,7 @@ struct View {
         }
         place(matchText, 390, 422, rightW - 24, 22);
         place(kindCountLabel, 390, 444, rightW - 24, 22);
-        place(droneLabel, 390, 468, rightW - 24, 22);
-        place(footer, 390, 494, rightW - 24, 42);
+        place(footer, 390, 470, rightW - 24, 42);
         for (int i = 0; i < kPillCount; ++i) {
             const PillInfo& pi = kPillInfo[i]; int rowY = kStageTop + pi.stage * kStageStep + 27;
             int col = pi.choice;
@@ -476,7 +474,6 @@ void SWPLUGIN_CALL layout(void* context, const SwPluginGuiLayout* value) {
     view.set_font(view.window, value->font);
     for (unsigned i = 0; i < kGuiKindCount; ++i) view.set_font(view.kind[i], value->font);
     for (HWND h : view.deprecated) view.set_font(h, value->font);
-    view.set_font(view.droneLabel, value->font);
     // The tooltip wrap width is in device pixels of the current DPI: set it again on every DPI change.
     if (view.tooltip) SendMessageW(view.tooltip, TTM_SETMAXTIPWIDTH, 0, view.s(420));
     view.set_font(view.reset, value->font); view.set_font(view.defaultText, value->font);
