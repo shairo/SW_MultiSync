@@ -57,7 +57,8 @@ struct View {
     SwPluginGuiHost host{};
     SwPluginGuiLayout layout{};
     uint32_t scrollY = 0;
-    int clientWidth = 0, clientHeight = 0, contentHeight = 620;
+    static constexpr int kCardTop = 66, kCardHeight = 450, kStageTop = 108, kStageStep = 78;
+    int clientWidth = 0, clientHeight = 0, contentHeight = 520;   // fits the GUI plug-in area (about 525 px at 100 %) without scrolling
     bool connected = false, updating = false;
     bool hasPendingTarget = false, pendingValues[6]{};
 
@@ -239,33 +240,34 @@ struct View {
         si.nPos = (int)scrollY; SetScrollInfo(window, SB_VERT, &si, TRUE);
         int w = clientWidth * 96 / (int)(layout.dpi ? layout.dpi : 96);
         int rightW = max(420, w - 386);
-        place(title, 18, 12, 300, 32);
-        place(subtitle, 18, 43, 430, 22);
-        place(overall, max(470, w - 290), 17, 270, 34);
-        place(settingsTitle, 28, 96, 318, 28);
+        // Header card 8..56, status cards kCardTop..kCardTop+kCardHeight (logical px; paint() uses the same).
+        place(title, 18, 10, 300, 28);
+        place(subtitle, 18, 35, 430, 20);
+        place(overall, max(470, w - 290), 15, 270, 32);
+        place(settingsTitle, 28, 76, 318, 28);
         // White setting and status cards are drawn behind their controls.
-        place(instructions, 28, 128, 318, 46);
+        place(instructions, 28, 106, 318, 46);
         for (int i = 0; i < 6; ++i) {
             int col = i % 2, row = i / 2;
-            int x = 28 + col * 164, y = 181 + row * 40;
+            int x = 28 + col * 164, y = 158 + row * 40;
             place(kind[i], x, y, i == 0 ? 132 : 96, 28);
             if (i > 0) place(deprecated[i - 1], x + 99, y + 2, 53, 22);
         }
-        place(reason, 28, 309, 318, 94);
-        place(reset, 28, 426, 126, 32); place(defaultText, 166, 429, 174, 28);
-        place(notice, 28, 466, 318, 34); place(feedback, 28, 502, 318, 46);
-        place(statusTitle, 390, 98, rightW - 24, 28);
+        place(reason, 28, 276, 318, 82);
+        place(reset, 28, 366, 126, 32); place(defaultText, 166, 369, 174, 28);
+        place(notice, 28, 404, 318, 22); place(feedback, 28, 430, 318, 46);
+        place(statusTitle, 390, 76, rightW - 24, 28);
         for (int i = 0; i < 4; ++i) {
-            int y = 132 + i * 82;
+            int y = kStageTop + i * kStageStep;
             place(stageLabels[i], 390, y, 174, 23);
             place(stageHelp[i], 565, y, rightW - 198, 23);
             place(stageNumbers[i], 390, y + 52, rightW - 24, 23);
         }
-        place(matchText, 390, 466, rightW - 24, 24);
-        place(kindCountLabel, 390, 490, rightW - 24, 24);
-        place(footer, 390, 526, rightW - 24, 68);
+        place(matchText, 390, 422, rightW - 24, 22);
+        place(kindCountLabel, 390, 444, rightW - 24, 22);
+        place(footer, 390, 470, rightW - 24, 42);
         for (int i = 0; i < kPillCount; ++i) {
-            const PillInfo& pi = kPillInfo[i]; int rowY = 132 + pi.stage * 82 + 27;
+            const PillInfo& pi = kPillInfo[i]; int rowY = kStageTop + pi.stage * kStageStep + 27;
             int col = pi.choice;
             int x = 390 + col * 70;
             int width = 64;
@@ -281,11 +283,11 @@ struct View {
     void paint(HDC dc) {
         RECT client{ 0,0,clientWidth,clientHeight };
         HBRUSH bg = CreateSolidBrush(RGB(248,249,250)); FillRect(dc, &client, bg); DeleteObject(bg);
-        int left = s(12), top = s(82) - (int)scrollY, cardH = s(522), leftW = s(350);
+        int left = s(12), top = s(kCardTop) - (int)scrollY, cardH = s(kCardHeight), leftW = s(350);
         int rightX = s(374), rightW = max(s(420), clientWidth - rightX - s(12));
         HBRUSH white = CreateSolidBrush(RGB(255,255,255)); HPEN border = CreatePen(PS_SOLID, 1, RGB(222,226,230));
         HGDIOBJ oldBrush = SelectObject(dc, white), oldPen = SelectObject(dc, border);
-        Rectangle(dc, s(12), s(8) - (int)scrollY, clientWidth - s(12), s(68) - (int)scrollY);
+        Rectangle(dc, s(12), s(8) - (int)scrollY, clientWidth - s(12), s(58) - (int)scrollY);
         Rectangle(dc, left, top, left + leftW, top + cardH);
         Rectangle(dc, rightX, top, rightX + rightW, top + cardH);
         SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(white); DeleteObject(border);
