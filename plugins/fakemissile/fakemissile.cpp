@@ -244,18 +244,18 @@ void SWPLUGIN_CALL removed(void* p, const SwVehicleRemoved* event) {
 void SWPLUGIN_CALL status(void* p, SwWriteSink* sink) {
     if (!p || !sink) return;
     Context& c = *static_cast<Context*>(p); char value[160];
-    const char* state = !c.enabled ? "無効" : !c.providerReady ? "WebMap 接続待ち" : !c.received ? "命令待ち" :
-        c.expired ? "期限切れ" : c.owned.empty() ? "適用待ち" : "適用中";
+    const char* state = !c.enabled ? "停止（設定で無効）" : !c.providerReady ? "WebMap の接続待ち" : !c.received ? "アドオンの命令待ち" :
+        c.expired ? "命令の期限切れ" : c.owned.empty() ? "命令あり・補正する車両なし" : "補正中";
     write_row(c.host, sink, "state", state);
-    std::snprintf(value, sizeof value, "追従 %u 件、船下待機 %u 件、自車下待機 %u 件",
+    std::snprintf(value, sizeof value, "追従 %u 件・船の下で待機 %u 件・自分の下で待機 %u 件",
         c.selectedAlias, c.selectedPark, c.selectedStandby);
     write_row(c.host, sink, "orders", value);
-    std::snprintf(value, sizeof value, "%zu 件", c.owned.size()); write_row(c.host, sink, "applied", value);
+    std::snprintf(value, sizeof value, "%zu 台", c.owned.size()); write_row(c.host, sink, "applied", value);
     if (!c.received) std::snprintf(value, sizeof value, "未受信");
-    else if (c.expired) std::snprintf(value, sizeof value, "期限切れ");
-    else std::snprintf(value, sizeof value, "世界 tick %u、経過 %u", c.receivedTick, c.lastTick - c.receivedTick);
+    else if (c.expired) std::snprintf(value, sizeof value, "期限切れ（世界 tick %u）", c.receivedTick);
+    else std::snprintf(value, sizeof value, "%u tick 前（世界 tick %u）", c.lastTick - c.receivedTick, c.receivedTick);
     write_row(c.host, sink, "lastBatch", value);
-    std::snprintf(value, sizeof value, "%u 件", c.errors); write_row(c.host, sink, "errors", value);
+    std::snprintf(value, sizeof value, "%u 回", c.errors); write_row(c.host, sink, "errors", value);
 }
 
 } // namespace
@@ -298,11 +298,11 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
         };
         for (SwResult q : cfgs) if (q != SWPLUGIN_OK) return q;
         const SwResult rows[] = {
-            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("state"); row.label = text("状態"); return host->register_status_row(host->host_context, &row); }(),
-            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("orders"); row.label = text("命令"); return host->register_status_row(host->host_context, &row); }(),
-            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("applied"); row.label = text("登録"); return host->register_status_row(host->host_context, &row); }(),
-            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("lastBatch"); row.label = text("最後の束"); return host->register_status_row(host->host_context, &row); }(),
-            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("errors"); row.label = text("適用できなかった件数"); return host->register_status_row(host->host_context, &row); }()
+            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("state"); row.label = text("補正の状態"); return host->register_status_row(host->host_context, &row); }(),
+            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("orders"); row.label = text("アドオンからの命令"); return host->register_status_row(host->host_context, &row); }(),
+            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("applied"); row.label = text("補正中の車両"); return host->register_status_row(host->host_context, &row); }(),
+            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("lastBatch"); row.label = text("最後に命令を受け取った時刻"); return host->register_status_row(host->host_context, &row); }(),
+            [&] { SwStatusRow row{}; row.size = sizeof row; row.key = text("errors"); row.label = text("補正の設定・解除に失敗した回数"); return host->register_status_row(host->host_context, &row); }()
         };
         for (SwResult q : rows) if (q != SWPLUGIN_OK) return q;
         SwPluginApi api{}; api.size = sizeof api; api.plugin_context = context.release();

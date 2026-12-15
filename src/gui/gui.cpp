@@ -440,17 +440,18 @@ static std::wstring plugin_reason_text(const char* item) {
     return W(result);
 }
 
+static std::map<std::wstring, std::wstring> g_pluginHelp;   // setting key (without the plug-in prefix) -> help text
 static void render_plugin_page(PluginPage& page, bool editable) {
     const char* item = page.itemJson.c_str();
-    std::wstring stateText = plugin_reason_text(item);
+    std::wstring stateText = L"読み込み: " + plugin_reason_text(item);
     const char* fileState = json::find_value(item, "configFile");
     std::string configState = Sx(fileState, "state"), configMessage = Sx(fileState, "message");
     if (configState == "missing") configMessage = "設定ファイルはまだありません。変更時に作成します。";
     if (!configState.empty() && configState != "ok") {
         if (configMessage.empty()) configMessage = "設定ファイルの状態を確認してください。";
-        stateText += L"\r\n設定ファイル：" + W(configMessage);
+        stateText += L"\r\n設定ファイル: " + W(configMessage);
     }
-    if (!page.guiIssue.empty()) stateText += L"\r\n専用画面：" + W(page.guiIssue);
+    if (!page.guiIssue.empty()) stateText += L"\r\n専用画面: " + W(page.guiIssue);
     set(ID_PLUGIN_STATE, stateText);
     std::wstring rowText;
     json::for_each_elem(json::find_value(item, "rows"), [&](const char* row) {
@@ -463,17 +464,17 @@ static void render_plugin_page(PluginPage& page, bool editable) {
         std::string actual = Sx(dependency, "actualVersion"), reason = Sx(dependency, "reasonCode");
         bool optional = B(dependency, "optional"), resolved = B(dependency, "resolved");
         if (!rowText.empty()) rowText += L"\r\n";
-        std::string line = "依存先 " + id + " " + (optional ? "（任意）" : "（必須）");
-        if (!minimum.empty()) line += "、必要な版 " + minimum + " 以上";
+        std::string line = std::string(optional ? "使えると便利なプラグイン: " : "必要なプラグイン: ") + id;
+        if (!minimum.empty()) line += " " + minimum + " 以上";
         if (resolved) {
-            line += "：利用可能"; if (!actual.empty()) line += " " + actual;
+            line += "・利用可能"; if (!actual.empty()) line += "（" + actual + "）";
         } else {
             const std::map<std::string, std::string> dependencyReasons = {
                 {"missing_dependency", "見つかりません"}, {"dependency_version", "版が不足しています"},
                 {"dependency_failed", "初期化できません"}, {"dependency_cycle", "循環しています"}
             };
             auto why = dependencyReasons.find(reason);
-            line += "：" + (why == dependencyReasons.end() ? "解決できません" : why->second);
+            line += "・" + (why == dependencyReasons.end() ? "解決できません" : why->second);
             if (!actual.empty()) line += "（実際の版 " + actual + "）";
         }
         rowText += W(line);
@@ -492,6 +493,7 @@ static void render_plugin_page(PluginPage& page, bool editable) {
         std::string type = Sx(field, "type"), label = Sx(field, "label");
         char number[64]; snprintf(number, sizeof number, "%g", value);
         rows.push_back({ W(key.substr(prefix.size())), W(number), W(type), W(label) });
+        g_pluginHelp[W(key.substr(prefix.size()))] = W(Sx(field, "help"));
     });
     HWND lv = H(ID_PLUGIN_LV);
     g_pluginFilling = true;
@@ -942,8 +944,9 @@ static void build_ui() {
     HWND subTabs = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, X, Y, WID, 32, ID_PLUGIN_TABS, kPluginTab);
     SetWindowPos(subTabs, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 40, WID, 58, ID_PLUGIN_STATE, kPluginTab);
-    mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 100, WID, 94, ID_PLUGIN_ROWS, kPluginTab);
-    HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 202, WID, 188, ID_PLUGIN_LV, kPluginTab, WS_EX_CLIENTEDGE);
+    // Status rows: room for 7 lines (a plug-in's rows plus its dependencies) without clipping.
+    mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 100, WID, 136, ID_PLUGIN_ROWS, kPluginTab);
+    HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 242, WID, 148, ID_PLUGIN_LV, kPluginTab, WS_EX_CLIENTEDGE);
     lv_cols(ml, { {L"設定キー", 220}, {L"値", 100}, {L"型", 80}, {L"説明", 440} });
     // bool settings get a check box (click = config.set); the others keep the edit box below
     ListView_SetExtendedListViewStyle(ml, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES);
@@ -1094,7 +1097,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 lv_get(n->hwndFrom, i, 0, key, 128); lv_get(n->hwndFrom, i, 1, val, 64);
                 lv_get(n->hwndFrom, i, 2, type, 64); lv_get(n->hwndFrom, i, 3, help, 512);
                 SetWindowTextW(H(ID_PLUGIN_NAME), key); SetWindowTextW(H(ID_PLUGIN_EDIT), val);
-                set(ID_PLUGIN_HELP, fmtw(L"%s（%s）", help, type));
+                auto h = g_pluginHelp.find(key);   // the plug-in's own description, as WebMap's screen shows it
+                std::wstring text = std::wstring(help) + L"（" + type + L"）";
+                if (h != g_pluginHelp.end() && !h->second.empty()) text += L"\r\n" + h->second;
+                set(ID_PLUGIN_HELP, text);
             }
         }
         return 0; }
