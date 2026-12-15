@@ -122,6 +122,19 @@ int temp_files(const std::string& path) {
 bool get_config_value(const std::string& response, const char* key, double expected) {
     const char* cfg = json::find_value(response.c_str(), "config"); return number(cfg, key) == expected;
 }
+bool config_has_key(const std::string& response, const char* key) {
+    const char* cfg = json::find_value(response.c_str(), "config");
+    return cfg && json::find_value(cfg, key) != nullptr;
+}
+bool has_plugin_field(const std::string& response, const char* plugin, const char* name) {
+    const char* fields = json::find_value(response.c_str(), "fields"); bool found = false;
+    if (fields) json::for_each_elem(fields, [&](const char* field) {
+        std::string owner, fieldName;
+        if (json::get_str(field, "plugin", owner) && json::get_str(field, "name", fieldName) &&
+            owner == plugin && fieldName == name) found = true;
+    });
+    return found;
+}
 std::string file_state(const Plugin* p) {
     if (!p) return {};
     const char* q = json::find_value(p->raw.c_str(), "configFile"); std::string state;
@@ -288,6 +301,78 @@ int run_config_tests(SOCKET s, const std::string& root, const std::string& iniPa
     return failures - before;
 }
 
+int run_fakemissile_config_tests(SOCKET s, const std::string& fakeIni) {
+    int before = failures;
+    const std::string initial = "# FakeMissile INI compatibility fixture\r\n"
+        "parkDepthM = 437.5\r\nstandbyDepthM = 777\r\ntrailM = 12.5\r\nstaleTicks = 200\r\n";
+    std::string r = call(s, "{\"cmd\":\"config.get\"}");
+    int fakeFields = 0; const char* fields = json::find_value(r.c_str(), "fields");
+    if (fields) json::for_each_elem(fields, [&](const char* field) {
+        std::string owner; if (json::get_str(field, "plugin", owner) && owner == "fakemissile") ++fakeFields;
+    });
+    check(ok(r) && read_bytes(fakeIni) == initial &&
+          get_config_value(r, "fakemissile.enabled", 1) &&
+          get_config_value(r, "fakemissile.parkUnderShip", 1) &&
+          get_config_value(r, "fakemissile.parkDepthM", 437.5) &&
+          get_config_value(r, "fakemissile.trailM", 12.5) &&
+          get_config_value(r, "fakemissile.staleTicks", 200) &&
+          !config_has_key(r, "fakemissile.standbyDepthM") && fakeFields == 5 &&
+          has_plugin_field(r, "fakemissile", "fakemissile.parkDepthM") &&
+          !has_plugin_field(r, "fakemissile", "fakemissile.standbyDepthM"),
+          "FakeMissile loads the shared parkDepthM and defaults enabled while omitting retired standbyDepthM");
+
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"fakemissile.standbyDepthM\",\"value\":777}");
+    std::string error; json::get_str(r.c_str(), "error", error);
+    check(!ok(r) && error == "unknown_key", "IPC rejects retired fakemissile.standbyDepthM as unknown_key");
+
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"fakemissile.parkDepthM\",\"value\":625.25}");
+    std::string saved = read_bytes(fakeIni);
+    check(ok(r) && get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "fakemissile.parkDepthM", 625.25) &&
+          saved.find("# FakeMissile INI compatibility fixture\r\n") != std::string::npos &&
+          saved.find("parkDepthM = 625.25") != std::string::npos &&
+          saved.find("standbyDepthM = 777") != std::string::npos && saved.find("trailM = 12.5") != std::string::npos,
+          "shared depth changes persist while the comment, retired key, and unrelated setting stay verbatim");
+
+    const std::string standbyOnly = "# hand edit keeps the retired line opaque\r\n"
+        "standbyDepthM = 777\r\ntrailM = 12.5\r\nstaleTicks = 200\r\n";
+    bool edited = write_bytes(fakeIni, standbyOnly);
+    r = call(s, "{\"cmd\":\"config.reload\"}");
+    check(edited && ok(r) && get_config_value(r, "fakemissile.enabled", 1) &&
+          get_config_value(r, "fakemissile.parkDepthM", 300) &&
+          get_config_value(r, "fakemissile.trailM", 12.5) &&
+          get_config_value(r, "fakemissile.staleTicks", 200) &&
+          !config_has_key(r, "fakemissile.standbyDepthM"),
+          "reload ignores standbyDepthM when parkDepthM is absent and uses the 300 m default");
+
+    r = call(s, "{\"cmd\":\"config.set\",\"plugin\":\"fakemissile\",\"defaults\":true}");
+    const bool defaultsOk = ok(r) &&
+        get_config_value(r, "fakemissile.enabled", 1) && get_config_value(r, "fakemissile.trailM", 5) &&
+        get_config_value(r, "fakemissile.parkDepthM", 300) && get_config_value(r, "fakemissile.parkUnderShip", 1) &&
+        get_config_value(r, "fakemissile.staleTicks", 300);
+    std::string afterDefaults = read_bytes(fakeIni);
+    check(defaultsOk && afterDefaults.find("# hand edit keeps the retired line opaque\r\n") != std::string::npos &&
+          afterDefaults.find("standbyDepthM = 777") != std::string::npos &&
+          afterDefaults.find("parkDepthM = 300") != std::string::npos,
+          "one defaults request restores all five values and retains the old row and comment");
+    r = call(s, "{\"cmd\":\"config.reload\"}");
+    check(ok(r) && get_config_value(r, "fakemissile.enabled", 1) &&
+          get_config_value(r, "fakemissile.trailM", 5) && get_config_value(r, "fakemissile.parkDepthM", 300) &&
+          get_config_value(r, "fakemissile.parkUnderShip", 1) && get_config_value(r, "fakemissile.staleTicks", 300) &&
+          !config_has_key(r, "fakemissile.standbyDepthM"),
+          "all FakeMissile defaults remain effective after config.reload");
+
+    const std::string beforeRangeReject = read_bytes(fakeIni);
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"fakemissile.parkDepthM\",\"value\":10001}");
+    error.clear(); json::get_str(r.c_str(), "error", error);
+    std::string afterReject = call(s, "{\"cmd\":\"config.get\"}");
+    check(!ok(r) && error == "config_invalid" && read_bytes(fakeIni) == beforeRangeReject &&
+          get_config_value(afterReject, "fakemissile.parkDepthM", 300),
+          "out-of-range shared depth is rejected without changing the file or effective value");
+    check(get_config_value(afterReject, "webmap.addonTank", 0),
+          "FakeMissile configuration changes leave WebMap configuration unchanged");
+    return failures - before;
+}
+
 int run_webmap_tests(SOCKET s) {
     std::string r = call(s, "{\"cmd\":\"config.get\"}");
     check(ok(r) && get_config_value(r, "webmap.addonTank", 0) &&
@@ -339,6 +424,15 @@ int main(int argc, char** argv) {
     std::string hookPath = argv[1], mode = argv[3], iniPath = argv[4], root = parent_path(iniPath);
     int port = std::atoi(argv[2]); WSADATA wd{};
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) { std::puts("WSAStartup failed"); return 2; }
+    if (mode == "fake_both") {
+        const std::string pluginDir = root + "\\plugins";
+        const std::string fakeIni = pluginDir + "\\fakemissile.ini";
+        if (!CreateDirectoryA(pluginDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            check(false, "create isolated FakeMissile plugin configuration directory");
+        check(write_bytes(fakeIni, "# FakeMissile INI compatibility fixture\r\n"
+                          "parkDepthM = 437.5\r\nstandbyDepthM = 777\r\ntrailM = 12.5\r\nstaleTicks = 200\r\n"),
+              "write FakeMissile compatibility INI before loading the host");
+    }
     HMODULE hook = nullptr; SOCKET s = INVALID_SOCKET;
     if (!start_host(hookPath.c_str(), port, hook, s)) { WSACleanup(); return 2; }
     check(ok(call(s, "{\"cmd\":\"ping\"}")), "IPC ping responds");
@@ -438,6 +532,7 @@ int main(int argc, char** argv) {
         const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile");
         check(webmap && webmap->state == "active" && fake && fake->state == "active",
               "WebMap and FakeMissile load together in dependency order");
+        if (mode == "fake_both") run_fakemissile_config_tests(s, root + "\\plugins\\fakemissile.ini");
     } else if (mode == "config") {
         check(by_id(p, "configtest") && by_id(p, "configtest")->state == "active" &&
               by_id(p, "sibling") && by_id(p, "sibling")->state == "active", "config test plugins are active");

@@ -1,6 +1,7 @@
 @echo off
 setlocal
 set VS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools
+if not exist "%VS%\VC\Auxiliary\Build\vcvars64.bat" set VS=C:\Program Files\Microsoft Visual Studio\2022\Community
 rem vcvars64 tries vswhere.exe (not on PATH here) before its fixed-path fallback; hide that noise.
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 if errorlevel 1 (echo vcvars64 failed & exit /b 1)
@@ -29,10 +30,10 @@ cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWPLU
 if errorlevel 1 exit /b 1
 
 echo === plugins\fakemissile.dll ===
-cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWPLUGIN_BUILD_DLL ^
+cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL ^
    /Fe:"%OUT%\plugins\fakemissile.dll" /Fo:"%OUT%\pluginobj\\" ^
-   "%ROOT%plugins\fakemissile\fakemissile.cpp" ^
-   /link /IMPLIB:"%OUT%\pluginobj\fakemissile.lib" kernel32.lib
+   "%ROOT%plugins\fakemissile\fakemissile.cpp" "%ROOT%plugins\fakemissile\fakemissile_gui.cpp" ^
+   /link /IMPLIB:"%OUT%\pluginobj\fakemissile.lib" kernel32.lib user32.lib gdi32.lib comctl32.lib
 if errorlevel 1 exit /b 1
 
 echo === inject.exe ===
@@ -66,4 +67,5 @@ if errorlevel 1 exit /b 1
 copy /y "%OUT%\swhook.dll" "%OUT%\..\swhook.dll" >nul
 if not exist "%OUT%\..\plugins" mkdir "%OUT%\..\plugins"
 copy /y "%OUT%\plugins\webmap.dll" "%OUT%\..\plugins\webmap.dll" >nul
+copy /y "%OUT%\plugins\fakemissile.dll" "%OUT%\..\plugins\fakemissile.dll" >nul
 echo === done: %OUT% ===
