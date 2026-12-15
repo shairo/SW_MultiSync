@@ -117,7 +117,8 @@ exit /b 0
 
 :begin
 set CASE=%1
-set PORT=%2
+rem SWT_PORT_OFFSET lets several checkouts run this suite at once without port clashes.
+set /a PORT=%2+SWT_PORT_OFFSET
 set ENABLED=%3
 set D=%OUT%\cases\%CASE%
 mkdir "%D%\plugins"
@@ -130,7 +131,7 @@ exit /b 0
 
 :run
 set CASE=%1
-set PORT=%2
+set /a PORT=%2+SWT_PORT_OFFSET
 set D=%OUT%\cases\%CASE%
 echo --- %CASE%
 pushd "%D%"
