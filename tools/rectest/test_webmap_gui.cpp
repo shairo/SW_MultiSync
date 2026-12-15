@@ -145,6 +145,7 @@ void test_mutations() {
         "既定に戻す要求は一件");
     auto f = webmap_gui::mutation_feedback("{\"ok\":true,\"config\":{}}", false);
     check(f.success && f.tone == webmap_gui::tone_green && f.label == "変更しました", "保存成功札");
+    check(f.message == "変更しました。", "成功の文は下の常設の案内（変更はすぐに効き…）と重ならない");
     f = webmap_gui::mutation_feedback("{\"ok\":false,\"error\":\"config_write_failed\"}", false);
     check(!f.success && f.tone == webmap_gui::tone_red && f.message == "設定ファイルに保存できませんでした。", "保存失敗札");
     f = webmap_gui::mutation_feedback("", true);

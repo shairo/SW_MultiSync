@@ -266,7 +266,7 @@ inline MutationFeedback mutation_feedback(const std::string& reply, bool transpo
     bool ok = false;
     if (json::get_bool(reply.c_str(), "ok", ok) && ok) {
         result.success = true; result.label = "変更しました"; result.tone = tone_green;
-        result.message = "変更はすぐに効き、自動で保存されます。"; return result;
+        result.message = "変更しました。"; return result;   // the notice above already says it takes effect and is saved
     }
     std::string error; json::get_str(reply.c_str(), "error", error);
     result.label = "変更できません"; result.tone = tone_red;

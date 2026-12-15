@@ -47,6 +47,7 @@ struct View {
     HWND pills[kPillCount]{};
     HWND reset = nullptr, overall = nullptr, title = nullptr, subtitle = nullptr;
     HWND instructions = nullptr, reason = nullptr, defaultText = nullptr, notice = nullptr;
+    COLORREF feedbackColor = RGB(114,28,36);
     HWND settingsTitle = nullptr, statusTitle = nullptr, matchText = nullptr, feedback = nullptr, footer = nullptr;
     HWND stageLabels[4]{}, stageHelp[4]{}, stageNumbers[4]{};
     HWND kindCountLabel = nullptr;
@@ -352,6 +353,7 @@ struct View {
     }
 
     void show_message(const MutationFeedback& m) {
+        feedbackColor = m.success ? RGB(21,87,36) : m.unknown ? RGB(133,100,4) : RGB(114,28,36);
         resultMessage = W(m.message); set_text(feedback, resultMessage); InvalidateRect(feedback, nullptr, TRUE);
     }
 
@@ -430,7 +432,7 @@ LRESULT CALLBACK panel_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp; HWND control = (HWND)lp;
         if (control == self->reason || control == self->notice) SetTextColor(dc, control == self->reason ? RGB(133,100,4) : RGB(108,117,125));
-        else if (control == self->feedback) SetTextColor(dc, RGB(114,28,36));
+        else if (control == self->feedback) SetTextColor(dc, self->feedbackColor);
         else SetTextColor(dc, RGB(73,80,87));
         SetBkMode(dc, TRANSPARENT); return (LRESULT)GetStockObject(NULL_BRUSH);
     }
