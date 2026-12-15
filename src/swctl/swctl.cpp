@@ -171,7 +171,6 @@ static int cmd_inject(int argc, char** argv) {
         else dll = u8path::from_acp(argv[i]);
     }
     if (dll.empty()) dll = injector::default_dll_path();
-    if (!injector::is_admin()) fprintf(stderr, "warning: not running as administrator; OpenProcess will likely fail\n");
     if (!pid) {   // no --pid: the first matching process found (several may be running)
         pid = injector::find_pid(exe);
         if (!pid && wait) { printf("waiting for %s...", exe); fflush(stdout);
