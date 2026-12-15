@@ -140,7 +140,7 @@ WebMap の `data{…}`：`batches`・`samples`（受け取った記録）・`fed
 `ignored`（未使用の `bp` 欄を含む束の数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、`fakeOrdersBatches`（fake 命令欄を処理した束）・`fakeOrdersInvalid`（不正な fake 命令欄）・`fakeOrdersDespawn`（消滅により除いた命令数）、K は `offsetKnown` `offset` `source`
 （`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（WebMap の位置を使っているか。K が決まればすぐ使う。直近2分に照合が合わなくなった車両が2台以上あり、合った車両より多いときだけ使わない）・
 `vehMatched`（直近2分に照合が合った車両の数）・`vehBadRecent`（直近2分に照合が3回続けて合わなくなった車両の数）・`vehMatchedMoving`（照合が合ったとき動いていた車両）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
-`dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindVehicles`（一覧の台数）・`kindUpdates`・`kindSkipped`、
+`dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindVehicles`（一覧の台数）・`kindUpdates`・`kindSkipped`・`kindDroneVehicles`（無人機の台数、無人機の一覧を受け取った後だけ）、
 中継側で受け入れなかった数の `addonSamples`（受け入れた）・`addonNoTmpl`・`addonIdle`・`addonHeavy`・`addonOld`、
 `addonDropped`（使うのをやめて捨てた履歴）・`addonGone`（その人に車両が届かなくなって足さなかった数）・`addonStale`（1秒アドオンの位置が来ず捨てた履歴。Bridge が止まった）・
 `addonHandback`（ゲームの位置に戻った履歴）・`emptyStops`（履歴が空になって止めた中継）・`receiveAgeMs`（最後に処理した姿勢束からの経過。受信前は省略）・`sentEntries`（Steam が受理した WebMap 由来の追記数）・`lastSentAgeMs`（最後に受理された追記からの経過。未送信なら省略）。配信の計数は診断専用で、中継の判断には使いません。
@@ -212,7 +212,7 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 ## `addon.poses`
 
 WebMap プラグインに登録された命令です（Bridge が送ります）。WebMap プラグインがロードされていると車両の姿勢を受け取り、K（Bridge の tc からワールド tick への差）が決まり、
-ゲームの送る位置と照合が取れた後は、遠くの車両の中継の元データになります。六つの種類設定 `webmap.addonMissile`、`webmap.addonShip`、`webmap.addonTank`、`webmap.addonSub`、`webmap.addonAir`、`webmap.addonOther` のどれかが ON なら、その種類に合う車両を使います。全て OFF にすると WebMap 所有の外部履歴を破棄し、その後の束は中継に追加しません。WebMap プラグインがなければ通常の unknown-command 応答です。
+ゲームの送る位置と照合が取れた後は、遠くの車両の中継の元データになります。七つの種類設定 `webmap.addonMissile`、`webmap.addonDrone`、`webmap.addonShip`、`webmap.addonTank`、`webmap.addonSub`、`webmap.addonAir`、`webmap.addonOther` のどれかが ON なら、その種類に合う車両を使います。全て OFF にすると WebMap 所有の外部履歴を破棄し、その後の束は中継に追加しません。WebMap プラグインがなければ通常の unknown-command 応答です。
 
 ```
 → {"cmd":"addon.poses","ep":3,"tc":12000,"fl":0,"data":[[16,4011.7,9.6,-5934.8,0,0.7,0,0.7]]}
@@ -233,11 +233,11 @@ WebMap プラグインに登録された命令です。車両の種類の一覧�
 一度も来ていないときは、すべての車両が「Other」です（`webmap.addonOther` が ON のときだけ使います）。
 
 ```
-→ {"cmd":"addon.kinds","Missile":[16,17],"Ship":[3],"Tank":[],"SubMarine":[],"AirCraft":[9]}
+→ {"cmd":"addon.kinds","Missile":[16,17],"Drone":[5],"Ship":[3],"Tank":[],"SubMarine":[],"AirCraft":[9]}
 ← {"ok":true,"vehicles":4}
 ```
 
-種類ごとの ON / OFF は設定 `webmap.addonMissile` `webmap.addonShip` `webmap.addonTank` `webmap.addonSub` `webmap.addonAir` `webmap.addonOther` で決めます（既定はミサイルだけ ON）。
+種類ごとの ON / OFF は設定 `webmap.addonMissile` `webmap.addonDrone` `webmap.addonShip` `webmap.addonTank` `webmap.addonSub` `webmap.addonAir` `webmap.addonOther` で決めます（既定はミサイルと無人機が ON、ほかは OFF）。無人機 `webmap.addonDrone` は一覧の `Drone` 配列で車両を分けます。
 
 ## `relay.set`
 

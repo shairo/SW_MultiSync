@@ -51,11 +51,11 @@ WebMap と FakeMissile は画面入口を含むため `swplugin_describe`、`swp
 
 ## WebMap
 
-`plugins\webmap.dll` はオプションのサンプルプラグインです。`addon.poses` と `addon.kinds` の IPC 形式は維持しています。`addonPoses` の親設定はなく、`addonMissile`、`addonShip`、`addonTank`、`addonSub`、`addonAir`、`addonOther` の六つの種類設定で投入を制御します。六つ全てを ON から OFF にしたとき WebMap の外部履歴を破棄し、以後の束を中継に投入しません。照合・信頼・中継の動作は従来どおりです。
+`plugins\webmap.dll` はオプションのサンプルプラグインです。`addon.poses` と `addon.kinds` の IPC 形式は維持しています。`addonPoses` の親設定はなく、`addonMissile`、`addonDrone`、`addonShip`、`addonTank`、`addonSub`、`addonAir`、`addonOther` の七つの種類設定で投入を制御します。七つ全てを ON から OFF にしたとき WebMap の外部履歴を破棄し、以後の束を中継に投入しません。照合・信頼・中継の動作は従来どおりです。
 
 診断値には最後に処理した束までの `receiveAgeMs`、Steam が受理した WebMap 由来の追記数 `sentEntries`、最後の受理からの `lastSentAgeMs` が含まれます。受信前の `receiveAgeMs` と未送信の `lastSentAgeMs` は省略されます。これらの計数は診断用で、中継判断には使いません。
 
-WebMap 製品版 **1.1.0** は `webmap.fake_orders` **1.0.0** の読み取り専用表を提供します。宣言は [fake_orders_api.h](plugins/webmap/fake_orders_api.h) にあります。受理した `addon.poses` 束から `al=[[F,T],…]`、`pk=[[F,S],…]`、`fk=[F,…]` を置き換えます。各 ID は `1..UINT32_MAX-1`、各一覧は128件、車両 ID の和集合も128件までです。省略は空として扱い、不正な fake 欄はその束の三一覧を空にします。位置データの受理結果は変えません。
+WebMap 製品版 **1.2.0** は `webmap.fake_orders` **1.0.0** の読み取り専用表を提供します。宣言は [fake_orders_api.h](plugins/webmap/fake_orders_api.h) にあります。受理した `addon.poses` 束から `al=[[F,T],…]`、`pk=[[F,S],…]`、`fk=[F,…]` を置き換えます。各 ID は `1..UINT32_MAX-1`、各一覧は128件、車両 ID の和集合も128件までです。省略は空として扱い、不正な fake 欄はその束の三一覧を空にします。位置データの受理結果は変えません。
 
 `plugins\fakemissile.dll` は製品版 **1.1.0** です。サーバー ABI 1.1 と `SWPLUGIN_CAP_APPEARANCE`、GUI ABI 1.0 を使い、必須依存 `webmap >= 1.0.0` を宣言します。初期化時に `webmap.fake_orders` の版と表サイズを検査します。WebMap と同じサーバー側 `plugins\` に置くと、受理済みの命令から `FOLLOW`、`SELF_OFFSET` の見え方ルールを登録します。GUI の専用画面を使う場合は、サーバー側と同じ製品版の DLL を GUI 実行ファイルの `plugins\` にも置きます。サーバーと GUI が使う DLL の製品版は完全一致が必要です。
 
