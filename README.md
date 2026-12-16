@@ -12,7 +12,7 @@
 - `SWMultiSync.exe` — 操作用 GUI
 - `swctl.exe` — CLI（引数なし実行で一覧表示）
 - `swhook.dll` — サーバーに注入される本体
-- `plugins\` — 任意の連携プラグイン DLL。標準 ZIP に WebMap DLL は含まれません
+- `plugins\` — 任意の連携プラグイン DLL。標準 ZIP にプラグイン DLL は含まれません（WebMap・FakeMissile は各リポジトリにあります。[plugin-api.md](plugin-api.md)）
 - 操作は全て `127.0.0.1` のローカルTCP経由で統一（[ipc-protocol.md](ipc-protocol.md)）
 
 ## ビルド

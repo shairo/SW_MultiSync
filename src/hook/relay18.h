@@ -353,7 +353,7 @@ inline void end_run(State& st, Pair& pr, uint8_t why, bool snapped) {
     st.cnt.pairsStopped++; if (snapped) st.cnt.snapsStop++;
     if (why < 4) st.cnt.stopWhy[why]++;
 }
-// A vehicle a plug-in appearance rule drives (FakeMissile's fake): appearance.h alone decides what every recipient is
+// A vehicle a plug-in appearance rule drives (e.g. FakeMissile's fake): appearance.h alone decides what every recipient is
 // shown, so the relay neither appends its real pose nor rewrites its native entries. appearance.h edits the fake only
 // when it is due, so a real pose the relay appended between those edits would show the fake back at its parking spot
 // (0.2.x overwrote every fake record last, the relay's included). A run of the fake is left as it is, not ended: the

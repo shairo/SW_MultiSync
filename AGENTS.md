@@ -16,7 +16,7 @@ seconds. Server-side only; clients are unmodified.
 - [protocol.md](protocol.md) + [protocol/](protocol/) — record-level wire protocol; [protocol/transport.md](protocol/transport.md)
   for frame header / channels / fragmentation. Length rules: `tools/swcap/Records.cs` is the source of truth.
 - [ipc-protocol.md](ipc-protocol.md) — control-plane (IPC) commands.
-- [plugin-api.md](plugin-api.md) — native plug-in ABI, callback contract, versions and WebMap plug-in settings.
+- [plugin-api.md](plugin-api.md) — native plug-in ABI, callback contract, versions; links to the plug-in repositories.
 - [tools/swcap/README.md](tools/swcap/README.md) — capture analysis playbook; [tools/swcap/FORMAT.md](tools/swcap/FORMAT.md) — `.swcap` container.
 - [README.md](README.md) — end-user overview; `packaging/README_*.txt` ships in the zip.
 
@@ -41,10 +41,9 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 - `src/common/` — `version.h` (single version string) and `json.h` (dependency-free writer +
   reader), shared by the DLL and the C++ clients; `ipc_client.h` is the shared IPC client.
 - `src/pluginapi/swplugin.h` and `swplugin_gui.h` — independent server and GUI native plug-in ABIs.
-  `plugins/` contains independently built plug-in DLLs; `plugins/webmap/` (`webmap_gui.cpp`,
-  `webmap_gui_logic.h`) is the WebMap implementation and must not be linked into the hook DLL.
-- `plugins/webmap/` also provides the `fake_orders` interface (`fake_orders_api.h`); `plugins/fakemissile/` consumes it.
-  Both plug-in DLLs are independent and must not be linked into the hook DLL.
+  Plug-ins live in their own repositories (SW_MultiSync-WebMap, SW_MultiSync-FakeMissile), vendor these headers
+  and are built and tested there; their compatibility tests take this checkout as `CORE_ROOT`. Nothing here may
+  depend on a particular plug-in; the core tests use the small test plug-ins in `tools/rectest/`.
 - `src/inject/` — `injector.h` (shared LoadLibrary-via-CreateRemoteThread core) and the tiny
   `inject.exe` wrapper around it.
 - `src/swctl/` — `swctl.exe`, the CLI client: inject, status/peers/vehicles/watch, relay, capture,
@@ -63,11 +62,12 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
 - `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` applies `rec.h` to real captures
   (type-8 and msgType 18 walk rates); `test_relay18` replays `relay18.h` over a capture and checks
   every added / rewritten entry (must print `RESULT: ok`); `test_appearance` covers transactional appearance edits;
-  `test_fakemissile` loads WebMap and FakeMissile DLLs and replays fake orders; `test_t18` checks `debug.t18` edits;
+  `test_t18` checks `debug.t18` edits;
   `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring; `test_dist` pairs 0x81
   dETA with recipient-vehicle distance (old captures only, see protocol/sync.md). GUI plug-in checks
-  use `test_swplugin_gui_abi.c`, `test_plugin_gui_host.cpp`, and `test_webmap_gui.cpp`, launched by
-  `tools/rectest/plugin_gui_tests.bat`. Build each from a
+  use `test_swplugin_gui_abi.c` and `test_plugin_gui_host.cpp`, launched by
+  `tools/rectest/plugin_gui_tests.bat`; plug-in loading, dependencies and config files use the test plug-ins
+  of `test_badplugin.cpp` through `tools/rectest/plugin_dllload.bat`; `relay_baseline.sh` compares `test_relay18` dumps. Build each from a
   vcvars64 shell: `cl /std:c++17 /O2 /EHsc /utf-8 /Fe:build\test_x.exe tools\rectest\test_x.cpp`.
 - Server tag numbering changed twice (protocol.md top): captures from the 2026-11 update up to game v1.15.27 need
   `--pre1528`, captures from before the 2026-11 update need `--legacy`, on every `swcap` command and `test_*` tool.

@@ -30,8 +30,6 @@
 | [`stats.get`](#statsget) | `status` + プレイヤー一覧 |
 | [`peers.get`](#peersget) | プレイヤー（接続先）の一覧 |
 | [`vehicles.get`](#vehiclesget) | 車両の一覧 |
-| [`addon.poses`](#addonposes) | WebMap アドオンの車両の姿勢（中継の元データ） |
-| [`addon.kinds`](#addonkinds) | アドオンの元データを使う車両の種類 |
 | [`relay.set`](#relayset) | 同期改善の ON / OFF |
 | [`capture.start` / `capture.stop` / `capture.mark`](#capturestart--capturestop--capturemark) | 通信の記録（.swcap） |
 | [`config.get`](#configget) | 設定の値と、項目の説明・初期値 |
@@ -132,114 +130,18 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 | `deferredSameTick` | 同じ tick にゲーム自身の位置が出ていたので1 tick 遅らせた数 |
 | `stopOff` `stopNoData` `stopIdle` | やめた理由ごとの数：OFF にした / 足すもの（本物も予測も）がなくなった / 車両が止まった |
 
-**`appearanceStats{…}`** — FakeMissile などの見え方ルールと、Steam が受け付けた変更の内訳です。`rules` は現在登録中、`appliedPairs` は受け手別に反映済み、`pendingReleasePairs` は通常姿勢への復帰待ちです。`rewritten`、`appended`、`snaps`、`restored`、`expired` は累計です。`skippedNoTemplate`、`skippedNoTarget`、`skippedBudget`、`skippedLimit`、`sendFailures` は送信できなかった理由別の累計です。`skippedNoTemplate` は、足すべき F のひな形（その受け手が受け取った F の msgType 18 の記録）がなかった回数です。`skippedNotInFrame` は、チャネル 2 のフレームに F が入っていなかったため、そのフレームでは書き換えなかった回数です（眠っている F はほとんど入らないので、よく増えます。異常のしるしではありません）。
+**`appearanceStats{…}`** — プラグインが登録した見え方ルール（[plugin-api.md](plugin-api.md)）と、Steam が受け付けた変更の内訳です。`rules` は現在登録中、`appliedPairs` は受け手別に反映済み、`pendingReleasePairs` は通常姿勢への復帰待ちです。`rewritten`、`appended`、`snaps`、`restored`、`expired` は累計です。`skippedNoTemplate`、`skippedNoTarget`、`skippedBudget`、`skippedLimit`、`sendFailures` は送信できなかった理由別の累計です。`skippedNoTemplate` は、足すべき F のひな形（その受け手が受け取った F の msgType 18 の記録）がなかった回数です。`skippedNotInFrame` は、チャネル 2 のフレームに F が入っていなかったため、そのフレームでは書き換えなかった回数です（眠っている F はほとんど入らないので、よく増えます。異常のしるしではありません）。
 
 **`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
 
-**`plugins[]`** は有効化順の項目、その後に失敗・隔離された候補が続く配列です。項目には `file`、取得できた場合は `id`・`name`・`version`・`abiMajor`・`abiMinor`、`state` と `reasonCode` があります。有効項目は登録済み `commands[]`、診断行 `rows:[{key,label,value}]`、プラグイン固有 `data{}`、設定ファイルの `{state,message}`、依存 `dependencies[]` を持ちます。`state` は `active`、`failed`、実行中に隔離した `disabled` です。失敗の機械判定は `reasonCode` を使います。`status.plugins[]` と `stats.get.plugins[]` の形は同じです。プラグインがない場合は空配列です。WebMap の診断値は `id:"webmap"` の要素にあります。
-
-WebMap の `data{…}`：`batches`・`samples`（受け取った記録）・`fed`（中継に渡した数）・`bad`（読めなかった記録）・`badQuat`（四元数の長さが 0.9〜1.1 の外で捨てた記録。読み取りの失敗）・
-`ignored`（未使用の `bp` 欄を含む束の数）・`staleBatches`（遅れて届いた束）・`epChanges`・`resets`、`fakeOrdersBatches`（fake 命令欄を処理した束）・`fakeOrdersInvalid`（不正な fake 命令欄）・`fakeOrdersDespawn`（消滅により除いた命令数）、K は `offsetKnown` `offset` `source`
-（`arrival` / `matched` / `matched-override`）、`arrivalSamples`・`votes`、`trusted`（WebMap の位置を使っているか。K が決まればすぐ使う。直近2分に照合が合わなくなった車両が2台以上あり、合った車両より多いときだけ使わない）・
-`vehMatched`（直近2分に照合が合った車両の数）・`vehBadRecent`（直近2分に照合が3回続けて合わなくなった車両の数）・`vehMatchedMoving`（照合が合ったとき動いていた車両）、`quatOrder`・`quatHits[4]`（照合が合った四元数の並べ方）、`matchOk`・`matchBad`・`matchBand`、
-`dMin`・`dMedian`（一致の距離 m、直近64件）・`dotMedian`、`vehBad`（照合が外れて止まっている車両）・`pending`、`kindsKnown`・`kindVehicles`（一覧の台数）・`kindUpdates`・`kindSkipped`・`kindDroneVehicles`（無人機の台数、無人機の一覧を受け取った後だけ）、
-中継側で受け入れなかった数の `addonSamples`（受け入れた）・`addonNoTmpl`・`addonIdle`・`addonHeavy`・`addonOld`、
-`addonDropped`（使うのをやめて捨てた履歴）・`addonGone`（その人に車両が届かなくなって足さなかった数）・`addonStale`（1秒アドオンの位置が来ず捨てた履歴。Bridge が止まった）・
-`addonHandback`（ゲームの位置に戻った履歴）・`emptyStops`（履歴が空になって止めた中継）・`receiveAgeMs`（最後に処理した姿勢束からの経過。受信前は省略）・`sentEntries`（Steam が受理した WebMap 由来の追記数）・`lastSentAgeMs`（最後に受理された追記からの経過。未送信なら省略）。配信の計数は診断専用で、中継の判断には使いません。
-
-## `stats.get`
-
-`status` の内容に、`peers.get` の `peers[]` を足したものです。1回で両方ほしいときに使います。
-
-## `peers.get`
-
-DLL が見ているプレイヤー（Steam の接続先）の一覧です。
-
-```
-→ {"cmd":"peers.get"}
-← {"ok":true,"nowMs":99054375,"peers":[{"steamId":76561197994178477,"name":"","connected":true,
-   "firstSeenMs":99047000,"lastSeenMs":99054359,"lastTick":959341,
-   "sendCount":460,"sendBytes":19089,"sendFail":0,"sendFailBytes":0,"lastFailRc":0,
-   "recvCount":461,"recvBytes":16004,"injSends":0,"injBytes":0,"injRecords":0,
-   "type8":460,"walkFull":460,"walkPartial":0,"vehicles":0,"type3":461,"rwalkFull":461,"rwalkPartial":0,
-   "sync":{"clientTick":959308,"clientTps":62,"framesBehind":4,"tickLag":5,"hbMs":99053921},
-   "pos":[4097,9.45174,-5919.74],"posMs":99054343}]}
-```
-
-| 項目 | 内容 |
-|---|---|
-| `steamId` | SteamID64 |
-| `name` | ゲーム内のプレイヤー名。参加時の要求から取ります。DLL を入れる前に参加した人は、最初のチャットで分かるまで `""` |
-| `connected` | 接続中か。切断の合図（ch15）か、5 秒間通信がないと `false`。10 分以上通信がないと一覧から消えます |
-| `firstSeenMs` `lastSeenMs` | 最初と最後に通信した時刻（`nowMs` と比べる） |
-| `lastTick` | 最後に送ったワールド tick |
-| `sendCount` `sendBytes` | ゲーム自身がこの人に送り、Steam が受け付けた数とバイト数 |
-| `sendFail` `sendFailBytes` `lastFailRc` | Steam が送信を断った数、そのバイト数、最後の結果コード。送信待ちがいっぱいで断られると（25）ゲームが同じデータをすぐ送り直すので、これは実際の通信量ではありません |
-| `recvCount` `recvBytes` | この人から受けた数とバイト数 |
-| `injSends` `injBytes` `injRecords` | 同期改善で足した送信の数、バイト数、位置の数 |
-| `type8` `walkFull` `walkPartial` | この人への毎 tick の送信の数と、読み取れた / 途中までだった数 |
-| `type3` `rwalkFull` `rwalkPartial` | この人からの送信（msgType 3）の数と、読み取れた / 途中までだった数 |
-| `vehicles` | この人に位置が届いている車両の数 |
-| `pos[3]` `posMs` | プレイヤーの最後の位置（x, y, z）とその時刻。まだ分からなければ項目がありません |
-| `sync{…}` | クライアントが約1秒ごとに報告する同期の状態。最初の報告までは項目がありません |
-
-`sync` の中身：`clientTick`（クライアントが計算し終えた tick。参加直後の読み込み中は 0）、`clientTps`、
-`framesBehind`（ゲーム内のプレイヤー一覧の「+N f」と同じ）、`tickLag`（報告が届いた時点の `lastTick − clientTick`）、
-`hbMs`（報告の時刻。数秒以上古ければ当てにしない）。
-
-## `vehicles.get`
-
-サーバーがだれかに位置を送っている車両の一覧です。ゲームの車両位置の送信（msgType 18）から作っています。
-
-```
-→ {"cmd":"vehicles.get"}
-← {"ok":true,"nowMs":99054375,"vehicles":[{"id":16,"tick":12521,"pos":[4011.7,9.6,-5934.8],
-   "rot":[0,0.7,0,0.7],"bodies":8,"heavy":0,"srcGap":5,"group":16,
-   "feeds":[{"steamId":76561197994178477,"gap":5,"tick":12521,"relayed":false}]}]}
-```
-
-| 項目 | 内容 |
-|---|---|
-| `id` | 車両 ID |
-| `tick` | いちばん新しい位置のワールド tick |
-| `pos[3]` `rot[4]` | 車両の基準になるボディの位置（x, y, z）と向き（四元数 x, y, z, w） |
-| `bodies` `heavy` | ボディの数と、基準のボディの番号 |
-| `srcGap` | この車両がだれかに送られているいちばん細かい間隔（tick）。0 = どこでも止まっている |
-| `group` | スポーンのグループ ID（いくつかの車両を一度に出したとき共通）。DLL を入れてから出た車両だけ |
-| `feeds[]` | この車両の位置が届いている受け手 |
+**`plugins[]`** は有効化順の項目、その後に失敗・隔離された候補が続く配列です。項目には `file`、取得できた場合は `id`・`name`・`version`・`abiMajor`・`abiMinor`、`state` と `reasonCode` があります。有効項目は登録済み `commands[]`、診断行 `rows:[{key,label,value}]`、プラグイン固有 `data{}`、設定ファイルの `{state,message}`、依存 `dependencies[]` を持ちます。`state` は `active`、`failed`、実行中に隔離した `disabled` です。失敗の機械判定は `reasonCode` を使います。`status.plugins[]` と `stats.get.plugins[]` の形は同じです。プラグインがない場合は空配列です。`data{}` と `rows` の中身は各プラグインの仕様（[plugin-api.md](plugin-api.md) の「公開されているプラグイン」）にあります。
 
 `feeds[]` の中身：`steamId`、`gap`（その人への送信間隔＝距離の目安。16447 は停止中）、`tick`（その人への最後の位置の tick）、
 `relayed`（同期改善で中継中か）。見え方規則が関係する場合は `appearanceState` が `pending` / `applied` / `releasing`、確定済みの送信 tick が `appearanceTick` に入ります。すべての受け手から消えると、車両は一覧から消えます。
 
-## `addon.poses`
+## プラグインのコマンド
 
-WebMap プラグインに登録された命令です（Bridge が送ります）。WebMap プラグインがロードされていると車両の姿勢を受け取り、K（Bridge の tc からワールド tick への差）が決まり、
-ゲームの送る位置と照合が取れた後は、遠くの車両の中継の元データになります。七つの種類設定 `webmap.addonMissile`、`webmap.addonDrone`、`webmap.addonShip`、`webmap.addonTank`、`webmap.addonSub`、`webmap.addonAir`、`webmap.addonOther` のどれかが ON なら、その種類に合う車両を使います。全て OFF にすると WebMap 所有の外部履歴を破棄し、その後の束は中継に追加しません。WebMap プラグインがなければ通常の unknown-command 応答です。
-
-```
-→ {"cmd":"addon.poses","ep":3,"tc":12000,"fl":0,"data":[[16,4011.7,9.6,-5934.8,0,0.7,0,0.7]]}
-← {"ok":true,"records":1,"fed":1,"offsetKnown":true,"offset":987654}
-```
-
-- `tc`（必須）：アドオンの tick。`data`（必須）：`[車両ID, x, y, z, qx, qy, qz, qw]` の配列（ゲームの body0 と同じ軸・向き）。
-- `ep`（任意）：アドオンの世代。変わると K を決め直します。`fl`（任意）：`0` = 送るものが溜まっていなかった（到着時刻から K を推定する材料）。
-- `records`：読めた車両の数。`fed`：中継に渡した数（K が決まり、照合が取れ、その車両の種類が ON で、照合が外れていない場合だけ）。
-- `offsetKnown` / `offset`：今の K。
-- `al` は alias の `[F,T]`、`pk` は船下待機の `[F,S]`、`fk` は自車下待機の `F` の配列です。受理した束ごとに三種類とも置き換え、省略は空として扱います。各配列は128件、F の和集合も128車両までです。範囲外 ID、要素数・型の不一致、自己 alias、同種同一 F の異なる対象があれば、その束の fake 命令だけを空にして `status.plugins[]` の WebMap `data.fakeOrdersInvalid` を加算します。`bp` は読み捨てです。FakeMissile が有効で、WebMap との依存が解決している場合、命令は alias → park → standby の順で選ばれます。WebMap の種類別位置投入設定とは独立しています。
-- 1行は 64 KB まで（おおむね 500 台分）。超えると接続を切られます。
-- 形式が違うと `{"ok":false,"error":"need tc and data[[id,x,y,z,qx,qy,qz,qw],...]"}`。
-
-## `addon.kinds`
-
-WebMap プラグインに登録された命令です。車両の種類の一覧（MapViewer 由来、Bridge が送ります）を毎回まるごと置き換えます。一覧にない車両は「そのほか」です。
-一度も来ていないときは、すべての車両が「Other」です（`webmap.addonOther` が ON のときだけ使います）。
-
-```
-→ {"cmd":"addon.kinds","Missile":[16,17],"Drone":[5],"Ship":[3],"Tank":[],"SubMarine":[],"AirCraft":[9]}
-← {"ok":true,"vehicles":4}
-```
-
-種類ごとの ON / OFF は設定 `webmap.addonMissile` `webmap.addonDrone` `webmap.addonShip` `webmap.addonTank` `webmap.addonSub` `webmap.addonAir` `webmap.addonOther` で決めます（既定はミサイルと無人機が ON、ほかは OFF）。無人機 `webmap.addonDrone` は一覧の `Drone` 配列で車両を分けます。
+プラグインは IPC のコマンドを登録できます（例: WebMap の `addon.poses`・`addon.kinds`）。登録されたコマンドの形は各プラグインの仕様（[plugin-api.md](plugin-api.md) の「公開されているプラグイン」）にあります。プラグインがないときは通常の unknown-command 応答です。
 
 ## `relay.set`
 
@@ -292,7 +194,7 @@ WebMap プラグインに登録された命令です。車両の種類の一覧�
 | `fields[].label` | プラグイン設定の日本語表示名 |
 | `fields[].min` `max` `gui` | プラグイン設定の範囲と GUI 表示の有無 |
 
-プラグイン設定の `config` キーは `webmap.addonTank` のような `<plugin-id>.<key>` です。値は `plugins\<id>.ini` に保存されます。UTF-8（先頭 BOM 可）、無節の `key = value` 形式で、未知の行とコメントは保存時に保たれます。旧ルートキーや `[mod.<id>]` 節は読み込みません。
+プラグイン設定の `config` キーは `example.level` のような `<plugin-id>.<key>` です。値は `plugins\<id>.ini` に保存されます。UTF-8（先頭 BOM 可）、無節の `key = value` 形式で、未知の行とコメントは保存時に保たれます。旧ルートキーや `[mod.<id>]` 節は読み込みません。
 
 各項目の意味は [swhook.ini](swhook.ini) のコメントにもあります。
 
@@ -303,10 +205,10 @@ WebMap プラグインに登録された命令です。車両の種類の一覧�
 ```
 → {"cmd":"config.set","key":"gap","value":4}
 ← {"ok":true,"key":"gap","value":4,"startupOnly":false}
-→ {"cmd":"config.set","key":"webmap.addonTank","value":1}
-← {"ok":true,"key":"webmap.addonTank","value":1,"startupOnly":false}
-→ {"cmd":"config.set","plugin":"webmap","defaults":true}
-← {"ok":true,"plugin":"webmap","config":{"webmap.addonMissile":1,"webmap.addonShip":0,...}}
+→ {"cmd":"config.set","key":"example.level","value":7}
+← {"ok":true,"key":"example.level","value":7,"startupOnly":false}
+→ {"cmd":"config.set","plugin":"example","defaults":true}
+← {"ok":true,"plugin":"example","config":{"example.enabled":1,"example.level":5,...}}
 ```
 
 - `value` は数値です。型・範囲が合わない値は拒否されます。
@@ -322,7 +224,7 @@ WebMap プラグインに登録された命令です。車両の種類の一覧�
 
 ```
 → {"cmd":"config.root","dir":"C:\\...\\SW_MultiSync"}
-← {"ok":true,"keys":12,"instance":"...","configDir":"C:\\...\\SW_MultiSync","swhookIni":"loaded","startupApplied":false,"pluginResults":[{"id":"webmap","state":"ok","changed":true}],"config":{...}}
+← {"ok":true,"keys":12,"instance":"...","configDir":"C:\\...\\SW_MultiSync","swhookIni":"loaded","startupApplied":false,"pluginResults":[{"id":"example","state":"ok","changed":true}],"config":{...}}
 ← {"ok":false,"error":"config_root_invalid","message":"...","configDir":"<今のフォルダー>","instance":"..."}
 ```
 
@@ -341,7 +243,7 @@ WebMap プラグインに登録された命令です。車両の種類の一覧�
 
 ```
 → {"cmd":"config.reload"}
-← {"ok":true,"keys":15,"pluginResults":[{"id":"webmap","state":"ok","changed":true}],"config":{...}}
+← {"ok":true,"keys":15,"pluginResults":[{"id":"example","state":"ok","changed":true}],"config":{...}}
 → {"cmd":"config.save"}
 ← {"ok":true,"path":"C:\\...\\swhook.ini"}
 ```

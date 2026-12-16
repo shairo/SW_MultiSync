@@ -1210,7 +1210,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 lv_get(n->hwndFrom, i, 0, key, 128); lv_get(n->hwndFrom, i, 1, val, 64);
                 lv_get(n->hwndFrom, i, 2, type, 64); lv_get(n->hwndFrom, i, 3, help, 512);
                 SetWindowTextW(H(ID_PLUGIN_NAME), key); SetWindowTextW(H(ID_PLUGIN_EDIT), val);
-                auto h = g_pluginHelp.find(key);   // the plug-in's own description, as WebMap's screen shows it
+                auto h = g_pluginHelp.find(key);   // the plug-in's own description, as its own screen shows it
                 std::wstring text = std::wstring(help) + L"（" + type + L"）";
                 if (h != g_pluginHelp.end() && !h->second.empty()) text += L"\r\n" + h->second;
                 set(ID_PLUGIN_HELP, text);
