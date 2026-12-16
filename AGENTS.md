@@ -49,7 +49,7 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
   `inject.exe` wrapper around it.
 - `src/swctl/` — `swctl.exe`, the CLI client: inject, status/peers/vehicles/watch, relay, capture,
   config. Reference implementation of `src/common/ipc_client.h`.
-- `src/gui/` — `SWMultiSync.exe`, the Win32 GUI (no deps, requireAdministrator manifest): watches
+- `src/gui/` — `SWMultiSync.exe`, the Win32 GUI (no deps, asInvoker manifest: admin only if server64 runs elevated): watches
   for server64.exe, auto-injects, then polls the DLL over IPC. Startup-only keys (`relay`,
   `capture`, `ipcPort`, `autoInject`, `pluginsEnabled`) are edited on its startup tab by reading/writing swhook.ini
   directly via `config.h`; everything else goes through IPC. `plugin_gui_host.h` loads a protected

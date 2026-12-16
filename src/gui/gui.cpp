@@ -5,8 +5,9 @@
 //
 // Layout: a fixed, DPI-scaled window with three tabs — Status (injection state + inject, sync toggle, traffic, players,
 // vehicles), Settings (every config knob, editable, save/reload ini), Log/Capture.
-// Requires administrator (manifest below) because injecting into server64 (OpenProcess +
-// CreateRemoteThread) needs it.
+// Runs unelevated (asInvoker, build.bat): injecting into a server64 started by the same user needs
+// no admin. Only a server running elevated / as another user refuses; then we ask the user to
+// start the GUI as administrator (kDeniedMsg).
 #include "../common/ipc_client.h"   // winsock2 before windows.h
 #include "../inject/injector.h"
 #include "../common/version.h"
@@ -900,14 +901,23 @@ static void copy_text(const std::wstring& t) {
 }
 
 // ---------------------------------------------------------------- polling
+static const wchar_t* kDeniedMsg =
+    L"サーバーへの組み込みが拒否されました（権限不足）。\n"
+    L"サーバー（server64.exe）が管理者権限で動いている可能性があります。\n"
+    L"SWMultiSync.exe を右クリック →「管理者として実行」で起動し直してください。";
+static DWORD g_deniedPid = 0;   // auto-inject retries every poll: show the dialog once per server process
+
 static void poll() {
     const bool linkedBefore = g_c.connected();   // before this poll's requests: a connection made now is a new one
     DWORD pid = injector::find_pid("server64.exe");
     if (pid && injector::has_module(pid, "swhook.dll")) g_injectedPid = pid;   // however it got there
     else if (pid && g_autoInject && pid != g_injectedPid) {
-        std::string err;
-        if (injector::inject(pid, g_dllPath, err) != injector::Failed) g_injectedPid = pid;
-        if (!err.empty()) g_lastErr = W(err);                // result shows up via the status line
+        std::string err; bool denied = false;
+        if (injector::inject(pid, g_dllPath, err, &denied) != injector::Failed) g_injectedPid = pid;
+        if (denied) {
+            g_lastErr = L"組み込み失敗: 権限不足。GUIを管理者として実行してください";
+            if (g_deniedPid != pid) { g_deniedPid = pid; MessageBoxW(g_wnd, kDeniedMsg, L"SWMultiSync", MB_ICONWARNING); }
+        } else if (!err.empty()) g_lastErr = W(err);         // result shows up via the status line
     }
     if (!pid) { g_c.close(); g_port = config::g_cfg.ipcPort; }   // server gone: next DLL will use the ini's port
     std::string st = pid ? ipc("status") : "";
@@ -1099,8 +1109,9 @@ static void on_command(int id) {
     case ID_INJECT_BTN: {
         DWORD pid = injector::find_pid("server64.exe");
         if (!pid) { MessageBoxW(g_wnd, L"server64.exe が起動していません。", L"SWMultiSync", MB_ICONINFORMATION); return; }
-        std::string err; injector::Result r = injector::inject(pid, g_dllPath, err);
-        if (r == injector::Failed) MessageBoxW(g_wnd, (L"注入に失敗しました:\n" + W(err)).c_str(), L"SWMultiSync", MB_ICONERROR);
+        std::string err; bool denied = false; injector::Result r = injector::inject(pid, g_dllPath, err, &denied);
+        if (denied) MessageBoxW(g_wnd, kDeniedMsg, L"SWMultiSync", MB_ICONWARNING);
+        else if (r == injector::Failed) MessageBoxW(g_wnd, (L"注入に失敗しました:\n" + W(err)).c_str(), L"SWMultiSync", MB_ICONERROR);
         poll(); break; }
     case ID_RELAY_BTN: ipc("relay.set", g_relay ? "\"enabled\":false" : "\"enabled\":true"); poll(); break;
     case ID_PLUGIN_APPLY: {
@@ -1271,8 +1282,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     // --port N on the command line overrides swhook.ini's ipcPort (the GUI does not read the ini).
     g_dllPath = injector::default_dll_path();
     g_iniPath = injector::exe_dir() + "swhook.ini";
-    if (!injector::is_admin())
-        MessageBoxW(nullptr, L"管理者権限がありません。注入には管理者権限が必要です。\n右クリック →「管理者として実行」で起動してください。", L"SWMultiSync", MB_ICONWARNING);
 
     HDC dc = GetDC(nullptr); g_s = GetDeviceCaps(dc, LOGPIXELSX) / 96.0; ReleaseDC(nullptr, dc);
     NONCLIENTMETRICSW ncm{ sizeof ncm }; SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
