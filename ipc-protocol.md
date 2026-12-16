@@ -16,7 +16,7 @@
 
 ```
 → {"cmd":"ping"}
-← {"ok":true,"version":"0.3.0","protocol":2,"pid":21236,"hooked":true}
+← {"ok":true,"version":"0.3.1","protocol":2,"pid":21236,"hooked":true}
 ```
 
 ## コマンド一覧
@@ -47,7 +47,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 ```
 → {"cmd":"ping"}
-← {"ok":true,"version":"0.3.0","protocol":2,"pid":21236,"hooked":true}
+← {"ok":true,"version":"0.3.1","protocol":2,"pid":21236,"hooked":true}
 ```
 
 | 項目 | 内容 |
@@ -63,7 +63,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 ```
 → {"cmd":"status"}
-← {"ok":true,"version":"0.3.0","protocol":2,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
+← {"ok":true,"version":"0.3.1","protocol":2,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
    "hooked":true,"hookError":"","host":"server64","sendResults":{"1":{"calls":460,"bytes":19089}},
    "relay":false,"capturing":false,"captureFile":"","captureBytes":0,
    "logFile":"C:\\...\\captures\\session_20261213_183839.log","walkFailFile":"",
