@@ -20,13 +20,27 @@ SwResult field(const SwHostApi* h, void* c, SwWriteSink* sink, const char* key, 
     if (str) v.text = text(str);
     SwText k = text(key); return h->write_field(c, sink, &k, &v);
 }
-SwResult config_def(const SwHostApi* h, const char* key, const char* label,
-                    const char* help, double value) {
+SwConfigDef config_bool(const char* key, const char* label, const char* help, double value) {
     SwConfigDef d{}; d.size = sizeof d; d.type = SWPLUGIN_CFG_BOOL; d.flags = SWPLUGIN_CFG_SHOW;
     d.key = text(key); d.label = text(label); d.help = text(help);
     d.default_value = value; d.min_value = 0; d.max_value = 1;
-    return h->register_config(h->host_context, &d);
+    return d;
 }
+// The one table of WebMap's settings: swplugin_config_table exports it and swplugin_init registers it.
+const SwConfigDef* config_items(uint32_t& count) {
+    static const SwConfigDef items[] = {
+        config_bool("addonMissile", "ミサイル", "ミサイルと判定された車両に外部の位置を使います。", 1),
+        config_bool("addonDrone", "無人機", "座席があり、誰も乗っていない航空機に WebMap の位置を使います。", 1),
+        config_bool("addonShip", "船", "船に外部の位置を使います。", 0),
+        config_bool("addonTank", "戦車", "戦車に外部の位置を使います。現在は車体の姿勢が対象です。", 0),
+        config_bool("addonSub", "潜水艦", "潜水艦に外部の位置を使います。", 0),
+        config_bool("addonAir", "航空機", "WebMap の種類一覧で『航空機』に分類された車両に外部の位置を使います。", 0),
+        config_bool("addonOther", "そのほか", "種類の一覧が届くまでは全車両を「そのほか」として扱います。MapViewer を使わない場合は有効にしてください。", 0)
+    };
+    count = (uint32_t)(sizeof items / sizeof items[0]);
+    return items;
+}
+SwVersion plugin_version() { return SwVersion{ sizeof(SwVersion), WEBMAP_VERSION_MAJOR, WEBMAP_VERSION_MINOR, WEBMAP_VERSION_PATCH }; }
 SwResult status_row(const SwHostApi* h, const char* key, const char* label) {
     SwStatusRow r{}; r.size = sizeof r; r.key = text(key); r.label = text(label);
     return h->register_status_row(h->host_context, &r);
@@ -165,9 +179,17 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo
     SwPluginInfo info{}; info.size = sizeof info;
     info.required_major = SWPLUGIN_ABI_MAJOR; info.required_minor = 0;
     info.required_capabilities = SWPLUGIN_CAP_EXTERNAL;
-    info.version = SwVersion{ sizeof(SwVersion), WEBMAP_VERSION_MAJOR, WEBMAP_VERSION_MINOR, WEBMAP_VERSION_PATCH };
+    info.version = plugin_version();
     info.id = text("webmap"); info.name = text("WebMap");
     *out = info; return SWPLUGIN_OK;
+}
+
+extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_config_table(SwConfigTable* out) {
+    if (!out || out->size < sizeof(SwConfigTable)) return SWPLUGIN_E_INVALID;
+    SwConfigTable table{}; table.size = sizeof table;
+    table.items = config_items(table.count);
+    table.id = text("webmap"); table.version = plugin_version();
+    *out = table; return SWPLUGIN_OK;
 }
 
 extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi* host, SwPluginApi* out) {
@@ -192,16 +214,11 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
             SwText t = text(q); SwResult r = host->register_command(host->host_context, &t);
             if (r != SWPLUGIN_OK) return r;
         }
-        const SwResult configs[] = {
-            config_def(host, "addonMissile", "ミサイル", "ミサイルと判定された車両に外部の位置を使います。", 1),
-            config_def(host, "addonDrone", "無人機", "座席があり、誰も乗っていない航空機に WebMap の位置を使います。", 1),
-            config_def(host, "addonShip", "船", "船に外部の位置を使います。", 0),
-            config_def(host, "addonTank", "戦車", "戦車に外部の位置を使います。現在は車体の姿勢が対象です。", 0),
-            config_def(host, "addonSub", "潜水艦", "潜水艦に外部の位置を使います。", 0),
-            config_def(host, "addonAir", "航空機", "WebMap の種類一覧で『航空機』に分類された車両に外部の位置を使います。", 0),
-            config_def(host, "addonOther", "そのほか", "種類の一覧が届くまでは全車両を「そのほか」として扱います。MapViewer を使わない場合は有効にしてください。", 0)
-        };
-        for (SwResult r : configs) if (r != SWPLUGIN_OK) return r;
+        uint32_t configCount = 0; const SwConfigDef* configItems = config_items(configCount);
+        for (uint32_t i = 0; i < configCount; ++i) {
+            SwResult r = host->register_config(host->host_context, &configItems[i]);
+            if (r != SWPLUGIN_OK) return r;
+        }
         const SwResult rows[] = {
             status_row(host, "receive", "受信"), status_row(host, "alignment", "時刻合わせ"),
             status_row(host, "trust", "信頼状態"), status_row(host, "verification", "照合"),

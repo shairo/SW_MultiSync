@@ -22,6 +22,8 @@
 namespace pluginhost {
 
 enum class Phase { none, init, game, ipc, config, status, shutdown, visit };
+// Internal load result (not an ABI value): the plug-in's swplugin_config_table differs from what its init registered.
+constexpr SwResult kConfigTableMismatch = -1000;
 struct Slot;
 struct Host;
 struct ApiContext { Host* host = nullptr; Slot* slot = nullptr; };
@@ -44,6 +46,17 @@ struct ConfigValue {
     std::string key, label, help;
     double def = 0, min = 0, max = 0, value = 0;
 };
+// The registered settings must equal the table swplugin_config_table exported, item by item and in order.
+inline bool same_table(const std::vector<ConfigValue>& registered, const std::vector<pluginconfig::Spec>& expected) {
+    if (registered.size() != expected.size()) return false;
+    for (size_t i = 0; i < registered.size(); ++i) {
+        const ConfigValue& r = registered[i];
+        pluginconfig::Spec s; s.key = r.key; s.label = r.label; s.help = r.help; s.type = r.type; s.flags = r.flags;
+        s.def = r.def; s.min = r.min; s.max = r.max;
+        if (!pluginconfig::same_spec(s, expected[i])) return false;
+    }
+    return true;
+}
 struct Interface {
     std::string name;
     Version version;
@@ -129,7 +142,10 @@ struct Host {
         appearance::set_world(relay.appearances, tick, known, generation);
     }
 
-    SwResult load(const Metadata& meta, SwPluginInit init, const std::wstring& configPath) {
+    // expected: the table the DLL exported without starting it (swplugin_config_table); null only in tests that
+    // skip the table. The load fails with kConfigTableMismatch when the registration differs from it.
+    SwResult load(const Metadata& meta, SwPluginInit init, const std::wstring& configPath,
+                  const std::vector<pluginconfig::Spec>* expected = nullptr) {
         if (!init || slots.size() >= SWPLUGIN_MAX_PLUGINS || nextOwner > SWPLUGIN_MAX_PLUGINS) return SWPLUGIN_E_LIMIT;
         const uint64_t available = SWPLUGIN_CAP_EXTERNAL |
             (meta.requiredMinor >= 1 ? SWPLUGIN_CAP_APPEARANCE : 0);
@@ -154,6 +170,7 @@ struct Host {
             SwResult bad = s.registrationError ? SWPLUGIN_E_INVALID : SWPLUGIN_E_ABI;
             call_shutdown(s); return bad;
         }
+        if (expected && !same_table(s.configs, *expected)) { call_shutdown(s); return kConfigTableMismatch; }
         if (slots.size() >= SWPLUGIN_MAX_PLUGINS) { call_shutdown(s); return SWPLUGIN_E_LIMIT; }
         for (const auto& q : slots) if (q->meta.id == s.meta.id) { call_shutdown(s); return SWPLUGIN_E_CONFLICT; }
         for (const std::string& command : s.commands) {
@@ -397,14 +414,7 @@ private:
             (t->bytes && !t->data) || (t->bytes && memchr(t->data, 0, t->bytes))) return false;
         out.assign(t->data ? t->data : "", t->bytes); return valid_utf8(out);
     }
-    static bool valid_id(const std::string& s) {
-        if (s.empty() || s.size() > 32 || s[0] < 'a' || s[0] > 'z') return false;
-        for (char c : s) if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
-        std::string lower = s; for (char& c : lower) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-        if (lower == "con" || lower == "prn" || lower == "aux" || lower == "nul") return false;
-        if (lower.size() == 4 && (lower.compare(0, 3, "com") == 0 || lower.compare(0, 3, "lpt") == 0) && lower[3] >= '1' && lower[3] <= '9') return false;
-        return true;
-    }
+    static bool valid_id(const std::string& s) { return pluginconfig::valid_id(s); }
     static bool valid_key(const std::string& s) { return pluginconfig::valid_key(s); }
     static bool valid_command(const std::string& s) {
         if (s.empty() || s.size() > 63) return false;
@@ -544,21 +554,10 @@ private:
     static SwResult SWPLUGIN_CALL register_config(void* p, const SwConfigDef* d) {
         SwResult rc; ApiContext* c = context(p, Phase::init, rc); if (!c) return rc;
         if (c->slot->configs.size() >= SWPLUGIN_MAX_CONFIG_KEYS) { c->slot->registrationError = true; return SWPLUGIN_E_LIMIT; }
-        if (!d || d->size < sizeof(SwConfigDef) || d->reserved || !std::isfinite(d->default_value) ||
-            !std::isfinite(d->min_value) || !std::isfinite(d->max_value) || d->min_value > d->max_value ||
-            d->default_value < d->min_value || d->default_value > d->max_value ||
-            (d->type != SWPLUGIN_CFG_BOOL && d->type != SWPLUGIN_CFG_I32 && d->type != SWPLUGIN_CFG_F64) ||
-            (d->flags & ~SWPLUGIN_CFG_SHOW)) { c->slot->registrationError = true; return SWPLUGIN_E_INVALID; }
-        ConfigValue v; v.type = d->type; v.flags = d->flags; v.def = d->default_value; v.min = d->min_value; v.max = d->max_value;
-        if (!read_text(&d->key, 63, v.key) || !valid_key(v.key) ||
-            !read_text(&d->label, 128, v.label) || v.label.empty() || !read_text(&d->help, 512, v.help, true)) {
-            c->slot->registrationError = true; return SWPLUGIN_E_INVALID;
-        }
-        if (d->type == SWPLUGIN_CFG_BOOL && (d->min_value != 0 || d->max_value != 1 ||
-            (d->default_value != 0 && d->default_value != 1))) { c->slot->registrationError = true; return SWPLUGIN_E_INVALID; }
-        if (d->type == SWPLUGIN_CFG_I32 && (std::floor(d->default_value) != d->default_value ||
-            std::floor(d->min_value) != d->min_value || std::floor(d->max_value) != d->max_value ||
-            d->min_value < INT32_MIN || d->max_value > INT32_MAX)) { c->slot->registrationError = true; return SWPLUGIN_E_INVALID; }
+        pluginconfig::Spec spec; std::string error;
+        if (!pluginconfig::read_spec(d, spec, error)) { c->slot->registrationError = true; return SWPLUGIN_E_INVALID; }
+        ConfigValue v; v.type = spec.type; v.flags = spec.flags; v.def = spec.def; v.min = spec.min; v.max = spec.max;
+        v.key = spec.key; v.label = spec.label; v.help = spec.help;
         for (const ConfigValue& old : c->slot->configs) if (old.key == v.key) {
             c->slot->registrationError = true; return SWPLUGIN_E_CONFLICT;
         }

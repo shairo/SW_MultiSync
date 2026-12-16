@@ -1,22 +1,27 @@
 #include "../../src/gui/plugin_gui_host.h"
+#include "../../src/gui/link_state.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <thread>
 
 namespace {
-enum class ReplyMode { echo, wrong_id, delay };
+enum class ReplyMode { echo, wrong_id, delay, fail_reloads };
 struct FakeIpc {
     SOCKET listener = INVALID_SOCKET;
     SOCKET accepted = INVALID_SOCKET;
     std::thread thread;
     std::atomic<int> requestCount{ 0 };
+    std::atomic<int> reloadCount{ 0 };   // config.reload requests received
     uint16_t port = 0;
     ReplyMode mode;
     std::string request;
+    int expected = 1;   // requests answered on the one connection
+    int failReloads = 0;   // fail_reloads: the first this many config.reload replies report the plug-in as "failed"
     explicit FakeIpc(ReplyMode value) : mode(value) {}
     bool start() {
         listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -31,20 +36,32 @@ struct FakeIpc {
     void serve() {
         accepted = accept(listener, nullptr, nullptr); if (accepted == INVALID_SOCKET) return;
         char buffer[4096];
-        while (request.find('\n') == std::string::npos) {
+        std::string pending;
+        for (int served = 0; served < expected; ++served) {
+        while (pending.find('\n') == std::string::npos) {
             int n = recv(accepted, buffer, sizeof buffer, 0); if (n <= 0) break;
-            request.append(buffer, (size_t)n);
-            if (request.size() > 65536) break;
+            pending.append(buffer, (size_t)n);
+            if (pending.size() > 65536) break;
         }
-        if (request.find('\n') != std::string::npos) {
-            request.resize(request.find('\n')); ++requestCount;
+        if (pending.find('\n') == std::string::npos) break;
+        {
+            request = pending.substr(0, pending.find('\n')); pending.erase(0, request.size() + 1); ++requestCount;
             std::string requestId; json::get_str(request.c_str(), "id", requestId);
             std::string instance; json::get_str(request.c_str(), "expectedInstance", instance);
             if (mode == ReplyMode::delay) Sleep(350);
+            // config.reload answers like the DLL: the plug-in's own state is in pluginResults. A failed state is an answer
+            // on the same connection (no timeout), so the next request can still be made.
+            std::string pluginResults;
+            if (request.find("\"cmd\":\"config.reload\"") != std::string::npos) {
+                const int n = ++reloadCount;
+                const char* state = (mode == ReplyMode::fail_reloads && n <= failReloads) ? "failed" : "ok";
+                pluginResults = std::string(",\"pluginResults\":[{\"id\":\"fixture\",\"state\":\"") + state + "\",\"changed\":true}]";
+            }
             std::string response = std::string("{\"ok\":true,\"id\":\"") +
-                (mode == ReplyMode::wrong_id ? "different" : requestId) + "\",\"instance\":\"" + instance + "\"}\n";
+                (mode == ReplyMode::wrong_id ? "different" : requestId) + "\",\"instance\":\"" + instance + "\"" + pluginResults + "}\n";
             const char* p = response.data(); size_t left = response.size();
             while (left) { int n = send(accepted, p, (int)left, 0); if (n <= 0) break; p += n; left -= (size_t)n; }
+        }
         }
         closesocket(accepted); accepted = INVALID_SOCKET;
     }
@@ -73,12 +90,13 @@ SwPluginGuiSnapshot snapshot(const std::string& status) {
     value.plugin_config_json = SwText{ sizeof(SwText), (uint32_t)configJson.size(), configJson.data() };
     return value;
 }
+// instance: the server's connection instance; empty = no server (the screen saves to its own folder).
 bool setup_view(plugin_gui::PluginView& view, const std::wstring& folder, const char* filename,
-                ipcc::Client* client, HWND parent, bool* busy, bool* input) {
+                ipcc::Client* client, HWND parent, bool* busy, bool* input, const char* instance = "instance-123") {
     view.configure(client, parent, busy, input, nullptr, 0);
     if (view.load(folder, item(filename)) != plugin_gui::LoadState::ready) return false;
     std::string status = item(filename); SwPluginGuiSnapshot snap = snapshot(status);
-    view.set_snapshot(status, configJson, "instance-123");
+    view.set_snapshot(status, configJson, instance, instance[0] ? folder : std::wstring());
     SwPluginGuiLayout layout{}; layout.size = sizeof layout; layout.dpi = 96; layout.width_px = 500; layout.height_px = 400;
     if (!view.create_view(parent, layout, snap)) return false;
     return true;
@@ -145,6 +163,22 @@ void test_request(ReplyMode mode, const std::wstring& folder, HWND parent, const
     view.shutdown(); client.close(); server.wait();
 }
 
+// The plug-in's own INI (plugins\fixture.ini in the test folder). Each config test starts without it.
+std::wstring fixture_ini(const std::wstring& folder) { return folder + L"\\fixture.ini"; }
+void remove_fixture_ini(const std::wstring& folder) { DeleteFileW(fixture_ini(folder).c_str()); }
+std::string read_text_file(const std::wstring& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+// One config request through the real GUI path (PluginView::do_call via host.call_ipc).
+std::string send_config(plugin_gui::PluginView& view, const std::string& request, SwResult& result) {
+    std::vector<char> reply(SWPLUGIN_GUI_MAX_REPLY_BYTES); uint32_t replyBytes = 0;
+    SwText text{ sizeof(SwText), (uint32_t)request.size(), request.data() };
+    result = view.host.call_ipc(view.host.gui_context, &text, reply.data(), (uint32_t)reply.size(), &replyBytes);
+    return result == SWPLUGIN_OK ? std::string(reply.data(), replyBytes) : std::string();
+}
+
+// The screen saves config.set itself: the INI is written and a connected server is asked to re-read it.
 void test_config_request(const std::wstring& folder, HWND parent) {
     FakeIpc server(ReplyMode::echo); check(server.start(), "config fake IPC server starts");
     if (!server.port) return;
@@ -152,14 +186,243 @@ void test_config_request(const std::wstring& folder, HWND parent) {
     if (!connected) { server.cancel(); return; }
     bool busy = false, userInput = true;
     plugin_gui::PluginView view;
+    remove_fixture_ini(folder);
     check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "config request view created");
-    std::string request = "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}";
-    std::vector<char> reply(SWPLUGIN_GUI_MAX_REPLY_BYTES); uint32_t replyBytes = 0;
-    SwText text{ sizeof(SwText), (uint32_t)request.size(), request.data() };
-    SwResult result = view.host.call_ipc(view.host.gui_context, &text, reply.data(), (uint32_t)reply.size(), &replyBytes);
-    check(result == SWPLUGIN_OK && server.request.find("\"key\":\"fixture.enabled\"") != std::string::npos,
-        "owned GUI setting is scoped and accepted");
-    view.shutdown(); client.close(); server.wait();
+    SwResult result = SWPLUGIN_E_INTERNAL;
+    std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+    check(result == SWPLUGIN_OK && reply.find("\"ok\":true") != std::string::npos && reply.find("\"reloaded\":true") != std::string::npos,
+        "config.set with a server saves and reports the reload");
+    check(server.request.find("\"cmd\":\"config.reload\"") != std::string::npos && server.request.find("\"plugin\":\"fixture\"") != std::string::npos,
+        "server receives config.reload for this plug-in only");
+    check(server.request.find("config.set") == std::string::npos, "config.set is not forwarded to the server");
+    check(read_text_file(fixture_ini(folder)).find("enabled = 0") != std::string::npos, "the plug-in's INI holds the new value");
+    view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+}
+
+// Two saves in a row before the next poll (the 確定 button sends each unsent setting): the second save must compare the
+// file with the first save's values, not with the snapshot taken before it, or it refuses itself as a hand edit.
+void test_config_two_saves(const std::wstring& folder, HWND parent) {
+    FakeIpc server(ReplyMode::echo); server.expected = 2;
+    check(server.start(), "two-save IPC server starts");
+    if (!server.port) return;
+    ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "two-save request connects");
+    if (!connected) { server.cancel(); return; }
+    bool busy = false, userInput = true;
+    plugin_gui::PluginView view;
+    remove_fixture_ini(folder);
+    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "two-save view created");
+    SwResult first = SWPLUGIN_E_INTERNAL, second = SWPLUGIN_E_INTERNAL;
+    const std::string a = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", first);
+    const std::string b = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.level\",\"value\":7}", second);
+    check(first == SWPLUGIN_OK && a.find("\"reloaded\":true") != std::string::npos, "first of two saves is saved and re-read");
+    check(second == SWPLUGIN_OK && b.find("\"ok\":true") != std::string::npos && b.find("\"reloaded\":true") != std::string::npos,
+        "second save before the next poll is not refused as a hand edit");
+    const std::string text = read_text_file(fixture_ini(folder));
+    check(text.find("enabled = 0") != std::string::npos && text.find("level = 7") != std::string::npos,
+        "the INI holds both saved values");
+    view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+}
+
+// A failed re-read (here: the server answers after the 200 ms limit) does not undo the saved INI: the reply is
+// still ok, with reloaded:false.
+void test_config_reload_failure(const std::wstring& folder, HWND parent) {
+    FakeIpc server(ReplyMode::delay); check(server.start(), "reload-failure IPC server starts");
+    if (!server.port) return;
+    ipcc::Client client; bool connected = client.connect(server.port, 300);
+    if (!connected) { server.cancel(); return; }
+    bool busy = false, userInput = true;
+    plugin_gui::PluginView view;
+    remove_fixture_ini(folder);
+    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "reload-failure view created");
+    view.set_visible(true);
+    SwResult result = SWPLUGIN_E_INTERNAL;
+    std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+    check(result == SWPLUGIN_OK && reply.find("\"reloaded\":false") != std::string::npos,
+        "failed re-read after a saved INI still reports ok");
+    check(read_text_file(fixture_ini(folder)).find("enabled = 0") != std::string::npos, "INI saved even though the re-read failed");
+    view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+}
+
+// Without a server (or with the server stopped) the screen saves the same INI itself; the DLL is not needed.
+void test_config_offline(const std::wstring& folder, HWND parent) {
+    bool busy = false, userInput = true;
+    plugin_gui::PluginView view;
+    remove_fixture_ini(folder);
+    check(setup_view(view, folder, "fixture.dll", nullptr, parent, &busy, &userInput, ""), "offline view created without a server");
+    view.set_visible(true);
+    SwResult result = SWPLUGIN_E_INTERNAL;
+    std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+    check(result == SWPLUGIN_OK && reply.find("\"ok\":true") != std::string::npos && reply.find("\"reloaded\"") == std::string::npos,
+        "offline config.set saves the INI without a server");
+    check(read_text_file(fixture_ini(folder)).find("enabled = 0") != std::string::npos, "offline INI holds the new value");
+    send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.unknown\",\"value\":0}", result);
+    check(result == SWPLUGIN_GUI_E_STALE, "offline config.set rejects an unknown key");
+    send_config(view, "{\"cmd\":\"config.set\",\"plugin\":\"other\",\"defaults\":true}", result);
+    check(result == SWPLUGIN_GUI_E_STALE, "offline config.reset rejects another plug-in");
+    reply = send_config(view, "{\"cmd\":\"config.set\",\"plugin\":\"fixture\",\"defaults\":true}", result);
+    check(result == SWPLUGIN_OK && reply.find("\"fixture.enabled\"") != std::string::npos, "offline defaults save this plug-in's settings");
+    check(read_text_file(fixture_ini(folder)).find("enabled = 1") != std::string::npos, "offline defaults restore the default value");
+    view.shutdown(); remove_fixture_ini(folder);
+}
+
+// A hand-written INI keeps its BOM, comments and unknown lines when the screen changes one value offline.
+void test_config_ini_shape(const std::wstring& folder, HWND parent) {
+    remove_fixture_ini(folder);
+    {
+        std::ofstream ini(fixture_ini(folder), std::ios::binary);
+        ini << "\xEF\xBB\xBF# hand written\r\nenabled = 1\r\nunknown = 5\r\n";
+    }
+    bool busy = false, userInput = true;
+    plugin_gui::PluginView view;
+    check(setup_view(view, folder, "fixture.dll", nullptr, parent, &busy, &userInput, ""), "INI shape view created");
+    view.set_visible(true);
+    SwResult result = SWPLUGIN_E_INTERNAL;
+    send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+    const std::string text = read_text_file(fixture_ini(folder));
+    check(result == SWPLUGIN_OK, "INI shape change accepted");
+    check(text.compare(0, 3, "\xEF\xBB\xBF") == 0, "INI keeps its BOM");
+    check(text.find("# hand written\r\n") != std::string::npos, "INI keeps comments");
+    check(text.find("unknown = 5\r\n") != std::string::npos, "INI keeps unknown lines");
+    check(text.find("enabled = 0\r\n") != std::string::npos && text.find("enabled = 1") == std::string::npos,
+        "INI changes only the edited value, with CRLF");
+    view.shutdown(); remove_fixture_ini(folder);
+}
+
+// The offline scan reads the settings table and the INI of every DLL in the folder, without a server.
+void test_config_scan(const std::wstring& folder) {
+    remove_fixture_ini(folder);
+    std::vector<plugin_gui::SettingsInfo> found = plugin_gui::scan_settings(folder);
+    const plugin_gui::SettingsInfo* fixture = nullptr;
+    for (const auto& s : found) if (s.file == "fixture.dll") fixture = &s;
+    check(fixture && fixture->reasonCode.empty() && fixture->id == "fixture" && fixture->specs.size() == 2,
+        "offline scan reads the fixture's table");
+    if (!fixture) return;
+    plugin_gui::OfflineView offline = plugin_gui::offline_view(folder, found);
+    check(offline.items.find("\"state\":\"offline\"") != std::string::npos, "offline item is marked offline");
+    check(offline.config.find("\"fixture.enabled\":1") != std::string::npos, "offline config defaults when the INI is missing");
+    { std::ofstream ini(fixture_ini(folder), std::ios::binary); ini << "enabled = 0\r\n"; }
+    offline = plugin_gui::offline_view(folder, plugin_gui::scan_settings(folder));
+    check(offline.config.find("\"fixture.enabled\":0") != std::string::npos, "offline config reads the INI values");
+    remove_fixture_ini(folder);
+}
+
+// The poll's flags reach the plug-in screens only while the server answers: stopped (or not answering) clears HOOKED and
+// RELAY, and they come back with the server.
+void test_link_flags() {
+    const std::string up = "{\"ok\":true,\"hooked\":true,\"relay\":true,\"capturing\":false}";
+    link_state::Flags f = link_state::from_status(true, up);
+    check(f.dllUp && f.hooked && f.relay && link_state::snapshot_flags(f) == (SWPLUGIN_GUI_SNAPSHOT_HOOKED | SWPLUGIN_GUI_SNAPSHOT_RELAY),
+        "a running server sets HOOKED and RELAY on the screens");
+    f = link_state::from_status(false, up);   // up -> down
+    check(!f.dllUp && !f.hooked && !f.relay && !f.capturing && link_state::snapshot_flags(f) == 0,
+        "a server that stops answers with no flags: no HOOKED, no RELAY");
+    f = link_state::from_status(false, "");
+    check(link_state::snapshot_flags(f) == 0, "no status at all: no flags");
+    f = link_state::from_status(true, up);   // down -> up
+    check(f.dllUp && (link_state::snapshot_flags(f) & SWPLUGIN_GUI_SNAPSHOT_HOOKED) != 0, "the server coming back sets HOOKED again");
+    // config.root as poll() decides it: teach once per instance, never again for a folder another GUI taught.
+    const std::wstring guiDir = L"D:\\SW\\gui";
+    link_state::Root r = link_state::root_state("i1", "C:\\dll", "", guiDir);
+    check(r.teach && !r.foreign && !r.unsupported, "root: a new server instance is taught");
+    r = link_state::root_state("i1", "D:\\SW\\GUI", "i1", guiDir);
+    check(!r.teach && !r.foreign, "root: once confirmed, the same folder (any case) is neither taught again nor foreign");
+    r = link_state::root_state("i1", "D:\\other", "i1", guiDir);
+    check(!r.teach && r.foreign, "root: another GUI's folder afterwards makes it foreign, not taught again");
+    r = link_state::root_state("i2", "D:\\other", "i1", guiDir);
+    check(r.teach && !r.foreign, "root: a restarted server (new instance) is taught again");
+    r = link_state::root_state("i1", "", "", guiDir);
+    check(r.unsupported && !r.teach && !r.foreign, "root: an older DLL without configDir is not taught on every poll");
+    f = link_state::from_status(true, "{\"ok\":true,\"hooked\":false,\"relay\":true}");
+    check(f.dllUp && !f.hooked && (link_state::snapshot_flags(f) & SWPLUGIN_GUI_SNAPSHOT_HOOKED) == 0,
+        "a server that is up but not hooked does not set HOOKED");
+}
+
+// The server refuses a plug-in ID that fails its own id rule (swplugin_describe). Without a server the same ID must not
+// be offered as configurable, and saving for it must neither create nor touch any INI (not even one beside the folder).
+void test_invalid_ids(const std::wstring& folder) {
+    const struct { const char* file; const char* id; const wchar_t* ini; } cases[] = {
+        {"bad_id_upper.dll", "Webmap", L"Webmap.ini"},
+        {"bad_id_path.dll", "..\\x", L"..\\x.ini"}
+    };
+    for (const auto& c : cases) {
+        const std::wstring iniPath = folder + L"\\" + c.ini;
+        DeleteFileW(iniPath.c_str());
+        plugin_gui::SettingsInfo info = plugin_gui::read_settings(folder, c.file);
+        check(info.reasonCode == "invalid_metadata", "a plug-in with an invalid id is refused without a server");
+        check(plugin_gui::ini_path(folder, c.id).empty(), "an invalid id has no INI path");
+        plugin_gui::ConfigTarget target;
+        target.iniPath = plugin_gui::ini_path(folder, c.id);   // empty for an invalid id
+        target.plugin = c.id; target.fields = { { "enabled", SWPLUGIN_CFG_BOOL, 1, 0, 1 } }; target.running = { 1 };
+        std::string reply = plugin_gui::save_config(target, false, std::string(c.id) + ".enabled", 0);
+        bool saved = false; json::get_bool(reply.c_str(), "ok", saved);
+        check(!saved, "saving for an invalid id is refused");
+        check(GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES, "no INI is written for an invalid id");
+        DeleteFileW(iniPath.c_str());
+    }
+}
+
+// The wait between retries: 1 s after the first failed round, doubling to 30 s; a success starts again at 1 s.
+void test_retry_backoff() {
+    check(plugin_gui::retry_delay_ms(0) == 0, "no wait before any failed round");
+    const uint64_t expectedDelays[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000 };
+    for (uint32_t i = 0; i < 8; ++i)
+        check(plugin_gui::retry_delay_ms(i + 1) == expectedDelays[i], "retry wait doubles from 1 s and stops at 30 s");
+    check(plugin_gui::retry_delay_ms(1000) == 30000, "a long run of failures keeps the 30 s cap");
+    plugin_gui::RetryBackoff backoff;
+    check(backoff.due(0), "a fresh backoff is due at once");
+    backoff.record(true, true, 10000);
+    check(backoff.failures == 1 && !backoff.due(10999) && backoff.due(11000), "after one failed round the next waits 1 s");
+    backoff.record(true, true, 11000);
+    check(backoff.failures == 2 && !backoff.due(12999) && backoff.due(13000), "after two failed rounds the next waits 2 s");
+    backoff.record(false, true, 13000);
+    check(backoff.failures == 2 && backoff.nextAt == 13000, "a round that sent nothing leaves the wait as it was");
+    backoff.record(true, false, 13000);
+    check(backoff.failures == 0 && backoff.due(0), "a round that confirms everything starts again from 1 s");
+}
+
+// A save whose config.reload failed stays unconfirmed (the PendingStore). While connected the next rounds re-send it, but
+// only when the server's folder is confirmed and no other request is in flight, only after the wait, and at once on a new
+// connection. The round that gets the reload confirmed empties the store. The fake server fails the first 3 reloads on one
+// connection (4 requests in all).
+void test_retry_while_connected(const std::wstring& folder, HWND parent) {
+    FakeIpc server(ReplyMode::fail_reloads); server.failReloads = 3; server.expected = 4;
+    check(server.start(), "retry IPC server starts");
+    if (!server.port) return;
+    ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "retry client connects");
+    if (!connected) { server.cancel(); return; }
+    bool busy = false, userInput = true;
+    plugin_gui::PluginView view;
+    plugin_gui::PendingStore store;
+    plugin_gui::RetryBackoff backoff;
+    remove_fixture_ini(folder);
+    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "retry view created");
+    view.set_pending_store(&store);
+    view.set_visible(true);
+    SwResult result = SWPLUGIN_E_INTERNAL;
+    std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+    check(result == SWPLUGIN_OK && reply.find("\"reloaded\":false") != std::string::npos, "failed reload still saves the INI");
+    check(store.count("fixture") == 1 && server.reloadCount == 1, "the failed reload leaves the save unconfirmed");
+    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, false, false, backoff, 0) == 0 &&
+          server.reloadCount == 1, "no retry while the server's folder is not confirmed");
+    busy = true;
+    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 0) == 0 &&
+          server.reloadCount == 1, "no retry while another request is in flight");
+    busy = false;
+    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 0) == 1 &&
+          server.reloadCount == 2 && store.count("fixture") == 1, "the first round re-sends the save (fails again)");
+    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 999) == 0 &&
+          server.reloadCount == 2, "no round before the 1 s wait is over");
+    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, true, backoff, 999) == 1 &&
+          server.reloadCount == 3, "a new connection retries at once, even inside the wait (fails again)");
+    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 1998) == 0 &&
+          server.reloadCount == 3, "the wait after that round is 1 s again, not less");
+    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 1999) == 1 &&
+          server.reloadCount == 4, "the round after the wait is sent");
+    check(store.empty() && backoff.failures == 0, "a confirmed reload empties the store and starts the wait again");
+    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 5000) == 0 &&
+          server.reloadCount == 4, "nothing pending: nothing is sent");
+    check(server.request.find("\"plugin\":\"fixture\"") != std::string::npos, "the retried request names this plug-in");
+    view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
 }
 
 void test_lifecycle(const std::wstring& folder, HWND parent, const std::string& tracePath, DWORD threadId) {
@@ -208,6 +471,15 @@ int main(int argc, char** argv) {
     test_lifecycle(folder, parent, tracePath, GetCurrentThreadId());
     test_request(ReplyMode::echo, folder, parent, "response check");
     test_config_request(folder, parent);
+    test_config_reload_failure(folder, parent);
+    test_config_two_saves(folder, parent);
+    test_config_offline(folder, parent);
+    test_config_ini_shape(folder, parent);
+    test_config_scan(folder);
+    test_invalid_ids(folder);
+    test_link_flags();
+    test_retry_backoff();
+    test_retry_while_connected(folder, parent);
     test_request(ReplyMode::wrong_id, folder, parent, "wrong response id disconnects");
     test_request(ReplyMode::delay, folder, parent, "200 ms timeout disconnects");
     if (parent) DestroyWindow(parent);

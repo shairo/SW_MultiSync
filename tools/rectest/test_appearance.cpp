@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <tuple>
 #include <algorithm>
 #include "../../src/hook/appearance.h"
 
@@ -283,6 +284,22 @@ void lifecycle_and_limits() {
     appearance::reset_world(removals, 2);
     check("world generation reset clears rules, peers, and tick knowledge", removals.rules.empty() && removals.peers.empty() && !removals.tickKnown && removals.worldGeneration == 2);
 
+    // A ruled F that is not in a channel-2 frame (it is asleep) is counted apart from a missing template.
+    appearance::State absent; appearance::set_world(absent, 10, true, 1);
+    SwAppearance absentRule = world_rule(95, 100, 100);
+    appearance::set_rule(absent, 1, "absent", &absentRule);
+    auto otherFrame = ch2(10, { entry(96, 12, 2, 4, 1, 0, 16447, 1) });
+    native_observe(absent, 950, otherFrame);
+    raw = appearance::prepare_ch2(absent, 950, 10, otherFrame.data(), (uint32_t)otherFrame.size(), 5, 1, tx, cub);
+    appearance::commit(absent, tx, raw != nullptr); if (raw) std::free(raw);
+    check("an F missing from a channel-2 frame counts as not in frame, not as a missing template",
+        absent.counters.skippedNotInFrame == 1 && absent.counters.skippedNoTemplate == 0);
+    appearance::set_world(absent, 11, true, 1); auto absent8 = type8(11); uint32_t absentCub = 0;
+    raw = appearance::prepare_type8(absent, 950, 11, absent8.data(), (uint32_t)absent8.size(), -1, 5, 4096, 4096, 60, 2, tx, absentCub);
+    check("an F that must be added without a template counts as a missing template",
+        raw == nullptr && absent.counters.skippedNoTemplate == 1);
+    if (raw) std::free(raw); appearance::commit(absent, tx, true);
+
     appearance::State idle; appearance::set_world(idle, 10, true, 1);
     auto idleFrame = ch2(10, { entry(90, 12, 2, 4, 1, 0, 16447, 1) });
     native_observe(idle, 900, idleFrame); SwAppearance idleRule = world_rule(90, 100, 100);
@@ -469,7 +486,7 @@ void follow_with_stale_far_follower() {
         appearance::State s; appearance::set_world(s, 10, true, 1);
         send_ch2(s, 5, 10, ch2(10, { entry(20, 8.0, 5.0, 37.0, 1, 0, 17347, 1) }), 1);   // F once, idle X, far away
         SwAppearance r = follow_rule(20, 21, 3000); r.world_offset_m[1] = -10;
-        if (appearance::set_rule(s, 1, "fm", &r) != SWPLUGIN_OK) return std::make_pair(false, true);
+        if (appearance::set_rule(s, 1, "fm", &r) != SWPLUGIN_OK) return std::make_tuple(false, true, false);
         appearance::note_partial(s, 5);
         if (removeF) appearance::remove_peer_vehicle(s, 5, 20);
         send_ch2(s, 5, 799, ch2(799, { entry(21, 18800.0, 1.5, -6000.0) }), 2);          // T fresh, F not in the frame
@@ -482,12 +499,32 @@ void follow_with_stale_far_follower() {
         const rec::Entry18* e = message_walk(out, 20, es) ? find_entry(es, 20) : nullptr;
         bool placed = e && out.size() > 8 && pose_at(std::vector<uint8_t>(out.begin() + 8, out.end()), *e, p, q) &&
             p[0] == 18800.0 && p[1] == 1.5 - 10 && p[2] == -6000.0 && e->flag == 1 && e->gap == 5;
-        return std::make_pair(placed, s.peers[5].pairs.count(20) && s.peers[5].pairs[20].applied);
+        const bool applied = s.peers[5].pairs.count(20) && s.peers[5].pairs[20].applied;
+        // End the rule (CLEAR) and look for the restore: F back at its last native pose, snapped, within a few frames.
+        bool restored = false;
+        if (placed) {
+            SwAppearance c{}; c.size = sizeof c; c.vehicle_id = 20; c.mode = SWPLUGIN_VIEW_CLEAR;
+            appearance::set_rule(s, 1, "fm", &c);
+            for (uint32_t t = 801; t <= 810 && !restored; ++t) {
+                appearance::set_world(s, t, true, 1);
+                uint32_t n2 = 0; appearance::Transaction t2{};
+                uint8_t* r2 = appearance::prepare_type8(s, 5, t, type8(t).data(), 20, -1, 5, 4096, 4096, 60, 10 + t, t2, n2);
+                std::vector<uint8_t> o2; if (r2) { o2.assign(r2, r2 + n2); std::free(r2); }
+                if (t2.valid) appearance::commit(s, t2, true);
+                std::vector<rec::Entry18> e2; double p2[3]{}; float q2[4]{};
+                const rec::Entry18* f = message_walk(o2, 20, e2) ? find_entry(e2, 20) : nullptr;
+                restored = f && pose_at(std::vector<uint8_t>(o2.begin() + 8, o2.end()), *f, p2, q2) &&
+                    p2[0] == 8.0 && p2[1] == 5.0 && p2[2] == 37.0 && f->flag == 1;
+            }
+            restored = restored && !(s.peers[5].pairs.count(20) && s.peers[5].pairs[20].applied);
+        }
+        return std::make_tuple(placed, applied, restored);
     };
     auto kept = run(false);
-    check("stale far F (790 ticks, partial walk since): FOLLOW still places it under T with snap", kept.first && kept.second);
+    check("stale far F (790 ticks, partial walk since): FOLLOW still places it under T with snap", std::get<0>(kept) && std::get<1>(kept));
+    check("stale far F placed by FOLLOW: CLEAR snaps it back to its last native pose", std::get<2>(kept));
     auto gone = run(true);
-    check("guard: F removed for the recipient (0x2C) is not placed", !gone.first && !gone.second);
+    check("guard: F removed for the recipient (0x2C) is not placed", !std::get<0>(gone) && !std::get<1>(gone));
 }
 
 int main() {

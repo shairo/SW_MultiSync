@@ -438,6 +438,27 @@ int run_webmap_drone_zero(SOCKET s, const std::string& webmapIni) {
     return failures - before;
 }
 
+// config.reload with "plugin" re-reads that plug-in's ini only: swhook.ini and the runtime values of the main
+// settings stay as they are, and the plug-in's next config.set is accepted (the file and the values agree again).
+int run_plugin_reload_tests(SOCKET s, const std::string& root, const std::string& iniPath) {
+    int before = failures;
+    const std::string configIni = root + "\\plugins\\configtest.ini";
+    check(ok(call(s, "{\"cmd\":\"config.set\",\"key\":\"gap\",\"value\":7}")), "a main runtime setting is changed in memory");
+    const std::string baseBefore = read_bytes(iniPath);
+    check(write_bytes(configIni, "count = 6\r\n"), "write a hand-edited plug-in INI for the single-plug-in reload");
+    std::string r = call(s, "{\"cmd\":\"config.reload\",\"plugin\":\"configtest\"}");
+    check(ok(r) && get_config_value(r, "configtest.count", 6) && get_config_value(r, "gap", 7),
+          "config.reload with plugin applies that plug-in's file and keeps the runtime main settings");
+    check(read_bytes(iniPath) == baseBefore, "single-plug-in reload does not read or rewrite swhook.ini");
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.count\",\"value\":4}");
+    check(ok(r) && read_bytes(configIni).find("count = 4") != std::string::npos,
+          "config.set after the single-plug-in reload is accepted and saved (not config_stale)");
+    r = call(s, "{\"cmd\":\"config.reload\",\"plugin\":\"nosuchplugin\"}");
+    std::string err; json::get_str(r.c_str(), "error", err);
+    check(!ok(r) && err == "unknown_plugin", "config.reload for an unknown plug-in is refused");
+    return failures - before;
+}
+
 int main(int argc, char** argv) {
     if (argc != 5) {
         std::puts("usage: test_plugin_dllload <swhook.dll> <port> <case> <swhook.ini>"); return 2;
@@ -563,8 +584,17 @@ int main(int argc, char** argv) {
         check(by_id(p, "configtest") && by_id(p, "configtest")->state == "active" &&
               by_id(p, "sibling") && by_id(p, "sibling")->state == "active", "config test plugins are active");
         run_config_tests(s, root, iniPath);
+        run_plugin_reload_tests(s, root, iniPath);
         check(ok(call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.enabled\",\"value\":1}")),
               "final setting is committed before re-injection");
+    } else if (mode == "config_table") {
+        const Plugin* mismatch = by_id(p, "cfgmismatch"), *notable = by_file(p, "01_notable.dll");
+        check(mismatch && mismatch->reason == "config_table_mismatch" && mismatch->state != "active",
+              "registered settings that differ from swplugin_config_table fail the load");
+        check(notable && notable->reason == "missing_export" && notable->error.find("swplugin_config_table") != std::string::npos,
+              "a plug-in without swplugin_config_table export is reported and not loaded");
+        check(by_id(p, "provider") && by_id(p, "provider")->state == "active",
+              "a plug-in whose table matches still loads next to the refused ones");
     } else if (mode != "reload") {
         check(false, "known test case requested");
     }

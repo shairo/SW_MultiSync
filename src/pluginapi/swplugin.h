@@ -259,6 +259,21 @@ typedef struct SwConfigDef {
     double max_value;           /* BOOL は min=0、max=1 */
 } SwConfigDef;
 
+/*
+ * 設定項目の表。swplugin_init より前に、副作用なしで得られる。GUI はサーバーが
+ * 無くても、この表から項目を作って設定を編集する。本体は init 後の登録が
+ * この表と項目ごとに一致しなければ読み込みを失敗にする。
+ * id と version は swplugin_describe と同じ値。items は DLL の静的領域。
+ * count が 0 のとき items は NULL 可。
+ */
+typedef struct SwConfigTable {
+    uint32_t size;
+    uint32_t count;
+    SwText id;
+    SwVersion version;
+    const SwConfigDef *items;
+} SwConfigTable;
+
 typedef struct SwConfigChange {
     uint32_t size;
     uint32_t reason;            /* SWPLUGIN_CFG_INITIAL / SET / RELOAD */
@@ -433,6 +448,13 @@ SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo *out);
  */
 SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi *host,
                                                    SwPluginApi *out);
+
+/*
+ * 設定項目の表。副作用なし、swplugin_init より前・サーバーなしでも呼べる。
+ * init の登録は、この表と同じ項目を同じ順で行うこと。
+ * 本体は ABI 版を見ず、この関数の不在も読み込み失敗にする。
+ */
+SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_config_table(SwConfigTable *out);
 
 #pragma pack(pop)
 

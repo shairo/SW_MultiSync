@@ -32,11 +32,15 @@ inline constexpr char missing[] = "状態の一部を取得できません。再
 inline constexpr char disconnected[] = "サーバーとの接続を待っています。";
 inline constexpr char dash[] = "—";
 inline constexpr char inProgress[] = "反映中…";
+inline constexpr char pendingText[] = "未確定";
+inline constexpr char confirmText[] = "確定";
 inline constexpr char changed[] = "変更しました。";
 inline constexpr char rejected[] = "設定を変更できませんでした。";
 inline constexpr char writeFailed[] = "設定ファイルに保存できませんでした。";
 inline constexpr char invalidNumber[] = "範囲内の数値を入力してください。";
 inline constexpr char uncertain[] = "変更結果が分からないため、設定を再取得しています。";
+inline constexpr char savedPending[] = "保存しました。サーバーへの反映は次の接続のときに行います。";
+inline constexpr char savedOffline[] = "保存しました。サーバーの起動時に反映されます。";
 
 inline std::string count_text(uint64_t n) {
     std::string result = std::to_string(n);
@@ -226,7 +230,9 @@ struct Feedback {
 };
 inline Feedback mutation_feedback(const std::string& reply, SwResult transport, unsigned index, Values& values) {
     if (transport == SWPLUGIN_GUI_E_STALE) return {rejected, true};
-    if (transport == SWPLUGIN_GUI_E_BUSY || transport == SWPLUGIN_E_INVALID) return {rejected};
+    // Refused by the host before anything was sent (busy, invalid, outside user input or no connection).
+    if (transport == SWPLUGIN_GUI_E_BUSY || transport == SWPLUGIN_E_INVALID || transport == SWPLUGIN_GUI_E_DISCONNECTED)
+        return {rejected};
     if (transport == SWPLUGIN_OK) {
         const auto result = object(reply);
         const auto ok = raw(result, "ok");
@@ -244,6 +250,10 @@ inline Feedback mutation_feedback(const std::string& reply, SwResult transport, 
                     string_value(raw(result, "key")) == key_name(index) &&
                     number_value(next[index] = raw(result, "value"), index, unused)) {
                 values = std::move(next);
+                // reloaded:false: saved, not yet re-read by the server. No "reloaded" but "saved": saved without a server.
+                const auto reloaded = raw(result, "reloaded");
+                if (reloaded == "false") return {savedPending, true};
+                if (reloaded.empty() && raw(result, "saved") == "true") return {savedOffline, true};
                 return {changed, true};
             }
         }

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #if TEST_PLUGIN_KIND == 1
 #define PLUGIN_ID "provider"
@@ -143,6 +144,12 @@
 #define DEP_ID nullptr
 #define DEP_OPTIONAL 0
 #define DEP_MAJOR 1
+#elif TEST_PLUGIN_KIND == 26
+#define PLUGIN_ID "cfgmismatch"
+#define PLUGIN_NAME "Config table mismatch"
+#define DEP_ID nullptr
+#define DEP_OPTIONAL 0
+#define DEP_MAJOR 1
 #else
 #error Unsupported TEST_PLUGIN_KIND
 #endif
@@ -165,23 +172,24 @@ void setup_dependency() {
     g_dependency.id = text(DEP_ID);
     g_dependency.minimum_version = SwVersion{ sizeof(SwVersion), DEP_MAJOR, 0, 0 };
 }
-SwResult register_bool(const SwHostApi* h, const char* key, double value) {
-    SwConfigDef d{}; d.size = sizeof d; d.type = SWPLUGIN_CFG_BOOL;
-    d.key = text(key); d.label = text("検査設定"); d.help = text("テスト用の設定です。");
-    d.default_value = value; d.min_value = 0; d.max_value = 1;
-    return h->register_config(h->host_context, &d);
+SwConfigDef make_config(uint32_t type, const char* key, const char* label, const char* help,
+                        double def, double min, double max) {
+    SwConfigDef d{}; d.size = sizeof d; d.type = type;
+    d.key = text(key); d.label = text(label); d.help = text(help);
+    d.default_value = def; d.min_value = min; d.max_value = max;
+    return d;
 }
-SwResult register_count(const SwHostApi* h) {
-    SwConfigDef d{}; d.size = sizeof d; d.type = SWPLUGIN_CFG_I32;
-    d.key = text("count"); d.label = text("件数"); d.help = text("0 から 10 の整数です。");
-    d.default_value = 3; d.min_value = 0; d.max_value = 10;
-    return h->register_config(h->host_context, &d);
-}
-SwResult register_ratio(const SwHostApi* h) {
-    SwConfigDef d{}; d.size = sizeof d; d.type = SWPLUGIN_CFG_F64;
-    d.key = text("ratio"); d.label = text("割合"); d.help = text("0 から 1 の小数です。");
-    d.default_value = 0.5; d.min_value = 0; d.max_value = 1;
-    return h->register_config(h->host_context, &d);
+// This fixture's settings: swplugin_config_table exports them and swplugin_init registers the same items.
+std::vector<SwConfigDef> g_table;
+const std::vector<SwConfigDef>& config_table() {
+    if (g_table.empty()) {
+        g_table.push_back(make_config(SWPLUGIN_CFG_BOOL, "enabled", "検査設定", "テスト用の設定です。", 0, 0, 1));
+        if (TEST_PLUGIN_KIND == 21) {
+            g_table.push_back(make_config(SWPLUGIN_CFG_I32, "count", "件数", "0 から 10 の整数です。", 3, 0, 10));
+            g_table.push_back(make_config(SWPLUGIN_CFG_F64, "ratio", "割合", "0 から 1 の小数です。", 0.5, 0, 1));
+        }
+    }
+    return g_table;
 }
 void SWPLUGIN_CALL shutdown(void* p) {
     Context* c = static_cast<Context*>(p); if (c) { trace("shutdown"); delete c; }
@@ -223,12 +231,24 @@ SwResult init_impl(const SwHostApi* h, SwPluginApi* out) {
         SwResult ir = h->register_interface(h->host_context, &d); if (ir != SWPLUGIN_OK) return ir;
     }
     Context* c = new Context(); c->host = h; c->id = PLUGIN_ID;
-    SwResult r = register_bool(h, "enabled", 0);
-    if (r == SWPLUGIN_OK && TEST_PLUGIN_KIND == 21) r = register_count(h);
-    if (r == SWPLUGIN_OK && TEST_PLUGIN_KIND == 21) r = register_ratio(h);
+    SwResult r = SWPLUGIN_OK;
+    for (const SwConfigDef& d : config_table()) if (r == SWPLUGIN_OK) r = h->register_config(h->host_context, &d);
     if (r != SWPLUGIN_OK) { delete c; return r; }
     SwPluginApi api{}; api.size = sizeof api; api.plugin_context = c; api.shutdown = shutdown;
     api.on_config = on_config; api.on_status = on_status; *out = api; return SWPLUGIN_OK;
+}
+
+SwResult table_impl(SwConfigTable* out) {
+    if (!out || out->size < sizeof(SwConfigTable)) return SWPLUGIN_E_INVALID;
+    static std::vector<SwConfigDef> exported;
+    exported = config_table();
+#if TEST_PLUGIN_KIND == 26
+    exported[0].default_value = 1;   // disagrees with the registration in init: the host must refuse this plug-in
+#endif
+    SwConfigTable table{}; table.size = sizeof table;
+    table.count = (uint32_t)exported.size(); table.items = exported.data();
+    table.id = text(PLUGIN_ID); table.version = SwVersion{ sizeof(SwVersion), 1, TEST_PLUGIN_KIND == 24 ? 1u : 0u, 0 };
+    *out = table; return SWPLUGIN_OK;
 }
 }
 
@@ -239,6 +259,9 @@ extern "C" __declspec(dllexport) SwResult SWPLUGIN_CALL swplugin_describe(SwPlug
 #else
 extern "C" __declspec(dllexport) SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo* o) { return describe_impl(o); }
 extern "C" __declspec(dllexport) SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi* h, SwPluginApi* o) { return init_impl(h, o); }
+#endif
+#if !defined(TEST_MISSING_TABLE)
+extern "C" __declspec(dllexport) SwResult SWPLUGIN_CALL swplugin_config_table(SwConfigTable* o) { return table_impl(o); }
 #endif
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }

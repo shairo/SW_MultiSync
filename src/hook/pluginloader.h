@@ -27,7 +27,9 @@ struct Candidate {
     bool haveMetadata = false, eligible = false, active = false;
     std::string reasonCode, error, reasonDependency;
     std::vector<std::string> cycle;
+    std::vector<pluginconfig::Spec> configTable;   // swplugin_config_table, read before any init
 };
+using SwPluginConfigTableFn = SwResult (SWPLUGIN_CALL *)(SwConfigTable*);
 
 inline std::string utf8(const std::wstring& s) {
     if (s.empty()) return {};
@@ -52,6 +54,7 @@ inline const char* result_reason(SwResult rc) {
     case SWPLUGIN_E_UNSUPPORTED: return "required host capability is unsupported";
     case SWPLUGIN_E_NOT_FOUND: return "required dependency or interface was not found";
     case SWPLUGIN_E_INTERNAL: return "plugin initialization failed";
+    case pluginhost::kConfigTableMismatch: return "registered settings differ from swplugin_config_table";
     default: return "plugin initialization failed";
     }
 }
@@ -63,6 +66,7 @@ inline const char* result_code(SwResult rc) {
     case SWPLUGIN_E_INVALID: return "invalid_metadata";
     case SWPLUGIN_E_UNSUPPORTED: return "unsupported_capability";
     case SWPLUGIN_E_NOT_FOUND: return "missing_dependency";
+    case pluginhost::kConfigTableMismatch: return "config_table_mismatch";
     default: return "init_failed";
     }
 }
@@ -71,12 +75,7 @@ inline bool read_text(const SwText* t, uint32_t maxBytes, std::string& out, bool
         (t->bytes && !t->data) || (t->bytes && memchr(t->data, 0, t->bytes))) return false;
     out.assign(t->data ? t->data : "", t->bytes); return pluginconfig::valid_utf8(out);
 }
-inline bool valid_id(const std::string& s) {
-    if (s.empty() || s.size() > 32 || s[0] < 'a' || s[0] > 'z') return false;
-    for (char c : s) if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
-    if (s == "con" || s == "prn" || s == "aux" || s == "nul") return false;
-    return !(s.size() == 4 && (s.compare(0, 3, "com") == 0 || s.compare(0, 3, "lpt") == 0) && s[3] >= '1' && s[3] <= '9');
-}
+inline bool valid_id(const std::string& s) { return pluginconfig::valid_id(s); }
 inline bool read_version(const SwVersion& in, pluginhost::Version& out) {
     if (in.size < sizeof(SwVersion)) return false;
     out = { in.major, in.minor, in.patch }; return true;
@@ -103,6 +102,27 @@ inline bool copy_metadata(Candidate& c, const SwPluginInfo& raw, std::string& er
         m.dependencies.push_back(std::move(d));
     }
     c.meta = std::move(m); c.haveMetadata = true; return true;
+}
+
+// Reads swplugin_config_table without starting the plug-in. Missing, malformed or mismatched tables make the
+// candidate ineligible: a plug-in whose settings the host cannot show is not loaded.
+inline bool read_config_table(Candidate& c) {
+    auto table = reinterpret_cast<SwPluginConfigTableFn>(GetProcAddress(c.module, "swplugin_config_table"));
+    if (!table) { copy_failure(c, "missing_export", "missing swplugin_config_table export"); return false; }
+    SwConfigTable raw{}; raw.size = sizeof raw; SwResult rc = SWPLUGIN_E_INTERNAL;
+    try { rc = table(&raw); } catch (...) { rc = SWPLUGIN_E_INTERNAL; }
+    std::string error;
+    if (rc != SWPLUGIN_OK || !pluginconfig::read_table(&raw, c.configTable, error)) {
+        copy_failure(c, "invalid_metadata", rc != SWPLUGIN_OK ? "swplugin_config_table returned " + std::to_string(rc) : error);
+        return false;
+    }
+    std::string id; pluginhost::Version version;
+    if (!read_text(&raw.id, 32, id) || id != c.meta.id || !read_version(raw.version, version) ||
+        pluginhost::compare_version(version, c.meta.version) != 0) {
+        copy_failure(c, "config_table_mismatch", "swplugin_config_table declares another plug-in ID or version");
+        return false;
+    }
+    return true;
 }
 
 struct Manager {
@@ -171,7 +191,7 @@ struct Manager {
                 else if ((c.meta.requiredCapabilities & ~(SWPLUGIN_CAP_EXTERNAL |
                          (c.meta.requiredMinor >= 1 ? SWPLUGIN_CAP_APPEARANCE : 0))) != 0)
                     copy_failure(c, "unsupported_capability", "required host capabilities are unavailable");
-                else c.eligible = true;
+                else c.eligible = read_config_table(c);
             }
             candidates.push_back(std::move(c));
         }
@@ -321,7 +341,7 @@ struct Manager {
                 c.error = "required dependency " + c.reasonDependency + " failed to initialize"; continue;
             }
             std::wstring iniPath = dllDirectory + L"\\plugins\\" + utf16(c.meta.id) + L".ini";
-            SwResult rc = host.load(c.meta, c.init, iniPath);
+            SwResult rc = host.load(c.meta, c.init, iniPath, &c.configTable);
             if (rc != SWPLUGIN_OK) {
                 c.eligible = false; c.reasonCode = result_code(rc); c.error = std::string(result_reason(rc)) + " (" + std::to_string(rc) + ")";
                 if (c.module) { FreeLibrary(c.module); c.module = nullptr; }

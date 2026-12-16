@@ -57,12 +57,20 @@ void log_interface_failure(const SwHostApi* host, SwResult result) {
 void write_row(const SwHostApi* h, SwWriteSink* sink, const char* key, const char* value) {
     SwText k = text(key), v = text(value); h->write_row(h->host_context, sink, &k, &v);
 }
-SwResult register_cfg(const SwHostApi* h, const char* key, uint32_t type, double def,
-                      double min, double max, const char* label, const char* help) {
-    SwConfigDef d{}; d.size = sizeof d; d.type = type; d.flags = SWPLUGIN_CFG_SHOW;
-    d.key = text(key); d.label = text(label); d.help = text(help);
-    d.default_value = def; d.min_value = min; d.max_value = max;
-    return h->register_config(h->host_context, &d);
+// The one table of FakeMissile's settings (fakemissile_settings.h): swplugin_config_table exports it and
+// swplugin_init registers it, so the GUI-side table and the server registration cannot drift apart.
+const std::vector<SwConfigDef>& config_table() {
+    static const std::vector<SwConfigDef> items = [] {
+        std::vector<SwConfigDef> out;
+        for (const auto& s : settings) {
+            SwConfigDef d{}; d.size = sizeof d; d.type = s.type; d.flags = SWPLUGIN_CFG_SHOW;
+            d.key = text(s.key); d.label = text(s.label); d.help = text(s.help);
+            d.default_value = s.initial; d.min_value = s.min; d.max_value = s.max;
+            out.push_back(d);
+        }
+        return out;
+    }();
+    return items;
 }
 bool get_config(const SwHostApi* h, const char* key, double& value) {
     SwText k = text(key); return h->get_config(h->host_context, &k, &value) == SWPLUGIN_OK && std::isfinite(value);
@@ -133,6 +141,7 @@ SwResult clear_one(Context& c, uint32_t id) {
 struct Attempts {
     Context& c;
     bool tried = false, failed = false;
+    bool settled = false;   // nothing is wanted and nothing is held: an old failure no longer applies
     SwResult record(SwResult result) {
         tried = true;
         if (result != SWPLUGIN_OK) {
@@ -141,7 +150,10 @@ struct Attempts {
         }
         return result;
     }
-    ~Attempts() { if (tried) c.applyFailed = failed; }
+    ~Attempts() {
+        if (settled) c.applyFailed = false;
+        else if (tried) c.applyFailed = failed;
+    }
 };
 void clear_owned(Context& c) {
     Attempts attempts{c};
@@ -149,6 +161,7 @@ void clear_owned(Context& c) {
         if (attempts.record(clear_one(c, it->first)) == SWPLUGIN_OK) it = c.owned.erase(it);
         else ++it;
     }
+    attempts.settled = c.owned.empty();
 }
 void update_config(Context& c) {
     double values[settingCount];
@@ -204,6 +217,7 @@ void reconcile(Context& c) {
             else retry = true;
         }
     }
+    attempts.settled = desired.empty() && c.owned.empty();
     c.retryTick = c.world.tick + 15;
     c.retryScheduled = retry;
     c.dirty = false;
@@ -340,6 +354,15 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo
     *out = info; return SWPLUGIN_OK;
 }
 
+extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_config_table(SwConfigTable* out) {
+    if (!out || out->size < sizeof(SwConfigTable)) return SWPLUGIN_E_INVALID;
+    SwConfigTable table{}; table.size = sizeof table;
+    const std::vector<SwConfigDef>& items = config_table();
+    table.count = (uint32_t)items.size(); table.items = items.data();
+    table.id = text(id); table.version = version;
+    *out = table; return SWPLUGIN_OK;
+}
+
 extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi* host, SwPluginApi* out) {
     if (!host || !out || host->size < sizeof(SwHostApi) || out->size < sizeof(SwPluginApi) ||
         host->abi_major != SWPLUGIN_ABI_MAJOR || host->abi_minor < 1 ||
@@ -355,8 +378,8 @@ extern "C" SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*
         SwResult r = host->with_interface(host->host_context, &kProvider, &kInterface,
             &kInterfaceVersion, sizeof(WmFakeOrdersApiV1), verify_interface, nullptr);
         if (r != SWPLUGIN_OK) { log_interface_failure(host, r); return r; }
-        for (const auto& def : settings) {
-            r = register_cfg(host, def.key, def.type, def.initial, def.min, def.max, def.label, def.help);
+        for (const SwConfigDef& def : config_table()) {
+            r = host->register_config(host->host_context, &def);
             if (r != SWPLUGIN_OK) return r;
         }
         const SwResult rows[] = {

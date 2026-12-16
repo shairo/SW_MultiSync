@@ -4,6 +4,8 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace fakemissile_gui {
 namespace {
@@ -18,10 +20,11 @@ struct Placement { int x, y, w, h; };
 constexpr Placement positions[] = {
     {18,10,-330,25},{18,36,-330,20},{-290,15,270,32},
     {28,76,318,28},{28,104,318,26},{28,132,318,40},{28,174,318,22},
-    {28,199,160,26},{190,199,112,26},{310,199,36,26},
-    {28,228,318,22},{28,253,160,26},{190,253,112,26},{310,253,36,26},{28,281,318,38},
+    {28,199,160,26},{190,199,96,26},{288,199,20,26},{310,199,48,26},
+    {28,228,318,22},{28,253,160,26},{190,253,96,26},{288,253,20,26},{310,253,48,26},{28,281,318,38},
     {28,322,318,26},{28,350,318,39},
-    {28,392,126,30},{162,392,184,30},{28,425,318,20},{28,446,318,34},
+    // 確定 right under the settings (with its Enter hint beside it), 既定に戻す below it (2026-12-16, user).
+    {28,392,126,30},{162,392,184,30},{28,426,126,30},{28,459,318,20},{28,481,318,34},
     {390,76,-418,28},{390,108,130,23},{528,108,-548,23},
     {390,135,86,25},{482,135,86,25},{574,135,86,25},
     {390,181,130,23},{528,181,-548,23},
@@ -45,6 +48,7 @@ bool wrapping(unsigned item) {
 bool heading(unsigned item) { return item == title || item == settingsTitle || item == statusTitle; }
 bool edit(unsigned item) { return item == trailEdit || item == depthEdit; }
 bool check_box(unsigned item) { return item == enableBox || item == shipBox; }
+bool saved(const char* message) { return message == changed || message == savedPending || message == savedOffline; }
 std::wstring wide(const std::string& value) {
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), (int)value.size(), nullptr, 0);
     std::wstring result(n, L'\0');
@@ -92,7 +96,6 @@ struct View {
     bool assigning = false, layingOut = false;
     int width = -1, height = -1, scrollY = 0, contentHeight = 0, leftExtra = 0, rightExtra = 0, headExtra = 0;
     int wheel = 0, tracked = -1;
-    HWND focusDestination = nullptr;
 
     int scale(int n) const { return MulDiv(n, layout.dpi ? layout.dpi : 96, 96); }
     RECT bounds(Placement p, int w) const {
@@ -241,25 +244,32 @@ struct View {
                 assigning = false;
             }
         }
+        show_pending();
     }
     void restore_all(bool discard) {
         for (unsigned i = 0; i < editorCount; ++i) if (discard || !dirty[i]) restore(i);
     }
+    // 未確定 marks and the 確定 button follow the unsent number edits. Enabling is the same rule as the edits.
+    void show_pending() {
+        label(trailPending, dirty[trail] ? pendingText : "");
+        label(depthPending, dirty[depth] ? pendingText : "");
+        enable_controls();
+    }
+    // Not disabled while a change is being sent: the call is synchronous (nothing else runs meanwhile, and
+    // `busy` refuses re-entry), and disabling the control the user is pressing would swallow the click.
     void enable_controls() {
-        const bool enable = connected && valid && !busy && !refreshPending;
+        const bool enable = connected && valid && !refreshPending;
         for (Item i : editors) if ((IsWindowEnabled(controls[i].window) != FALSE) != enable)
             EnableWindow(controls[i].window, enable);
         if ((IsWindowEnabled(controls[defaults].window) != FALSE) != enable)
             EnableWindow(controls[defaults].window, enable);
+        const bool confirmable = enable && (dirty[trail] || dirty[depth]);
+        if ((IsWindowEnabled(controls[confirm].window) != FALSE) != confirmable)
+            EnableWindow(controls[confirm].window, confirmable);
     }
-    void mutate(unsigned index, const std::string& value) {
-        if (!can_send()) return;
+    // One IPC call for one setting (or the bulk defaults). The reply updates the confirmed values and refreshPending.
+    Feedback transmit(unsigned index, const std::string& value) {
         const std::string request = index == settingCount ? defaults_request : set_request(index, value);
-        busy = true;
-        label(feedback, inProgress);
-        HWND focused = GetFocus();
-        enable_controls();
-
         std::array<char, SWPLUGIN_GUI_MAX_REPLY_BYTES> reply{};
         uint32_t size = 0;
         const SwText input{sizeof(SwText), (uint32_t)request.size(), request.c_str()};
@@ -267,33 +277,83 @@ struct View {
         const auto response = mutation_feedback(size <= reply.size() ? std::string(reply.data(), size) : "",
             result, index, values);
         refreshPending = response.unknown;
-        if (index == settingCount && response.message == changed) restore_all(true);
-        else restore_all(false);
+        return response;
+    }
+    // Puts the focus back on `focused` unless the user has moved it to another enabled control of the screen.
+    void restore_focus(HWND focused) {
+        if (!focused || !IsChild(window, focused) || !visible || !IsWindowEnabled(focused)) return;
+        const HWND now = GetFocus();
+        if (now && now != focused && IsWindowEnabled(now)) return;
+        if (now != focused) SetFocus(focused);
+    }
+    // A number edit (index < editorCount, still dirty) stays 未確定 with its typed text unless the save succeeds.
+    void mutate(unsigned index, const std::string& value) {
+        if (!can_send()) return;
+        busy = true;
+        label(feedback, inProgress);
+        HWND focused = GetFocus();
+        const auto response = transmit(index, value);
+        const bool ok = saved(response.message);
+        if (ok && index < editorCount) dirty[index] = false;
+        restore_all(index == settingCount && ok);
         busy = false;
-        enable_controls();
-        if (focused && IsChild(window, focused) && IsWindowEnabled(focused) && visible && !GetFocus())
-            SetFocus(focused);
+        show_pending();
+        restore_focus(focused);
         label(feedback, response.message);
         if (response.refresh) host.request_refresh(host.gui_context);
     }
-    void commit(unsigned index, bool leaving) {
-        if (!dirty[index] || busy) return;
-        if (!can_send()) { restore(index); return; }
-        const std::string input = narrow(window_text(controls[editors[index]].window));
-        const std::string normalized = input_value(input, index);
-        if (normalized.empty()) {
-            label(feedback, invalidNumber);
-            if (leaving) restore(index);
-            return;
+    // 確定: sends every unsent number in screen order. A value that is out of range or not a number is not
+    // sent; its 未確定 stays and the others still go. The first refused or unknown send stops the rest: that
+    // edit keeps its typed text and 未確定 (so 確定 can send it again), and the edits after it stay 未確定 and
+    // unsent. A value equal to the confirmed one is only cleared.
+    void confirm_values() {
+        if (busy || !can_send()) return;
+        std::vector<std::pair<unsigned, std::string>> queue;
+        bool invalid = false;
+        for (unsigned index = 0; index < editorCount; ++index) {
+            if (!edit(editors[index]) || !dirty[index]) continue;
+            const std::string normalized = input_value(narrow(window_text(controls[editors[index]].window)), index);
+            if (normalized.empty()) invalid = true;
+            else if (normalized == values[index]) dirty[index] = false;
+            else queue.emplace_back(index, normalized);
         }
-        dirty[index] = false;
-        if (input == values[index]) restore(index);
-        else mutate(index, normalized);
+        busy = true;
+        label(feedback, inProgress);
+        HWND focused = GetFocus();
+        Feedback last{};
+        HWND sentEdit = nullptr;
+        bool failed = false, refresh = false;
+        for (const auto& [index, value] : queue) {
+            sentEdit = controls[editors[index]].window;
+            last = transmit(index, value);
+            refresh = refresh || last.refresh;
+            if (!saved(last.message)) { failed = true; break; }
+            dirty[index] = false;   // only a saved edit leaves 未確定
+        }
+        busy = false;
+        restore_all(false);
+        show_pending();
+        // 確定 keeps the focus while unsent edits remain. Once it has disabled itself, the focus goes to the
+        // edit that was sent last (never to 既定に戻す, which sends at once).
+        if (focused == controls[confirm].window && !IsWindowEnabled(focused))
+            focused = sentEdit ? sentEdit : controls[trailEdit].window;
+        restore_focus(focused);
+        label(feedback, failed ? last.message : invalid ? invalidNumber : queue.empty() ? "" : last.message);
+        if (refresh) host.request_refresh(host.gui_context);
+    }
+    // Enter in a number edit sends that edit only. Leaving the edit, or the screen, sends nothing.
+    void commit(unsigned index) {
+        if (!dirty[index] || busy || !can_send()) return;   // hidden: the value and its mark stay (see set_visible)
+        const std::string normalized = input_value(narrow(window_text(controls[editors[index]].window)), index);
+        if (normalized.empty()) { label(feedback, invalidNumber); return; }
+        if (normalized == values[index]) { dirty[index] = false; restore(index); }
+        else mutate(index, normalized);   // a refused or failed save keeps the typed text and 未確定
     }
     void command(unsigned id, unsigned code) {
         if (busy || assigning || id == 0 || id > itemCount) return;
         unsigned i = id - 1;
         if (i == defaults && code == BN_CLICKED) { mutate(settingCount, {}); return; }
+        if (i == confirm && code == BN_CLICKED) { confirm_values(); return; }
         for (unsigned index = 0; index < editorCount; ++index) {
             if (editors[index] != i) continue;
             if (check_box(i) && code == BN_CLICKED) {
@@ -302,8 +362,7 @@ struct View {
             } else if (edit(i) && code == EN_CHANGE && can_send()) {
                 dirty[index] = true;
                 label(feedback, "");
-            } else if (edit(i) && code == EN_KILLFOCUS && focusDestination && IsChild(window, focusDestination)) {
-                commit(index, true);
+                show_pending();
             }
         }
     }
@@ -315,7 +374,11 @@ struct View {
         else values = {};
         restore_all(!valid);
         enable_controls();
-        model = evaluate(slice(snapshot.plugin_status_json), true);
+        // Settings are saved with or without the server; only the live status needs a running server.
+        model = evaluate(slice(snapshot.plugin_status_json), (snapshot.flags & SWPLUGIN_GUI_SNAPSHOT_HOOKED) != 0);
+        // Without the server the change is only saved; it applies when the server starts (same wording as WebMap).
+        label(saveHelp, (snapshot.flags & SWPLUGIN_GUI_SNAPSHOT_HOOKED) != 0
+            ? "変更はすぐに効き、自動で保存されます。" : "変更は自動で保存されます。サーバーの起動時に反映されます。");
         render();
     }
     void set_connection(bool next) {
@@ -344,7 +407,7 @@ struct View {
             const wchar_t* cls = L"STATIC";
             if (edit(i)) {
                 cls = L"EDIT"; style |= WS_TABSTOP | ES_AUTOHSCROLL; ex = WS_EX_CLIENTEDGE;
-            } else if (check_box(i) || pill(i) || i == defaults) {
+            } else if (check_box(i) || pill(i) || i == defaults || i == confirm) {
                 cls = L"BUTTON"; style |= WS_TABSTOP;
                 style |= check_box(i) ? BS_AUTOCHECKBOX : pill(i) ? BS_OWNERDRAW : BS_PUSHBUTTON;
             } else {
@@ -375,7 +438,8 @@ struct View {
         label(depthLabel, settings[depth].label); label(depthHelp, settings[depth].help);
         label(shipBox, settings[underShip].label); label(shipHelp, settings[underShip].help);
         controls[trailLabel].tip = controls[trailEdit].tip = wide(settings[trail].help);
-        label(defaults, "既定に戻す"); label(enterHelp, "数値は入力欄から離れるか Enter で確定");
+        label(defaults, "既定に戻す"); label(confirm, confirmText);
+        label(enterHelp, "未確定の数値は Enter か「確定」で送ります");
         label(saveHelp, "変更はすぐに効き、自動で保存されます。");
         label(providerTitle, "WebMap との接続"); label(providerHelp, "命令の受け取り口");
         label(ordersTitle, "アドオンからの命令"); label(ordersHelp, "噴煙をどこへ動かすか");
@@ -423,10 +487,11 @@ struct View {
             case totals: sample("補正中の車両 128 台・失敗 18,446,744,073,709,551,615 回"); break;
             case age: sample("最後の命令 2,147,483,647 tick 前"); break;
             case feedback: sample(uncertain); sample(writeFailed); sample(invalidNumber); sample(rejected); break;
+            case trailPending: case depthPending: sample(pendingText); break;
             }
 
             if (pill(i)) needed += 2 * scale(2);
-            if (edit(i) || i == defaults) needed = (std::max)(needed, measured(dc, i, L"0", available) + scale(6));
+            if (edit(i) || i == defaults || i == confirm) needed = (std::max)(needed, measured(dc, i, L"0", available) + scale(6));
             // Edge rounding can shift by one pixel when an earlier row grows.
             const int dpi = layout.dpi ? layout.dpi : 96;
             while ((int64_t)(p.h + extraHeight[i]) * dpi / 96 < needed) ++extraHeight[i];
@@ -552,7 +617,7 @@ LRESULT CALLBACK control_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
         case WM_KEYDOWN:
             if (edit(item) && (wp == VK_RETURN || wp == VK_ESCAPE)) {
                 for (unsigned i = 0; i < editorCount; ++i) if (editors[i] == item) {
-                    if (wp == VK_RETURN) self.commit(i, false);
+                    if (wp == VK_RETURN) self.commit(i);
                     else { self.restore(i); self.label(feedback, ""); }
                 }
                 return 0;
@@ -568,16 +633,8 @@ LRESULT CALLBACK control_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
             if (edit(item) && (wp == VK_RETURN || wp == VK_ESCAPE)) return 0;
             break;
         case WM_SETFOCUS: self.focus(item); break;
-
-        case WM_KILLFOCUS: {
-            self.close_tip();
-            if (!edit(item) || self.busy) break;
-            const HWND previous = self.focusDestination;
-            self.focusDestination = (HWND)wp;
-            const auto result = DefSubclassProc(hwnd, msg, wp, lp);
-            self.focusDestination = previous;
-            return result;
-        }
+        // Leaving a control sends nothing and keeps the unsent numbers: they go only with Enter or 確定.
+        case WM_KILLFOCUS: self.close_tip(); break;
         case WM_MOUSEWHEEL: return SendMessageW(self.window, msg, wp, lp);
         case WM_NCDESTROY: RemoveWindowSubclass(hwnd, control_proc, id); break;
         }
@@ -608,7 +665,10 @@ LRESULT CALLBACK panel_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (Item i : {trailEdit, depthEdit}) {
                 if (view->controls[i].window == (HWND)lp) return DefWindowProcW(hwnd, msg, wp, lp);
             }
-            SetTextColor((HDC)wp, RGB(73,80,87)); SetBkMode((HDC)wp, TRANSPARENT);
+            // The 未確定 mark is drawn in the yellow of the 補正 tone so that an unsent number stands out.
+            SetTextColor((HDC)wp, view->controls[trailPending].window == (HWND)lp || view->controls[depthPending].window == (HWND)lp
+                ? RGB(133,100,4) : RGB(73,80,87));
+            SetBkMode((HDC)wp, TRANSPARENT);
             return (LRESULT)GetStockObject(NULL_BRUSH);
         case WM_DRAWITEM:
             view->paint_badge(*reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
@@ -628,7 +688,7 @@ LRESULT CALLBACK panel_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SHOWWINDOW:
-            if (!wp) { view->close_tip(); view->restore_all(true); }
+            if (!wp) view->close_tip();   // hiding keeps the unsent numbers
             break;
         case WM_DESTROY:
             view->visible = false;
@@ -696,10 +756,10 @@ void SWPLUGIN_CALL set_visible(void* context, uint32_t visible) {
         auto& v = *static_cast<View*>(context);
         if (v.visible == (visible != 0)) return;
         v.visible = visible != 0;
+        // Hiding (a tab switch) keeps the unsent numbers and their 未確定 marks; only the tip closes.
         if (!v.visible) {
             v.close_tip();
             SendMessageW(v.tooltip, TTM_POP, 0, 0);
-            v.restore_all(true);
         }
         ShowWindow(v.window, visible ? SW_SHOWNA : SW_HIDE);
         if (visible) RedrawWindow(v.window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);

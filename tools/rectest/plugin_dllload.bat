@@ -72,10 +72,15 @@ call :fixture webmap_legacy 23 || exit /b 1
 call :fixture webmap_mismatch 24 || exit /b 1
 call :fixture no_describe 3 /DTEST_MISSING_DESCRIBE || exit /b 1
 call :fixture no_init 3 /DTEST_MISSING_INIT || exit /b 1
+call :fixture cfgmismatch 26 || exit /b 1
+call :fixture notable 3 /DTEST_MISSING_TABLE || exit /b 1
 
 echo === real DLL test harness ===
 cl %CL_OPT% /c /Fo:"%OUT%\obj\test_plugin_dllload.obj" "%ROOT%\tools\rectest\test_plugin_dllload.cpp" || exit /b 1
 link /NOLOGO /OUT:"%OUT%\test_plugin_dllload.exe" "%OUT%\obj\test_plugin_dllload.obj" ws2_32.lib || exit /b 1
+
+echo === settings screen against the real DLL ===
+cl %CL_OPT% /Fo:"%OUT%\obj\test_plugin_gui_real.obj" /Fe:"%OUT%\test_plugin_gui_real.exe" "%ROOT%\tools\rectest\test_plugin_gui_real.cpp" /link user32.lib gdi32.lib comctl32.lib ole32.lib advapi32.lib ws2_32.lib kernel32.lib || exit /b 1
 
 echo === FakeMissile server behavior ===
 cl %CL_OPT% /c /Fo:"%OUT%\obj\test_fakemissile.obj" "%ROOT%\tools\rectest\test_fakemissile.cpp" || exit /b 1
@@ -106,13 +111,15 @@ call :case_fake_mismatch || set /a FAIL+=1
 call :case_fake_initfail || set /a FAIL+=1
 call :case_fake_both || set /a FAIL+=1
 call :case_fake_unload || set /a FAIL+=1
+call :case_config_table || set /a FAIL+=1
+call :case_gui_real || set /a FAIL+=1
 set RESULT_COUNT=0
 for /f "usebackq delims=" %%L in (`findstr /s /c:"RESULT:" "%OUT%\results\*.txt"`) do set /a RESULT_COUNT+=1
 set OK_COUNT=0
 for /f "usebackq delims=" %%L in (`findstr /s /c:"RESULT: ok" "%OUT%\results\*.txt"`) do set /a OK_COUNT+=1
-if not "%RESULT_COUNT%"=="22" (echo RESULT line count mismatch: %RESULT_COUNT% of 22 & set /a FAIL+=1)
+if not "%RESULT_COUNT%"=="24" (echo RESULT line count mismatch: %RESULT_COUNT% of 24 & set /a FAIL+=1)
 if not "%OK_COUNT%"=="%RESULT_COUNT%" (echo RESULT ok count mismatch: %OK_COUNT% of %RESULT_COUNT% & set /a FAIL+=1)
-echo RESULT lines: %RESULT_COUNT% / 22; ok: %OK_COUNT%
+echo RESULT lines: %RESULT_COUNT% / 24; ok: %OK_COUNT%
 echo === plugin_dllload: %FAIL% case(s) failed ===
 exit /b %FAIL%
 
@@ -126,8 +133,7 @@ exit /b 0
 
 :begin
 set CASE=%1
-rem SWT_PORT_OFFSET lets several checkouts run this suite at once without port clashes.
-set /a PORT=%2+SWT_PORT_OFFSET
+set PORT=%2
 set ENABLED=%3
 set D=%OUT%\cases\%CASE%
 mkdir "%D%\plugins"
@@ -140,7 +146,7 @@ exit /b 0
 
 :run
 set CASE=%1
-set /a PORT=%2+SWT_PORT_OFFSET
+set PORT=%2
 set D=%OUT%\cases\%CASE%
 echo --- %CASE%
 pushd "%D%"
@@ -308,3 +314,25 @@ copy /y "%OUT%\obj\webmap_trace.dll" "%D%\plugins\webmap.dll" >nul
 copy /y "%OUT%\obj\fakemissile_trace.dll" "%D%\plugins\fakemissile.dll" >nul
 call :run fake_unload 28421
 exit /b %ERRORLEVEL%
+
+:case_config_table
+call :begin config_table 28423 1
+copy /y "%OUT%\obj\cfgmismatch.dll" "%D%\plugins\00_cfgmismatch.dll" >nul
+copy /y "%OUT%\obj\notable.dll" "%D%\plugins\01_notable.dll" >nul
+copy /y "%OUT%\obj\provider.dll" "%D%\plugins\02_provider.dll" >nul
+call :run config_table 28423
+exit /b %ERRORLEVEL%
+
+:case_gui_real
+call :begin gui_real 28424 1
+mkdir "%D%\gui\plugins"
+copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
+copy /y "%OUT%\obj\webmap.dll" "%D%\gui\plugins\webmap.dll" >nul
+echo --- gui_real
+pushd "%D%"
+"%OUT%\test_plugin_gui_real.exe" "%D%\swhook.dll" 28424 "%D%\gui" > "%OUT%\results\gui_real.txt" 2>&1
+set RC=%ERRORLEVEL%
+type "%OUT%\results\gui_real.txt"
+findstr /c:"RESULT: ok" "%OUT%\results\gui_real.txt" >nul || set RC=1
+popd
+exit /b %RC%

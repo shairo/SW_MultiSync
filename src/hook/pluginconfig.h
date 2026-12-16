@@ -80,12 +80,64 @@ inline bool valid_utf8(const std::string& s) {
     return true;
 }
 
+// A plug-in ID: its INI file name and the prefix of its keys. Starts with a lower-case letter; then lower-case letters,
+// digits and '_'; at most 32 bytes; not a Windows device name. The server and the GUI (without a server) both check it.
+inline bool valid_id(const std::string& s) {
+    if (s.empty() || s.size() > 32 || s[0] < 'a' || s[0] > 'z') return false;
+    for (char c : s) if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+    if (s == "con" || s == "prn" || s == "aux" || s == "nul") return false;
+    return !(s.size() == 4 && (s.compare(0, 3, "com") == 0 || s.compare(0, 3, "lpt") == 0) && s[3] >= '1' && s[3] <= '9');
+}
 inline bool valid_key(const std::string& key) {
     if (key.empty() || key.size() > 63 || !((key[0] >= 'A' && key[0] <= 'Z') || (key[0] >= 'a' && key[0] <= 'z'))) return false;
     for (char c : key) if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                              (c >= '0' && c <= '9') || c == '_')) return false;
     return true;
 }
+// One setting as its plug-in declares it: the same checks serve registration (swplugin_init) and the
+// table read without a server (swplugin_config_table), so both see the same settings.
+struct Spec { std::string key, label, help; uint32_t type = 0, flags = 0; double def = 0, min = 0, max = 0; };
+inline bool read_sw_text(const SwText* t, uint32_t maxBytes, std::string& out, bool allowEmpty = false) {
+    if (!t || t->size < sizeof(SwText) || t->bytes > maxBytes || (!allowEmpty && !t->bytes) ||
+        (t->bytes && !t->data) || (t->bytes && memchr(t->data, 0, t->bytes))) return false;
+    out.assign(t->data ? t->data : "", t->bytes); return valid_utf8(out);
+}
+inline bool read_spec(const SwConfigDef* d, Spec& out, std::string& error) {
+    if (!d || d->size < sizeof(SwConfigDef) || d->reserved || !std::isfinite(d->default_value) ||
+        !std::isfinite(d->min_value) || !std::isfinite(d->max_value) || d->min_value > d->max_value ||
+        d->default_value < d->min_value || d->default_value > d->max_value ||
+        (d->type != SWPLUGIN_CFG_BOOL && d->type != SWPLUGIN_CFG_I32 && d->type != SWPLUGIN_CFG_F64) ||
+        (d->flags & ~SWPLUGIN_CFG_SHOW)) { error = "invalid setting definition"; return false; }
+    Spec s; s.type = d->type; s.flags = d->flags; s.def = d->default_value; s.min = d->min_value; s.max = d->max_value;
+    if (!read_sw_text(&d->key, 63, s.key) || !valid_key(s.key) ||
+        !read_sw_text(&d->label, 128, s.label) || s.label.empty() || !read_sw_text(&d->help, 512, s.help, true)) {
+        error = "invalid setting name, label or help"; return false;
+    }
+    if (d->type == SWPLUGIN_CFG_BOOL && (d->min_value != 0 || d->max_value != 1 ||
+        (d->default_value != 0 && d->default_value != 1))) { error = "invalid bool setting range"; return false; }
+    if (d->type == SWPLUGIN_CFG_I32 && (std::floor(d->default_value) != d->default_value ||
+        std::floor(d->min_value) != d->min_value || std::floor(d->max_value) != d->max_value ||
+        d->min_value < INT32_MIN || d->max_value > INT32_MAX)) { error = "invalid integer setting range"; return false; }
+    out = std::move(s); return true;
+}
+// The whole table: at most SWPLUGIN_MAX_CONFIG_KEYS settings with unique names.
+inline bool read_table(const SwConfigTable* t, std::vector<Spec>& out, std::string& error) {
+    out.clear();
+    if (!t || t->size < sizeof(SwConfigTable) || t->count > SWPLUGIN_MAX_CONFIG_KEYS || (t->count && !t->items)) {
+        error = "invalid configuration table"; return false;
+    }
+    for (uint32_t i = 0; i < t->count; ++i) {
+        Spec s; if (!read_spec(&t->items[i], s, error)) return false;
+        for (const Spec& old : out) if (old.key == s.key) { error = "duplicate setting in configuration table"; return false; }
+        out.push_back(std::move(s));
+    }
+    return true;
+}
+inline bool same_spec(const Spec& a, const Spec& b) {
+    return a.key == b.key && a.label == b.label && a.help == b.help && a.type == b.type && a.flags == b.flags &&
+        a.def == b.def && a.min == b.min && a.max == b.max;
+}
+
 inline const Field* find_field(const std::vector<Field>& fields, const std::string& key) {
     for (const Field& f : fields) if (f.key == key) return &f;
     return nullptr;
@@ -299,6 +351,74 @@ inline bool replace(const std::wstring& tempPath, const std::wstring& path, DWOR
         error = GetLastError(); return false;
     }
     error = ERROR_SUCCESS; return true;
+}
+
+// ---- the one writer of a plug-in's ini: the DLL (config.set / config.reload) and the GUI both use these ----
+// A requested change: one setting to a value (defaults = false), or every setting back to its default.
+struct Change { bool defaults = false; size_t index = 0; double value = 0; };
+// The planned write. ok = false: code and message are the error a config reply reports (same codes as before).
+struct Plan {
+    bool ok = false;
+    std::string code, message;
+    std::vector<double> values;   // every setting after the change, validated
+    Document document;            // the file as read; its metadata is checked again right before the replace
+    std::string bytes;            // the complete new ini
+};
+enum class Commit { ok, plugin_changed, config_changed, write_failed, replace_failed };
+
+// Pure except for reading the file: validates the change, rejects a file that was hand-edited since the running
+// values were loaded (every key but the changed one), and renders the new bytes. running has one value per field.
+inline Plan plan_change(const std::wstring& path, const std::vector<Field>& fields,
+                        std::vector<double> running, const Change& change) {
+    Plan p;
+    if (running.size() != fields.size()) { p.code = "config_invalid"; p.message = "設定値が型または範囲に合いません。"; return p; }
+    if (change.defaults) { for (size_t i = 0; i < fields.size(); ++i) running[i] = fields[i].def; }
+    else if (change.index < running.size()) running[change.index] = change.value;
+    else { p.code = "unknown_key"; p.message = "設定項目が見つかりません。"; return p; }
+    for (size_t i = 0; i < fields.size(); ++i) {
+        const Field& f = fields[i]; const double v = running[i];
+        if (!std::isfinite(v) || v < f.min || v > f.max ||
+            (f.type == SWPLUGIN_CFG_BOOL && v != 0 && v != 1) ||
+            (f.type == SWPLUGIN_CFG_I32 && (std::floor(v) != v || v < INT32_MIN || v > INT32_MAX))) {
+            p.code = "config_invalid"; p.message = "設定値が型または範囲に合いません。"; return p;
+        }
+    }
+    Document d = read(path, fields);
+    if (d.state == State::invalid || d.state == State::io_error) {
+        p.code = d.state == State::invalid ? "config_invalid" : "config_read_failed"; p.message = d.message; return p;
+    }
+    if (!change.defaults) {   // a hand edit of another key not yet reloaded: saving the running values would undo it
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (i == change.index) continue;
+            auto fv = d.values.find(fields[i].key);
+            if (fv != d.values.end() && fv->second != running[i]) {
+                p.code = "config_stale"; p.message = "設定ファイルが手で変更されています。config.reload で読み直してから変更してください。"; return p;
+            }
+        }
+    }
+    std::string bytes = render(d, fields, running);
+    if (bytes.size() > kMaxBytes) {   // the next read would reject it: keep the file and the values
+        p.code = "config_too_large"; p.message = "設定ファイルが 64 KiB を超えるため保存できません。コメントなどを減らしてください。"; return p;
+    }
+    p.ok = true; p.values = std::move(running); p.document = std::move(d); p.bytes = std::move(bytes);
+    return p;
+}
+// Step 1 of the write, done outside any lock: the planned bytes go to a temporary file next to the ini.
+inline bool write_temp(const Plan& plan, const std::wstring& path, std::wstring& tempPath, DWORD& error) {
+    return atomic_write(path, plan.bytes, tempPath, error);
+}
+// Step 2, under the caller's lock if it has one: stillCurrent says the values this plan came from are still live
+// (the DLL: the plug-in slot is unchanged). The ini is replaced only when its metadata is still the one read.
+// The temporary file is removed unless the replace succeeds.
+inline Commit replace_planned(const Plan& plan, const std::wstring& path, const std::wstring& tempPath,
+                              bool stillCurrent, DWORD& error) {
+    if (!stillCurrent) { DeleteFileW(tempPath.c_str()); return Commit::plugin_changed; }
+    FileMeta nowMeta{}; DWORD metaError = ERROR_SUCCESS;
+    if (!file_meta(path, nowMeta, &metaError) || !same_meta(plan.document.meta, nowMeta)) {
+        DeleteFileW(tempPath.c_str()); return Commit::config_changed;
+    }
+    if (!replace(tempPath, path, error)) { DeleteFileW(tempPath.c_str()); return Commit::replace_failed; }
+    error = ERROR_SUCCESS; return Commit::ok;
 }
 
 } // namespace pluginconfig

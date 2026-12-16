@@ -213,6 +213,7 @@ struct View {
         std::string status(snapshot->plugin_status_json.data ? snapshot->plugin_status_json.data : "", snapshot->plugin_status_json.bytes);
         std::string config(snapshot->plugin_config_json.data ? snapshot->plugin_config_json.data : "", snapshot->plugin_config_json.bytes);
         model = evaluate(status, config, snapshot->flags);
+        set_text(notice, W(webmap_gui::save_notice((snapshot->flags & SWPLUGIN_GUI_SNAPSHOT_HOOKED) != 0)));
         const char* version = json::find_value(status.c_str(), "version");
         std::string versionText; if (version) json::get_str(status.c_str(), "version", versionText);
         std::wstring titleText = L"連携プラグイン webmap.dll";
@@ -353,7 +354,7 @@ struct View {
     }
 
     void show_message(const MutationFeedback& m) {
-        feedbackColor = m.success ? RGB(21,87,36) : m.unknown ? RGB(133,100,4) : RGB(114,28,36);
+        feedbackColor = m.pending ? RGB(133,100,4) : m.success ? RGB(21,87,36) : m.unknown ? RGB(133,100,4) : RGB(114,28,36);
         resultMessage = W(m.message); set_text(feedback, resultMessage); InvalidateRect(feedback, nullptr, TRUE);
     }
 
@@ -376,7 +377,7 @@ struct View {
                         model.kinds[i] = v; SendMessageW(kind[i], BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
                     }
                 }
-            } else if (!defaults && index < 6) {
+            } else if (!defaults && index < kGuiKindCount) {
                 model.kinds[index] = value; SendMessageW(kind[index], BM_SETCHECK, value ? BST_CHECKED : BST_UNCHECKED, 0);
             }
             if (host.request_refresh) host.request_refresh(host.gui_context);

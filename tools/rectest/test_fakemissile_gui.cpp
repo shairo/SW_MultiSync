@@ -1,9 +1,11 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include "../../plugins/fakemissile/fakemissile_gui_logic.h"
+#include "../../src/gui/ui_dispatch.h"
 
 using namespace fakemissile_gui;
 
@@ -25,6 +27,23 @@ std::wstring text(HWND window) {
 }
 SwText slice(const std::string& value) {
     return {sizeof(SwText), (uint32_t)value.size(), value.c_str()};
+}
+// Windows under `parent` whose text is exactly `exact` (番号のない固定の文言だけを探す。「確定」は「未確定」に含まれる)。
+struct TextSearch { const wchar_t* exact; std::vector<HWND> found; };
+std::vector<HWND> windows_with_text(HWND parent, const wchar_t* exact) {
+    TextSearch search{exact, {}};
+    EnumChildWindows(parent, [](HWND child, LPARAM data) -> BOOL {
+        auto& s = *reinterpret_cast<TextSearch*>(data);
+        if (text(child) == s.exact) s.found.push_back(child);
+        return TRUE;
+    }, (LPARAM)&search);
+    return search.found;
+}
+// A push button (the 既定に戻す and 確定 buttons), told apart from the owner-drawn badges and checkboxes by style.
+bool push_button(HWND child) {
+    wchar_t cls[32]{};
+    GetClassNameW(child, cls, _countof(cls));
+    return std::wcscmp(cls, L"BUTTON") == 0 && (GetWindowLongPtrW(child, GWL_STYLE) & 0xF) == BS_PUSHBUTTON;
 }
 std::string config_values_json() {
     json::JsonW config;
@@ -129,22 +148,32 @@ LRESULT CALLBACK monitor_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR i
 }
 struct Mock {
     enum Response { accept, reject, writeError, malformed, transport, busy, staleScope } response = accept;
-    unsigned calls = 0, refreshes = 0;
+    unsigned calls = 0, refreshes = 0, gated = 0;
+    // The next `okFirst` calls succeed whatever `response` says (a batch that fails after its first sends).
+    unsigned okFirst = 0;
+    // The real host (plugin_gui_host.h do_call) lets a screen call the IPC only while it dispatches user
+    // input; focus lost because the GUI was deactivated arrives outside that. Tests clear `input` for it.
+    bool input = true;
+    // When set, the mock gates like the real host: only while ui_dispatch::dispatch handles user input.
+    const bool* dispatching = nullptr;
     std::string last;
     static SwResult SWPLUGIN_CALL ipc(void* ctx, const SwText* request, char* output, uint32_t capacity, uint32_t* length) {
         auto& m = *static_cast<Mock*>(ctx);
+        *length = 0;
+        if (!m.input || (m.dispatching && !*m.dispatching)) { ++m.gated; return SWPLUGIN_GUI_E_DISCONNECTED; }
         ++m.calls;
         m.last.assign(request->data, request->bytes);
         *length = 0;
-        if (m.response == transport) return SWPLUGIN_GUI_E_TRANSPORT;
-        if (m.response == busy) return SWPLUGIN_GUI_E_BUSY;
-        if (m.response == staleScope) return SWPLUGIN_GUI_E_STALE;
+        const Response response = m.okFirst ? (--m.okFirst, accept) : m.response;
+        if (response == transport) return SWPLUGIN_GUI_E_TRANSPORT;
+        if (response == busy) return SWPLUGIN_GUI_E_BUSY;
+        if (response == staleScope) return SWPLUGIN_GUI_E_STALE;
         std::string result;
         const auto fields = object(m.last);
         const auto key = string_value(raw(fields, "key"));
-        if (m.response == reject) result = R"({"ok":false,"error":"out_of_range"})";
-        else if (m.response == writeError) result = R"({"ok":false,"error":"config_write_failed"})";
-        else if (m.response == malformed) result = R"({"ok":true,"key":"fakemissile.enabled","value":4})";
+        if (response == reject) result = R"({"ok":false,"error":"out_of_range"})";
+        else if (response == writeError) result = R"({"ok":false,"error":"config_write_failed"})";
+        else if (response == malformed) result = R"({"ok":true,"key":"fakemissile.enabled","value":4})";
         else if (raw(fields, "defaults") == "true")
             result = "{\"ok\":true,\"plugin\":\"fakemissile\",\"config\":" + config_values_json() + "}";
         else result = "{\"ok\":true,\"key\":\"" + key + "\",\"value\":" + raw(fields, "value") + "}";
@@ -254,7 +283,7 @@ struct Gui {
         const bool edit = item == trailEdit || item == depthEdit;
         if (badge) InflateRect(&rect, -scale(4), -scale(2));
         else if (item == enableBox || item == shipBox) rect.left += scale(20);
-        else if (item == defaults) InflateRect(&rect, -scale(4), -scale(4));
+        else if (push_button(child)) InflateRect(&rect, -scale(4), -scale(4));
         else if (edit && diagnostic) {
             SendMessageW(child, EM_GETRECT, 0, (LPARAM)&rect);
             RECT client{};
@@ -406,6 +435,11 @@ void layout_tests(Gui& gui, int dpi, int clientHeight, bool scroll) {
         check(range.nPos > 0, "wheel scrolls the view");
         SendMessageW(gui.view.child, WM_VSCROLL, SB_TOP, 0);
     }
+    // Unsent numbers: both 未確定 marks and the 確定 button are on the screen and fit at every DPI.
+    SetWindowTextW(gui.hwnd(trailEdit), L"7"); SetWindowTextW(gui.hwnd(depthEdit), L"8");
+    check(windows_with_text(gui.view.child, L"未確定").size() == 2, "each unsent edit shows 未確定");
+    check(windows_with_text(gui.view.child, L"確定").size() == 1, "one 確定 button on the screen");
+    gui.fit_all();
     gui.update(R"({"rows":[]})");
     gui.fit_all();
     gui.close();
@@ -414,73 +448,254 @@ void layout_tests(Gui& gui, int dpi, int clientHeight, bool scroll) {
 void operation_tests(Gui& gui) {
     if (!gui.create(96, 525)) { check(false, "recreate GUI for operations"); return; }
     gui.update(status());
+    const HWND panel = gui.view.child;
     const HWND depthControl = gui.hwnd(depthEdit), trailControl = gui.hwnd(trailEdit), defaultsControl = gui.hwnd(defaults);
+    const auto buttons = windows_with_text(panel, L"確定");
+    const HWND confirmButton = buttons.size() == 1 ? buttons[0] : nullptr;
     auto& m = gui.mock;
     auto set = [](HWND hwnd, const wchar_t* value) { SetFocus(hwnd); SetWindowTextW(hwnd, value); };
     auto enter = [](HWND hwnd) { SendMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0); };
+    auto press = [](HWND button) { if (button) SendMessageW(button, BM_CLICK, 0, 0); };
+    auto pending = [&] { return (int)windows_with_text(panel, L"未確定").size(); };
+    auto confirmable = [&] { return confirmButton != nullptr && IsWindowEnabled(confirmButton) != FALSE; };
+    auto feedbackText = [&] { return text(gui.hwnd(feedback)); };
+
+    // Poll keeps the typed text and its selection; Enter sends that one edit.
     set(depthControl, L" 325.5e0 ");
     SendMessageW(depthControl, EM_SETSEL, 1, 3);
     gui.update(status());
     DWORD first = 0, last = 0;
     SendMessageW(depthControl, EM_GETSEL, (WPARAM)&first, (LPARAM)&last);
-    check(text(depthControl) == L" 325.5e0 " && first == 1 && last == 3, "poll preserves dirty text and selection");
+    check(text(depthControl) == L" 325.5e0 " && first == 1 && last == 3, "poll preserves unsent text and selection");
     enter(depthControl);
     check(m.calls == 1 && m.refreshes == 1 && m.last == set_request(depth, "325.5") &&
         text(depthControl) == L"325.5", "Enter sends once and reflects response");
     SetFocus(trailControl);
     check(m.calls == 1, "focus change after Enter does not send again");
-    set(trailControl, L"17.25"); SetFocus(depthControl);
-    check(m.calls == 2 && m.last == set_request(trail, "17.25"), "focus moves to another edit and commits");
-    set(depthControl, L"326"); SetFocus(defaultsControl);
-    check(m.calls == 3 && m.last == set_request(depth, "326"), "focus moves to a button and commits");
-    set(depthControl, L"10001"); SetFocus(trailControl);
-    check(m.calls == 3 && text(depthControl) == L"326" && text(gui.hwnd(feedback)) == wide(invalidNumber),
-        "invalid blur restores the confirmed value without sending");
-    set(trailControl, L"12"); SendMessageW(trailControl, WM_KEYDOWN, VK_ESCAPE, 0);
-    check(m.calls == 3 && text(trailControl) == L"17.25", "Escape restores confirmed text");
-    set(depthControl, L"330"); gui.api.set_visible(gui.view.view_context, 0);
+
+    // Typing sends nothing. Moving between the screen's controls or to another window keeps the value and its mark.
+    check(!confirmable() && pending() == 0, "nothing unsent: 確定 is disabled and no 未確定 shows");
+    set(depthControl, L"10");
+    check(m.calls == 1 && text(depthControl) == L"10" && pending() == 1 && confirmable(),
+        "typing sends nothing, shows 未確定 and enables 確定");
     SetFocus(defaultsControl);
-    SendMessageW(defaultsControl, BM_CLICK, 0, 0);
-    check(m.calls == 3 && text(depthControl) == L"326", "hide discards dirty edit and prevents sends");
-    gui.api.set_visible(gui.view.view_context, 1);
-    SendMessageW(gui.hwnd(shipBox), BM_CLICK, 0, 0);
-    check(m.calls == 4 && m.last == set_request(underShip, "0"), "checkbox sends one scoped key");
+    check(m.calls == 1 && m.gated == 0 && text(depthControl) == L"10" && pending() == 1, "focus to a button sends nothing");
+    const HWND otherApp = CreateWindowExW(0, L"STATIC", L"other", WS_POPUP | WS_VISIBLE, 0, 0, 10, 10, nullptr, nullptr, nullptr, nullptr);
+    m.input = false;
+    SetFocus(otherApp);
+    check(m.calls == 1 && m.gated == 0 && text(depthControl) == L"10" && pending() == 1,
+        "another window sends nothing and keeps the unsent value");
+    m.input = true;
+    SetFocus(depthControl);
+    check(m.calls == 1 && text(depthControl) == L"10" && pending() == 1, "coming back keeps the unsent value");
+    DestroyWindow(otherApp);
+    enter(depthControl);
+    check(m.calls == 2 && m.refreshes == 2 && m.last == set_request(depth, "10") && text(depthControl) == L"10" &&
+        pending() == 0 && !confirmable(), "Enter sends only its own edit");
+
+    // 確定 sends every unsent number in screen order (trail, then depth) and clears their marks.
+    set(trailControl, L"17.25"); set(depthControl, L"326");
+    check(m.calls == 2 && pending() == 2 && confirmable(), "two unsent numbers, 確定 enabled");
+    press(confirmButton);
+    check(m.calls == 4 && m.refreshes == 3 && m.last == set_request(depth, "326") && text(trailControl) == L"17.25" &&
+        text(depthControl) == L"326" && pending() == 0 && !confirmable() && feedbackText() == wide(changed),
+        "確定 sends each unsent number in order and clears 未確定");
+
+    // An out-of-range number is not sent and stays unsent; the valid one still goes. Both orders.
+    set(trailControl, L"9999"); set(depthControl, L"500");
+    press(confirmButton);
+    check(m.calls == 5 && m.last == set_request(depth, "500") && text(trailControl) == L"9999" && pending() == 1 &&
+        confirmable() && feedbackText() == wide(invalidNumber),
+        "an out-of-range edit stays unsent and the valid one is sent");
+    set(trailControl, L"12"); set(depthControl, L"10001");
+    press(confirmButton);
+    check(m.calls == 6 && m.last == set_request(trail, "12") && text(depthControl) == L"10001" && pending() == 1 &&
+        feedbackText() == wide(invalidNumber),
+        "a valid edit goes before an out-of-range one, which stays unsent");
+    SendMessageW(depthControl, WM_KEYDOWN, VK_ESCAPE, 0);
+    check(m.calls == 6 && text(depthControl) == L"500" && pending() == 0 && !confirmable(),
+        "Escape returns to the confirmed value and clears 未確定");
+
+    // A failed send stops the batch: the failed edit keeps its typed text and 未確定 (decided 2026-12-16, so 確定
+    // can send it again), the later edit stays unsent, and an earlier saved edit stays confirmed.
+    set(trailControl, L"5"); set(depthControl, L"600");
     m.response = Mock::writeError;
-    set(depthControl, L"800"); enter(depthControl);
-    check(m.calls == 5 && m.refreshes == 4 && text(depthControl) == L"326" &&
-        text(gui.hwnd(feedback)) == wide(writeFailed), "save failure restores value and shows reason");
+    press(confirmButton);
+    check(m.calls == 7 && m.last == set_request(trail, "5") && text(trailControl) == L"5" && text(depthControl) == L"600" &&
+        pending() == 2 && confirmable() && feedbackText() == wide(writeFailed),
+        "a failed first send stops the batch, keeps the failed edit 未確定 and the later edit unsent");
+    set(trailControl, L"6");
+    m.okFirst = 1;
+    press(confirmButton);
+    check(m.calls == 9 && m.last == set_request(depth, "600") && text(trailControl) == L"6" && text(depthControl) == L"600" &&
+        pending() == 1 && confirmable() && feedbackText() == wide(writeFailed),
+        "a failure after a success keeps the success and keeps the failed edit 未確定");
+    m.response = Mock::accept; m.okFirst = 0;
+
+    // Hiding the screen sends nothing and keeps the unsent number and its mark, even when Enter, 確定, 既定 and a
+    // poll arrive while it is hidden. Showing it again shows them still.
+    set(depthControl, L"42");
+    const unsigned hiddenCalls = m.calls, hiddenGated = m.gated;
+    gui.api.set_visible(gui.view.view_context, 0);
+    enter(depthControl);
+    press(confirmButton);
+    press(defaultsControl);
+    gui.update(status());
+    check(m.calls == hiddenCalls && m.gated == hiddenGated && text(depthControl) == L"42" && pending() == 1,
+        "while hidden, Enter, 確定, 既定 and a poll send nothing and keep the unsent number");
+    gui.api.set_visible(gui.view.view_context, 1);
+    check(text(depthControl) == L"42" && pending() == 1 && confirmable(),
+        "showing the screen again keeps the unsent number and its mark");
+
+    // A checkbox sends its own key and leaves the unsent number alone.
+    SendMessageW(gui.hwnd(shipBox), BM_CLICK, 0, 0);
+    check(m.calls == 10 && m.last == set_request(underShip, "0") && text(depthControl) == L"42" && pending() == 1,
+        "a checkbox sends one scoped key and keeps the unsent number");
+
+    // Failures on a single send keep the typed text and 未確定, and report why.
+    set(depthControl, L"800");
+    m.response = Mock::writeError;
+    enter(depthControl);
+    check(m.calls == 11 && m.refreshes == 7 && text(depthControl) == L"800" && pending() == 1 && feedbackText() == wide(writeFailed),
+        "save failure keeps the typed value 未確定 and shows reason");
+    set(depthControl, L"900");
     m.response = Mock::reject;
-    set(depthControl, L"900"); enter(depthControl);
-    check(m.calls == 6 && m.refreshes == 4 && text(depthControl) == L"326" &&
-        text(gui.hwnd(feedback)) == wide(rejected), "rejection restores value");
+    enter(depthControl);
+    check(m.calls == 12 && m.refreshes == 7 && text(depthControl) == L"900" && pending() == 1 && feedbackText() == wide(rejected),
+        "rejection keeps the typed value 未確定");
     m.response = Mock::transport;
     set(depthControl, L"700"); enter(depthControl); enter(depthControl);
-    check(m.calls == 7 && m.refreshes == 5 && text(depthControl) == L"326" && !IsWindowEnabled(depthControl) &&
-        text(gui.hwnd(feedback)) == wide(uncertain), "transport loss restores value, disables edits and never retransmits");
+    check(m.calls == 13 && m.refreshes == 8 && text(depthControl) == L"700" && pending() == 1 && !IsWindowEnabled(depthControl) &&
+        feedbackText() == wide(uncertain), "transport loss keeps the typed value, disables edits and never retransmits");
     gui.update(status());
     m.response = Mock::malformed;
     set(depthControl, L"400"); enter(depthControl);
-    check(m.calls == 8 && m.refreshes == 6 && text(depthControl) == L"300" && !IsWindowEnabled(depthControl),
+    check(m.calls == 14 && m.refreshes == 9 && text(depthControl) == L"400" && pending() == 1 && !IsWindowEnabled(depthControl),
         "wrong-key success is treated as unknown");
     gui.update(status());
     m.response = Mock::accept;
-    SendMessageW(defaultsControl, BM_CLICK, 0, 0);
-    check(m.calls == 9 && m.refreshes == 7 && m.last == defaults_request && text(depthControl) == L"300",
-        "defaults submits one bulk request");
+
+    // 既定に戻す sends one bulk request and discards the unsent number.
+    set(depthControl, L"987");
+    press(defaultsControl);
+    check(m.calls == 15 && m.refreshes == 10 && m.last == defaults_request && text(depthControl) == L"300" && pending() == 0,
+        "defaults submits one bulk request and discards unsent numbers");
+
+    // Disconnect discards the unsent number and forbids sending.
     set(depthControl, L"987");
     gui.api.set_connected(gui.view.view_context, 0);
     enter(depthControl);
-    check(m.calls == 9 && text(depthControl) == wide(dash) && !IsWindowEnabled(depthControl),
-        "disconnect discards pending changes and forbids sending");
+    check(m.calls == 15 && text(depthControl) == wide(dash) && !IsWindowEnabled(depthControl) && pending() == 0 && !confirmable(),
+        "disconnect discards unsent numbers and their marks, and forbids sending");
     gui.api.set_connected(gui.view.view_context, 1);
     gui.update(R"({"rows":[]})");
     check(text(depthControl) == L"300" && IsWindowEnabled(depthControl), "reconnect accepts fresh config even with missing status");
+
+    // A refused 既定に戻す keeps the unsent number and its mark (decided 2026-12-16: nothing was reset, so the
+    // typed value is not lost either). 確定 then still sends it.
+    for (Mock::Response refused : { Mock::reject, Mock::writeError }) {
+        gui.update(status());
+        m.response = refused;
+        set(depthControl, L"987");
+        const unsigned before = m.calls;
+        press(defaultsControl);
+        check(m.calls == before + 1 && m.last == defaults_request && text(depthControl) == L"987" && pending() == 1 && confirmable(),
+            "a refused 既定に戻す keeps the unsent number and its 未確定 mark");
+        m.response = Mock::accept;
+        gui.update(status());
+        press(confirmButton);
+        check(m.calls == before + 2 && m.last == set_request(depth, "987") && pending() == 0,
+            "after a refused 既定に戻す, 確定 sends the kept number");
+    }
     gui.close();
 }
 }
+// Clicks go through the GUI's own message loop step (ui_dispatch), with the host's input gate.
+void dispatch_tests(Gui& gui) {
+    if (!gui.create(96, 525)) { check(false, "recreate GUI for dispatch"); return; }
+    gui.update(status());
+    auto& m = gui.mock;
+    bool dispatching = false;
+    m.dispatching = &dispatching;
+    m.response = Mock::accept;
+    const HWND panel = gui.view.child;
+    const auto buttons = windows_with_text(panel, L"確定");
+    const HWND confirmButton = buttons.size() == 1 ? buttons[0] : nullptr;
+    const HWND depthControl = gui.hwnd(depthEdit), trailControl = gui.hwnd(trailEdit), ship = gui.hwnd(shipBox);
+    auto pump = [&] {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) ui_dispatch::dispatch(gui.parent, msg, dispatching);
+    };
+    auto click = [&](HWND button) {
+        if (!button) return;
+        RECT box{}; GetClientRect(button, &box);
+        const LPARAM at = MAKELPARAM(8, (box.bottom - box.top) / 2);
+        PostMessageW(button, WM_LBUTTONDOWN, MK_LBUTTON, at);
+        PostMessageW(button, WM_LBUTTONUP, 0, at);
+        pump();
+    };
+    auto pending = [&] { return (int)windows_with_text(panel, L"未確定").size(); };
+
+    // A mouse click on 確定 sends the unsent numbers through the input gate: trail, then depth.
+    SetFocus(trailControl); SetWindowTextW(trailControl, L"6");
+    SetFocus(depthControl); SetWindowTextW(depthControl, L"333");
+    unsigned calls = m.calls, gated = m.gated;
+    click(confirmButton);
+    check(m.calls == calls + 2 && m.last == set_request(depth, "333") && m.gated == gated &&
+        text(depthControl) == L"333" && text(trailControl) == L"6" && pending() == 0,
+        "a mouse click on 確定 sends the unsent numbers as user input");
+    check(GetFocus() == depthControl, "once 確定 disables itself, the focus goes to the edit last sent, not to 既定に戻す");
+
+    // A checkbox click sends only its key; the unsent number stays unsent.
+    SetFocus(depthControl); SetWindowTextW(depthControl, L"334");
+    const bool checked = SendMessageW(ship, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    calls = m.calls; gated = m.gated;
+    click(ship);
+    check(m.calls == calls + 1 && m.last == set_request(underShip, checked ? "0" : "1") && m.gated == gated &&
+        text(depthControl) == L"334" && pending() == 1,
+        "clicking a checkbox sends only its key and keeps the unsent number");
+
+    // A request refused before sending (outside user input) keeps the typed text and 未確定, and is not unknown.
+    calls = m.calls; gated = m.gated;
+    SetFocus(depthControl);
+    SendMessageW(depthControl, WM_KEYDOWN, VK_RETURN, 0);
+    check(m.calls == calls && m.gated == gated + 1 && text(gui.hwnd(feedback)) == wide(rejected) &&
+        IsWindowEnabled(depthControl) && text(depthControl) == L"334" && pending() == 1,
+        "a request refused before sending keeps the typed value 未確定 and the screen usable");
+    m.dispatching = nullptr;
+    gui.close();
+}
+// A save is reported by where it stands: re-read by the server, saved for the next connection, or saved for the next start.
+void feedback_tests() {
+    Values values{};
+    const std::string key = key_name(0);
+    const std::string applied = "{\"ok\":true,\"saved\":true,\"reloaded\":true,\"key\":\"" + key + "\",\"value\":1}";
+    const std::string waiting = "{\"ok\":true,\"saved\":true,\"reloaded\":false,\"key\":\"" + key + "\",\"value\":1}";
+    const std::string offline = "{\"ok\":true,\"saved\":true,\"key\":\"" + key + "\",\"value\":1}";
+    Feedback f = mutation_feedback(applied, SWPLUGIN_OK, 0, values);
+    check(f.message == changed, "re-read by the server: plain success");
+    f = mutation_feedback(waiting, SWPLUGIN_OK, 0, values);
+    check(f.message == savedPending, "saved, not yet re-read by the server: a waiting message");
+    f = mutation_feedback(offline, SWPLUGIN_OK, 0, values);
+    check(f.message == savedOffline, "saved without a server: applied when the server starts");
+}
+
+// The windows of this test go on a desktop of their own. On the user's desktop another app can take the
+// foreground (WM_ACTIVATE 0 drops the focus from the edit), and the user's keys reach the test window while
+// it is in front (the unsent text changes). Both depended on what the user did during the test. A private
+// desktop receives no keys or activation from the user's desktop, and the GUI code is the same on it.
+HDESK enter_private_desktop() {
+    HDESK desk = CreateDesktopW(L"fakemissile_gui_test", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    if (!desk) { std::printf("CreateDesktop: %lu\n", GetLastError()); return nullptr; }
+    if (!SetThreadDesktop(desk)) { std::printf("SetThreadDesktop: %lu\n", GetLastError()); CloseDesktop(desk); return nullptr; }
+    return desk;   // kept open until the process exits, so the windows stay valid
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) { std::puts("usage: test_fakemissile_gui <fakemissile.dll>"); return 2; }
+    check(enter_private_desktop() != nullptr, "run the test windows on a private desktop");
     model_tests();
+    feedback_tests();
     Gui gui;
     if (gui.load(argv[1])) {
         layout_tests(gui, 96, 525, false);
@@ -489,6 +704,7 @@ int main(int argc, char** argv) {
         layout_tests(gui, 144, 525, true);
         layout_tests(gui, 144, 850, false);
         operation_tests(gui);
+        dispatch_tests(gui);
     }
     if (failures) { std::printf("RESULT: FAIL (%d checks)\n", failures); return 1; }
     std::puts("RESULT: ok");

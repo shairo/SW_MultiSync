@@ -100,7 +100,10 @@ struct Peer {
 };
 struct Counters {
     uint64_t rewritten = 0, appended = 0, snaps = 0, restored = 0, expired = 0;
-    uint64_t skippedNoTemplate = 0, skippedNoTarget = 0, skippedBudget = 0, skippedLimit = 0;
+    // skippedNoTemplate: F had to be added, but this recipient has no usable copy of F's record (template).
+    // skippedNotInFrame: F is not in this channel-2 frame (a sleeping F mostly is not), so it was not rewritten here;
+    // the type-8 path may still add it. Normal and frequent: not a sign of a missing template.
+    uint64_t skippedNoTemplate = 0, skippedNotInFrame = 0, skippedNoTarget = 0, skippedBudget = 0, skippedLimit = 0;
     uint64_t sendFailures = 0;
 };
 struct State {
@@ -499,7 +502,7 @@ inline uint8_t* prepare_ch2(State& s, uint64_t sid, uint32_t tick, const uint8_t
     if (canIntervene) {
         for (const auto& kv : s.rules) {
             const uint32_t vehicle = kv.first; const Rule& rule = kv.second;
-            auto fi = index.find(vehicle); if (fi == index.end()) { ++s.counters.skippedNoTemplate; continue; }
+            auto fi = index.find(vehicle); if (fi == index.end()) { ++s.counters.skippedNotInFrame; continue; }
             PairState& old = p->pairs[vehicle];
             if (old.hasCommitted && (int32_t)(tick - old.outputTick) <= 0) continue;
             if (old.applied && (target_lost(s, *p, rule, current, tick) || (old.releasePending && old.releaseReason == 2))) {
@@ -719,7 +722,12 @@ inline uint8_t* prepare_type8(State& s, uint64_t sid, uint32_t tick, const uint8
                     continue;
                 }
             }
-            if (!tpl->second.idle || peer->inputGap || !(fresh(s, tpl->second.pose, tick) || held_idle(s, *peer, c.vehicle))) continue;
+            // The template's age does not matter here: F was placed with it (follower_layout), and an idle F that
+            // gets native entries rarely would otherwise stay where the rule left it until its next native entry.
+            // Known trade-off (accepted 2026-12-16): if F moved inside a frame that was only partly walked, this
+            // template is older than what the recipient shows, and the release puts F back at the older pose until
+            // F's next native entry corrects it. Idle F rarely moves; see docs/progress/fake-missile.md §8-7.
+            if (!tpl->second.idle || peer->inputGap) continue;
             std::vector<uint8_t> entry = tpl->second.bytes; entry[7] = 1;
             const uint32_t bytes = (uint32_t)entry.size();
             if (usedBytes + bytes > maxAppendBytes || usedBudget + bytes > budgetAvailable) { ++s.counters.skippedBudget; continue; }

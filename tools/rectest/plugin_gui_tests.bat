@@ -3,6 +3,8 @@ setlocal EnableExtensions
 set ROOT=%~dp0..\..
 for %%I in ("%ROOT%") do set ROOT=%%~fI
 set OUT=%ROOT%\build\plugin_gui_test
+rem PLUGIN_GUI_TEST_OUT: another output folder, so that two runs at once do not share one
+if defined PLUGIN_GUI_TEST_OUT set OUT=%PLUGIN_GUI_TEST_OUT%
 if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%OUT%\obj" mkdir "%OUT%\obj"
 if not exist "%OUT%\plugins" mkdir "%OUT%\plugins"
@@ -75,6 +77,14 @@ if errorlevel 1 exit /b 1
 cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DTEST_MISSING_GUI /c /Fo:"%OUT%\obj\no_gui.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
 if errorlevel 1 exit /b 1
 link /NOLOGO /DLL /OUT:"%OUT%\plugins\no_gui.dll" /IMPLIB:"%OUT%\obj\no_gui.lib" "%OUT%\obj\no_gui.obj" kernel32.lib user32.lib
+if errorlevel 1 exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_VARIANT=4 /DTEST_PLUGIN_ID=\"Webmap\" /c /Fo:"%OUT%\obj\bad_id_upper.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
+if errorlevel 1 exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\plugins\bad_id_upper.dll" /IMPLIB:"%OUT%\obj\bad_id_upper.lib" "%OUT%\obj\bad_id_upper.obj" kernel32.lib user32.lib
+if errorlevel 1 exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_VARIANT=5 /DTEST_PLUGIN_ID=\"..\\x\" /c /Fo:"%OUT%\obj\bad_id_path.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
+if errorlevel 1 exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\plugins\bad_id_path.dll" /IMPLIB:"%OUT%\obj\bad_id_path.lib" "%OUT%\obj\bad_id_path.obj" kernel32.lib user32.lib
 if errorlevel 1 exit /b 1
 
 echo === Plugin GUI host ===

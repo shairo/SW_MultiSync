@@ -13,6 +13,7 @@
 #include "../hook/config.h"     // header-only: Cfg table + ini load/save, used for the startup tab
 #include "ui_dispatch.h"
 #include "plugin_gui_host.h"
+#include "link_state.h"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <string>
@@ -54,6 +55,11 @@ static std::wstring g_lastErr;
 static std::string g_status, g_peersJson, g_vehJson, g_cfgJson;
 static std::string g_instance;
 static bool g_dllUp = false, g_hooked = false, g_relay = false, g_capturing = false;
+static bool g_rootForeign = false;           // the server reports a settings folder other than this GUI's (another GUI taught it)
+static bool g_rootUnsupported = false;       // the injected DLL predates config.root (its status has no configDir)
+static std::string g_rootedInstance;        // the server instance that confirmed this GUI's folder as its settings folder (config.root)
+static plugin_gui::PendingStore g_pendingSaves;   // settings saved to an INI that the server has not confirmed yet
+static plugin_gui::RetryBackoff g_retryBackoff;   // waits between the retries of g_pendingSaves while connected
 static bool g_showVeh = false;      // vehicle table is a debug aid (can be hundreds of rows): off unless toggled
 static std::wstring g_lastCap;      // most recent capture file path: stays shown after stop so it can be copied
 static std::string g_dllVersion;
@@ -325,12 +331,46 @@ struct PluginPage {
 static std::vector<std::unique_ptr<PluginPage>> g_pluginPages;
 static PluginPage* g_selectedPlugin = nullptr;
 static std::string g_selectedPluginKey;
+// Plug-ins while the server (DLL) is not running: the DLLs are read once per stop, the INI files on every poll.
+static std::vector<plugin_gui::SettingsInfo> g_offlineSettings;
+static bool g_offlineScanned = false;
+static std::string g_offlineItems;                  // the "plugins" array shown while the DLL is not running
+static bool plugin_usable(const PluginPage& page) { return page.state == "active" || page.state == "offline"; }
 
 static std::wstring gui_exe_dir() {
     std::wstring path(32768, L'\0'); DWORD n = GetModuleFileNameW(nullptr, &path[0], (DWORD)path.size());
     if (!n || n >= path.size()) return L".";
     path.resize(n); size_t slash = path.find_last_of(L"\\/"); if (slash != std::wstring::npos) path.resize(slash);
     return path;
+}
+static std::wstring offline_folder() { return gui_exe_dir() + L"\\plugins"; }
+// This GUI's folder is the server's settings folder once the server confirmed it (config.root) for the instance it reports.
+// Until then the plug-in screens stay off and nothing is saved (the server would read another INI).
+static std::wstring gui_settings_folder() { return plugin_gui::full_path(gui_exe_dir()); }
+static bool server_rooted() { return g_dllUp && !g_instance.empty() && g_rootedInstance == g_instance && !g_rootForeign; }
+// Why the server is not using this GUI's folder, for the refusals and the plug-in tab.
+static const wchar_t* unrooted_reason() {
+    if (g_rootUnsupported) return L"注入されている DLL が古く、設定フォルダーを受け付けません。サーバーを再起動して、この版の DLL を注入してください。";
+    if (g_rootForeign) return L"サーバーは別の設定フォルダーを使っています（別の SWMultiSync から教えられました）。この画面からは保存・読み直しできません。";
+    return L"サーバーに設定フォルダーを教えている途中のため、今は保存・読み直しできません。少し待ってから操作してください。";
+}
+static std::wstring server_plugins_folder() { return server_rooted() ? offline_folder() : std::wstring(); }
+// The body settings that write the file (save, reload) wait for the same confirmation.
+static bool unrooted_refused() {
+    if (!g_dllUp || server_rooted()) return false;
+    MessageBoxW(g_wnd, unrooted_reason(), L"SWMultiSync", MB_ICONWARNING);
+    return true;
+}
+// The unconfirmed save of a plug-in, if it is for the INI this GUI reads now (the server's folder, or the screen's own).
+static const plugin_gui::PendingSave* pending_for(const std::string& id) {
+    auto it = g_pendingSaves.find(id);
+    if (it == g_pendingSaves.end()) return nullptr;
+    return it->second.iniPath == plugin_gui::ini_path(offline_folder(), id) ? &it->second : nullptr;
+}
+static void refresh_offline_plugins(bool rescan) {
+    if (rescan || !g_offlineScanned) { g_offlineSettings = plugin_gui::scan_settings(offline_folder()); g_offlineScanned = true; }
+    plugin_gui::OfflineView view = plugin_gui::offline_view(offline_folder(), g_offlineSettings);
+    g_offlineItems = view.items; g_cfgJson = view.config;
 }
 static void plugin_gui_log(void*, uint32_t level, const std::string& message) {
     std::wstring line = L"[plugin GUI " + std::to_wstring(level) + L"] " + W(message) + L"\r\n";
@@ -356,7 +396,11 @@ static std::string plugin_config_snapshot(const std::string& id) {
         if (field.empty() || !json::get_str(field.c_str(), "plugin", owner) || owner != id ||
             !json::get_str(field.c_str(), "name", name)) return;
         const std::string* rawValue = json::object_value(values, name.c_str());
-        if (rawValue) out.key(name.c_str()).raw(*rawValue);
+        if (!rawValue) return;
+        const plugin_gui::PendingSave* saved = pending_for(id);
+        const std::string local = name.substr(id.size() + 1);
+        if (saved && saved->values.count(local)) out.kv(name.c_str(), saved->values.at(local));   // saved, not yet applied
+        else out.key(name.c_str()).raw(*rawValue);
     });
     out.end().key("fields").arr();
     json::for_each_elem(fieldsRaw->c_str(), [&](const char* rawField) {
@@ -391,7 +435,7 @@ static void position_plugin_children() {
 }
 static SwPluginGuiSnapshot plugin_snapshot(PluginPage& page, const std::string& cfgJson) {
     SwPluginGuiSnapshot snapshot{}; snapshot.size = sizeof snapshot;
-    snapshot.flags = (g_hooked ? SWPLUGIN_GUI_SNAPSHOT_HOOKED : 0) | (g_relay ? SWPLUGIN_GUI_SNAPSHOT_RELAY : 0);
+    snapshot.flags = link_state::snapshot_flags(link_state::Flags{ g_dllUp, g_hooked, g_relay, g_capturing });
     snapshot.plugin_status_json = SwText{ sizeof(SwText), (uint32_t)page.itemJson.size(), page.itemJson.data() };
     snapshot.plugin_config_json = SwText{ sizeof(SwText), (uint32_t)cfgJson.size(), cfgJson.data() };
     return snapshot;
@@ -413,8 +457,9 @@ static void show_generic_controls(bool visible) {
 static std::wstring plugin_reason_text(const char* item) {
     std::string state = Sx(item, "state"), reason = Sx(item, "reasonCode");
     std::string result = state == "active" ? "有効" : state == "failed" ? "読み込み失敗" :
-        state == "disabled" ? "実行中に無効化" : "状態不明";
+        state == "disabled" ? "実行中に無効化" : state == "offline" ? "サーバー未起動（設定のみ変更できます）" : "状態不明";
     const std::map<std::string, std::string> reasons = {
+        {"config_table_mismatch", "設定の表が宣言と一致しません"},
         {"load_failed", "DLL を読み込めません"}, {"missing_export", "必須の公開関数がありません"},
         {"invalid_metadata", "プラグインの宣言が不正です"}, {"abi_mismatch", "ABI 版が対応していません"},
         {"unsupported_capability", "必要な機能に対応していません"}, {"duplicate_id", "プラグイン ID が重複しています"},
@@ -558,8 +603,32 @@ static std::string scoped_plugin_config(const PluginPage& page, const std::strin
     return reply;
 }
 
+// Server not running: the same INI save the DLL makes (pluginconfig.h), with no reload.
+static void offline_apply(const PluginPage& page, const std::string& localKey, double value) {
+    const plugin_gui::SettingsInfo* info = nullptr;
+    for (const auto& s : g_offlineSettings) if (s.reasonCode.empty() && s.id == page.id) info = &s;
+    if (!info) { MessageBoxW(g_wnd, L"この設定を変更できません。状態を再取得してください。", L"SWMultiSync", MB_ICONWARNING); return; }
+    plugin_gui::ConfigTarget target;
+    target.iniPath = plugin_gui::ini_path(offline_folder(), page.id); target.plugin = page.id; target.pending = &g_pendingSaves;
+    target.fields = plugin_gui::fields_of(info->specs);
+    target.running = plugin_gui::snapshot_values(g_cfgJson, page.id, info->specs);
+    std::string reply = plugin_gui::save_config(target, false, page.id + "." + localKey, value);
+    if (!ipc_ok(reply)) MessageBoxW(g_wnd, (L"設定に失敗しました: " + W(Sx(reply.c_str(), "message"))).c_str(), L"SWMultiSync", MB_ICONWARNING);
+    refresh_offline_plugins(false);
+}
+
 static void apply_plugin_value(const std::string& key, double value) {
-    if (!g_selectedPlugin || !g_pluginSnapshotReady || g_selectedPlugin->state != "active") return;
+    if (!g_selectedPlugin || !plugin_usable(*g_selectedPlugin)) return;
+    if (!g_dllUp) { offline_apply(*g_selectedPlugin, key, value); poll(); return; }
+    if (!g_pluginSnapshotReady) return;
+    // A saved setting the server has not applied yet: the server re-reads it first, so its stale check accepts this change.
+    if (pending_for(g_selectedPlugin->id)) {
+        plugin_gui::retry_pending(g_pendingSaves, g_c, g_instance, offline_folder(), &g_ipcBusy);
+        if (pending_for(g_selectedPlugin->id)) {
+            MessageBoxW(g_wnd, L"保存済みの設定がサーバーにまだ反映されていません。反映されてから変更してください。", L"SWMultiSync", MB_ICONWARNING);
+            poll(); return;
+        }
+    }
     std::string reply = scoped_plugin_config(*g_selectedPlugin, key, value);
     if (reply == "transport") {
         MessageBoxW(g_wnd, L"変更結果を確認できませんでした。接続を再取得しています。", L"SWMultiSync", MB_ICONWARNING);
@@ -578,7 +647,7 @@ static void apply_plugin_value(const std::string& key, double value) {
 
 static void render_plugin_tab() {
     const bool topVisible = g_wnd && TabCtrl_GetCurSel(g_tab) == kPluginTab;
-    const char* pluginArray = g_dllUp ? json::find_value(g_status.c_str(), "plugins") : nullptr;
+    const char* pluginArray = g_dllUp ? json::find_value(g_status.c_str(), "plugins") : (g_offlineItems.empty() ? nullptr : g_offlineItems.c_str());
     std::vector<std::unique_ptr<PluginPage>> incoming;
     json::for_each_elem(pluginArray, [&](const char* rawItem) {
         std::string item = json_value_text(rawItem);
@@ -609,7 +678,7 @@ static void render_plugin_tab() {
     } else {
         for (size_t i = 0; i < incoming.size(); ++i) {
             PluginPage& old = *g_pluginPages[i]; PluginPage& fresh = *incoming[i];
-            if (old.version != fresh.version || (old.state == "active") != (fresh.state == "active")) {
+            if (old.version != fresh.version || plugin_usable(old) != plugin_usable(fresh)) {
                 old.view.set_visible(false); old.view.shutdown(); old.attempted = false; old.guiIssue.clear();
             }
             old.name = fresh.name; old.version = fresh.version; old.state = fresh.state; old.itemJson = fresh.itemJson;
@@ -622,11 +691,14 @@ static void render_plugin_tab() {
 
     const char* cfg = json::find_value(g_status.c_str(), "config");
     bool pluginsEnabled = true; if (cfg) json::get_bool(cfg, "pluginsEnabled", pluginsEnabled);
-    const bool pageAvailable = g_dllUp && g_pluginSnapshotReady;
+    // Server not running: the plug-ins of the plugins folder are shown with their saved settings (offline).
+    const bool pageAvailable = !g_dllUp || g_pluginSnapshotReady;
     std::wstring emptyText;
-    if (!g_dllUp) emptyText = L"DLL 未接続です。状態の再取得を待っています。";
+    if (!g_dllUp) emptyText = g_pluginPages.empty() ? L"手元の plugins フォルダーに連携プラグインはありません。" : L"";
     else if (!g_pluginSnapshotReady && g_instance.empty())   // DLL older than IPC protocol 4: no "instance" to scope requests
         emptyText = L"注入されている DLL が古いため、連携プラグインの画面を使えません。サーバーを再起動して、この版の DLL を注入してください。";
+    else if (!server_rooted()) emptyText = (g_rootUnsupported || g_rootForeign) ? std::wstring(unrooted_reason())
+        : std::wstring(L"サーバーに設定フォルダーを教えられていないため、連携プラグインの画面を使えません。次の接続で再試行します。");
     else if (!g_pluginSnapshotReady) emptyText = L"状態を取得できません。設定と診断の操作を停止しています。";
     else if (!pluginsEnabled && g_pluginPages.empty()) emptyText = L"起動設定で連携プラグインの読み込みが無効です。";
     else if (g_pluginPages.empty()) emptyText = L"読み込まれた連携プラグインはありません。";
@@ -639,10 +711,10 @@ static void render_plugin_tab() {
     for (auto& owned : g_pluginPages) {
         PluginPage& page = *owned;
         bool justCreated = false;
-        if (!pageAvailable || page.state != "active") {
+        if (!pageAvailable || !plugin_usable(page)) {
             page.view.set_connected(false); page.view.set_visible(false);
         }
-        if (pageAvailable && page.state == "active") {
+        if (pageAvailable && plugin_usable(page)) {
             std::string configSnapshot = plugin_config_snapshot(page.id);
             if (!configSnapshot.empty()) {
                 SwPluginGuiSnapshot snapshot = plugin_snapshot(page, configSnapshot);
@@ -650,10 +722,11 @@ static void render_plugin_tab() {
                     page.attempted = true;
                     page.view.configure(&g_c, g_wnd, &g_ipcBusy, &g_uiInputDispatch,
                         &g_pluginRefreshPending, g_pluginRefreshMessage, nullptr, plugin_gui_log);
+                    page.view.set_pending_store(&g_pendingSaves);
                     page.loadState = page.view.load(gui_exe_dir() + L"\\plugins", page.itemJson);
                     if (page.loadState == plugin_gui::LoadState::failed) page.guiIssue = page.view.error;
                     if (page.loadState == plugin_gui::LoadState::ready) {
-                        page.view.set_snapshot(page.itemJson, configSnapshot, g_instance);
+                        page.view.set_snapshot(page.itemJson, configSnapshot, g_instance, server_plugins_folder());
                         if (!page.view.create_view(H(ID_PLUGIN_AREA), plugin_gui_layout(), snapshot)) {
                             page.guiIssue = page.view.error; page.view.shutdown(); page.loadState = plugin_gui::LoadState::failed;
                         } else justCreated = true;
@@ -662,7 +735,7 @@ static void render_plugin_tab() {
                 if (page.view.is_created()) {
                     bool instanceChanged = page.view.instance != g_instance;
                     if (instanceChanged && page.view.is_connected()) page.view.set_connected(false);
-                    page.view.set_snapshot(page.itemJson, configSnapshot, g_instance);
+                    page.view.set_snapshot(page.itemJson, configSnapshot, g_instance, server_plugins_folder());
                     if (!page.view.is_connected()) page.view.set_connected(true);
                     if (!justCreated && !page.view.update(snapshot, g_instance) && !page.view.error.empty()) {
                         page.guiIssue = page.view.error; page.view.shutdown(); page.loadState = plugin_gui::LoadState::failed;
@@ -679,10 +752,10 @@ static void render_plugin_tab() {
             }
         }
     }
-    bool customView = pageAvailable && g_selectedPlugin && g_selectedPlugin->state == "active" && g_selectedPlugin->view.is_created();
+    bool customView = pageAvailable && g_selectedPlugin && plugin_usable(*g_selectedPlugin) && g_selectedPlugin->view.is_created();
     show_generic_controls(topVisible && !showEmpty && !customView);
     if (!topVisible || showEmpty || !g_selectedPlugin) { lv_fill(H(ID_PLUGIN_LV), {}); return; }
-    render_plugin_page(*g_selectedPlugin, pageAvailable && g_selectedPlugin->state == "active" && !customView);
+    render_plugin_page(*g_selectedPlugin, pageAvailable && g_selectedPlugin && plugin_usable(*g_selectedPlugin) && !customView);
 }
 
 static void render_status() {
@@ -828,6 +901,7 @@ static void copy_text(const std::wstring& t) {
 
 // ---------------------------------------------------------------- polling
 static void poll() {
+    const bool linkedBefore = g_c.connected();   // before this poll's requests: a connection made now is a new one
     DWORD pid = injector::find_pid("server64.exe");
     if (pid && injector::has_module(pid, "swhook.dll")) g_injectedPid = pid;   // however it got there
     else if (pid && g_autoInject && pid != g_injectedPid) {
@@ -838,24 +912,43 @@ static void poll() {
     if (!pid) { g_c.close(); g_port = config::g_cfg.ipcPort; }   // server gone: next DLL will use the ini's port
     std::string st = pid ? ipc("status") : "";
     bool wasUp = g_dllUp;
-    g_dllUp = ipc_ok(st);
+    const link_state::Flags flags = link_state::from_status(ipc_ok(st), st);
+    g_dllUp = flags.dllUp; g_hooked = flags.hooked; g_relay = flags.relay; g_capturing = flags.capturing;
     if (g_dllUp) {
         g_status = st;
         const std::string statusInstance = Sx(st.c_str(), "instance");
-        g_hooked = B(st.c_str(), "hooked"); g_relay = B(st.c_str(), "relay"); g_capturing = B(st.c_str(), "capturing");
         g_dllVersion = Sx(st.c_str(), "version");
+        // Before any other settings request: tell the server this GUI's folder (config.root), once per server instance.
+        // Until it confirms, the plug-in screens stay off and nothing is saved (server_rooted).
+        bool taughtNow = false;
+        const link_state::Root root = link_state::root_state(statusInstance, Sx(st.c_str(), "configDir"), g_rootedInstance,
+                                                             gui_settings_folder());
+        g_rootUnsupported = root.unsupported;
+        g_rootForeign = root.foreign;
+        if (root.teach) {
+            g_rootedInstance.clear();
+            taughtNow = plugin_gui::teach_config_root(g_c, gui_settings_folder(), statusInstance, &g_ipcBusy);
+            if (taughtNow) g_rootedInstance = statusInstance;
+        }
+        const bool rooted = !statusInstance.empty() && g_rootedInstance == statusInstance && !g_rootForeign;
+        // Saved settings the server has not confirmed are re-read: at once when the connection came up (or the server was taught
+        // its folder now), and while connected on a growing wait (g_retryBackoff) after a failed round.
+        plugin_gui::retry_connected(g_pendingSaves, g_c, statusInstance, offline_folder(), &g_ipcBusy, rooted,
+                                    !linkedBefore || taughtNow, g_retryBackoff, GetTickCount64());
         std::string cf = ipc("config.get");
         const std::string configInstance = Sx(cf.c_str(), "instance");
-        g_pluginSnapshotReady = !statusInstance.empty() && statusInstance == configInstance && ipc_ok(cf);
-        if (g_pluginSnapshotReady) { g_instance = statusInstance; g_cfgJson = cf; }
-        else { g_instance = statusInstance; g_cfgJson.clear(); }
+        g_instance = statusInstance;
+        g_pluginSnapshotReady = rooted && statusInstance == configInstance && ipc_ok(cf);
+        if (g_pluginSnapshotReady) g_cfgJson = cf; else g_cfgJson.clear();
         std::string p = ipc("peers.get"); if (ipc_ok(p)) g_peersJson = p;
         if (g_showVeh) { std::string v = ipc("vehicles.get"); if (ipc_ok(v)) g_vehJson = v; }
         if (!wasUp) refresh_config();          // came up: switch the settings view to live values
     } else {
-        g_pluginSnapshotReady = false; g_instance.clear(); g_cfgJson.clear();
+        g_pluginSnapshotReady = false; g_instance.clear(); g_cfgJson.clear(); g_rootedInstance.clear();
+        g_rootForeign = g_rootUnsupported = false;
         g_status.clear(); g_peersJson.clear(); g_vehJson.clear(); g_prevPeer.clear(); g_prevMs = 0; g_rateSend = g_rateInj = 0;
         if (wasUp) refresh_config();           // went down: fall back to the ini view
+        refresh_offline_plugins(wasUp);        // plug-ins and their INI files without the server (DLLs rescanned on the stop)
     }
     render_header(); render_peers(); render_vehicles(); render_status(); render_log(); render_debug();
 }
@@ -1030,9 +1123,9 @@ static void on_command(int id) {
         char n8[64]; WideCharToMultiByte(CP_UTF8, 0, name, -1, n8, 64, nullptr, nullptr);
         if (const config::CfgField* f = config::find_field(n8)) { char d[64]; config::fmt_default(*f, d, sizeof d); SetWindowTextW(H(ID_CFG_EDIT), W(d).c_str()); }
         break; }
-    case ID_CFG_SAVE: { std::string r = ipc("config.save");
+    case ID_CFG_SAVE: { if (unrooted_refused()) break; std::string r = ipc("config.save");
         MessageBoxW(g_wnd, ipc_ok(r) ? (L"保存しました:\n" + W(Sx(r.c_str(), "path"))).c_str() : L"保存に失敗しました。", L"SWMultiSync", ipc_ok(r) ? MB_ICONINFORMATION : MB_ICONWARNING); break; }
-    case ID_CFG_RELOAD: ipc("config.reload"); refresh_config(); break;
+    case ID_CFG_RELOAD: if (unrooted_refused()) break; ipc("config.reload"); refresh_config(); break;
     case ID_AUTO_CHK: g_autoInject = IsDlgButtonChecked(g_wnd, ID_AUTO_CHK) == BST_CHECKED; ini_set("autoInject", g_autoInject ? 1 : 0); break;
     case ID_CAP_AUTO: ini_set("capture", IsDlgButtonChecked(g_wnd, ID_CAP_AUTO) == BST_CHECKED ? 1 : 0); break;
     case ID_ST_SAVE: startup_save(); break;

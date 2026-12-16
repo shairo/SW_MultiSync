@@ -332,6 +332,14 @@ int main(int argc, char** argv) {
           row_value(host, "fakemissile", "state") == "失敗あり" &&
           competingRule && competingRule->ownerSlot == 99,
           "ownership conflict sets applyFailed and increments cumulative errors without taking the rule");
+    // Same tick as the conflict, so the retry schedule the checks below rely on (tick 322) does not move.
+    check(batch(host, 307, 64, ",\"al\":[],\"fk\":[],\"pk\":[]", 2) &&
+          !data_bool(host, "fakemissile", "applyFailed") && row_value(host, "fakemissile", "state") != "失敗あり" &&
+          data_number(host, "fakemissile", "appliedVehicles") == 0 && data_number(host, "fakemissile", "errors") >= 1,
+          "an empty bundle after a failure leaves nothing to apply, so applyFailed clears (errors stay cumulative)");
+    check(batch(host, 307, 65, ",\"fk\":[1901]", 2) && data_bool(host, "fakemissile", "applyFailed") &&
+          competingRule && rule(relay, 1901) && rule(relay, 1901)->ownerSlot == 99,
+          "the order coming back hits the same conflict and sets applyFailed again");
     appearance::drop_owner(relay.appearances, 99);
     check(tick(host, 322) && rule(relay, 1901) &&
           rule(relay, 1901)->ownerId == "fakemissile" &&

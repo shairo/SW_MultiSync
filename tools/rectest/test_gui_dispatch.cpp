@@ -2,6 +2,7 @@
 // input while the control's BN_CLICKED reaches the parent, also when IsDialogMessageW handles it.
 // usage: test_gui_dispatch   prints RESULT: ok / RESULT: FAIL
 #include "../../src/gui/ui_dispatch.h"
+#include "test_desktop.h"
 #include <cstdio>
 
 static bool g_flag = false;
@@ -18,6 +19,9 @@ static void pump(HWND top) {
 }
 
 int main() {
+    // Before any window is created: the windows of this test go on a private desktop (test_desktop.h).
+    const bool onPrivateDesktop = enter_private_desktop(L"gui_dispatch_test") != nullptr;
+    if (!onPrivateDesktop) std::printf("private desktop: FAIL\n");
     WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"TestGuiDispatch";
     RegisterClassW(&wc);
     HWND top = CreateWindowExW(0, wc.lpszClassName, L"t", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, nullptr, nullptr, wc.hInstance, nullptr);
@@ -36,7 +40,7 @@ int main() {
     // a non-input message must not be marked as input
     bool timerAsInput = ui_dispatch::is_user_input(WM_TIMER);
     printf("clicks %d, as user input %d, timer as input %d\n", g_clicked, g_clickedAsInput, timerAsInput ? 1 : 0);
-    const bool ok = g_clicked == 2 && g_clickedAsInput == 2 && !timerAsInput && !g_flag;
+    const bool ok = onPrivateDesktop && g_clicked == 2 && g_clickedAsInput == 2 && !timerAsInput && !g_flag;
     DestroyWindow(top);
     printf("RESULT: %s\n", ok ? "ok" : "FAIL");
     return ok ? 0 : 1;

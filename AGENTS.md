@@ -54,6 +54,12 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
   `capture`, `ipcPort`, `autoInject`, `pluginsEnabled`) are edited on its startup tab by reading/writing swhook.ini
   directly via `config.h`; everything else goes through IPC. `plugin_gui_host.h` loads a protected
   local copy for a plugin subtab, falls back to the generic settings/status table, and scopes GUI IPC.
+  Without the server it reads each plug-in DLL's `swplugin_describe` and `swplugin_config_table` (from a
+  copy, nothing initialized) and saves `plugins\<id>.ini` itself through the same writer as the DLL
+  (`pluginconfig.h`). It saves into the GUI's folder (`plugins\<id>.ini` beside `SWMultiSync.exe`). With the
+  server, the GUI first teaches the server that folder (`config.root`) and, until the server confirms it, shows no
+  plug-in screen and saves nothing. With the server it then asks that plug-in to re-read; a save the server has not confirmed is kept and re-read once per connection. See the
+  control-plane note below.
 - `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` applies `rec.h` to real captures
   (type-8 and msgType 18 walk rates); `test_relay18` replays `relay18.h` over a capture and checks
   every added / rewritten entry (must print `RESULT: ok`); `test_appearance` covers transactional appearance edits;
@@ -80,7 +86,10 @@ relay on/off, capture start/stop/mark, config get/set/reload/save, stats, peers,
 version. The GUI, the CLI and any third-party tool use the same commands — never add a control
 path that bypasses it. Config knobs are table-driven (`config::kCfgFields`): adding one = a struct
 member + one table row, and ini load/save + IPC pick it up automatically. The DLL exposes
-cumulative counters only; clients compute rates. To test the IPC without the game, LoadLibrary the
+cumulative counters only; clients compute rates. Plug-in settings (`plugins\<id>.ini`) are the one
+exception to IPC-only control: the GUI writes them directly while the server is not running (same writer
+as the DLL), and with the server running it still writes them, then asks the DLL to re-read only that
+plug-in (`config.reload` with `plugin`). Anything else in this area stays on IPC. To test the IPC without the game, LoadLibrary the
 DLL from any process: the listener comes up before the Steam wait.
 
 ## Working rules
@@ -93,6 +102,10 @@ DLL from any process: the listener comes up before the Steam wait.
   per recipient (`--peer <SteamID>`).
 - Listen-server hosting (`swctl inject --client`, DLL in `stormworks64.exe`) is a developer debugging aid only: keep it
   out of the GUI, the swctl usage text and the end-user README (VAC risk). See hooking.md.
+- Settings location: `swhook.ini` and `plugins\<id>.ini` are read and written in the settings folder. That is the
+  DLL's own folder until the GUI teaches its folder (`config.root`), and the GUI's folder after that (`status.configDir`
+  says which). A DLL loaded from another folder for debugging must not move the settings. Startup-only keys apply at the
+  next start.
 - Debug IPC commands (`debug.hold`, `debug.nudge`) alter what a real client receives — experiments
   only, never on by default, never in the GUI; every use is logged.
 - Keep both `src/pluginapi/swplugin.h` and `swplugin_gui.h` compatible with already-built plug-in DLLs.
@@ -100,5 +113,7 @@ DLL from any process: the listener comes up before the Steam wait.
   minor version. Increase the ABI major version for any change
   to an existing field's layout or meaning, ownership, callback phase/order, or host-call behavior;
   never silently reuse an ABI value. Keep `plugin-api.md` in sync and verify the required
-  `swplugin_describe` and `swplugin_init` exports. The host must tolerate individual load failures
-  and unload successful plug-ins in reverse dependency order.
+  `swplugin_describe`, `swplugin_init` and `swplugin_config_table` exports. The host must tolerate individual load failures
+  and unload successful plug-ins in reverse dependency order. Before the first public release, a DLL without the
+  `swplugin_config_table` export may stop loading (the settings table is the one definition of its settings;
+  user decision, 2026-12-16). Remove this exception at the first release.

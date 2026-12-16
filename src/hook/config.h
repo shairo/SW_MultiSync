@@ -89,12 +89,22 @@ inline std::vector<IniEntry> read_ini(const std::string& path, bool& opened) {
     }
     fclose(f); return entries;
 }
-inline int load_config_file(const std::string& path) {
+// skipStartupOnly: the startup-only keys (config::kCfgFields startupOnly) are left alone. The DLL uses it after a
+// config.root change: those keys apply at the next start, so the folder's values must not be replaced by the running ones.
+inline int load_config_file(const std::string& path, bool skipStartupOnly = false) {
     bool opened; auto entries = read_ini(path, opened); if (!opened) return -1;
-    int n = 0; for (const auto& e : entries) if (e.section.empty() && set_cfg(e.key.c_str(), e.value)) ++n; return n;
+    int n = 0;
+    for (const auto& e : entries) {
+        if (!e.section.empty()) continue;
+        const CfgField* fd = find_field(e.key.c_str());
+        if (skipStartupOnly && fd && fd->startupOnly) continue;
+        if (set_cfg(e.key.c_str(), e.value)) ++n;
+    }
+    return n;
 }
 
-inline bool save_config_file(const std::string& path) {
+// skipStartupOnly: a startup-only line already in the file is kept as it is, and a missing one is not added.
+inline bool save_config_file(const std::string& path, bool skipStartupOnly = false) {
     std::vector<std::string> lines; FILE* f = u8path::fopen(path, "rb");
     if (f) { char buf[2048]; while (fgets(buf, sizeof buf, f)) { std::string s(buf); while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back(); lines.push_back(s); } fclose(f); }
     const std::string bom = "\xEF\xBB\xBF";
@@ -113,11 +123,15 @@ inline bool save_config_file(const std::string& path) {
         if (line[a] == '[') { size_t e = line.find(']', a + 1); if (e != std::string::npos) { section = line.substr(a + 1, e - a - 1); if (firstSection == lines.size()) firstSection = (size_t)(&line - lines.data()); } continue; }
         std::string key; double ignored; if (!parse_line(line, key, ignored)) continue;
         if (section.empty()) {
-            const CfgField* fd = find_field(key.c_str()); if (fd) { baseSeen[fd - kCfgFields] = true; rewrite(line, fd->name, get_cfg(*fd)); }
+            const CfgField* fd = find_field(key.c_str());
+            if (fd) {
+                baseSeen[fd - kCfgFields] = true;
+                if (!(skipStartupOnly && fd->startupOnly)) rewrite(line, fd->name, get_cfg(*fd));
+            }
         }
     }
     std::vector<std::string> rootMissing;
-    for (int i = 0; i < kCfgFieldCount; ++i) if (!baseSeen[i]) { char b[64]; fmt_cfg(kCfgFields[i], b, sizeof b); rootMissing.push_back(std::string(kCfgFields[i].name) + " = " + b + "   # " + kCfgFields[i].help); }
+    for (int i = 0; i < kCfgFieldCount; ++i) if (!baseSeen[i] && !(skipStartupOnly && kCfgFields[i].startupOnly)) { char b[64]; fmt_cfg(kCfgFields[i], b, sizeof b); rootMissing.push_back(std::string(kCfgFields[i].name) + " = " + b + "   # " + kCfgFields[i].help); }
     if (!rootMissing.empty()) {
         if (!lines.empty() && firstSection > 0 && !lines[firstSection - 1].empty()) rootMissing.insert(rootMissing.begin(), "");
         lines.insert(lines.begin() + firstSection, rootMissing.begin(), rootMissing.end());

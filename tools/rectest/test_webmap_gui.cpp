@@ -9,6 +9,7 @@
 #include <vector>
 #include "../../src/pluginapi/swplugin_gui.h"
 #include "../../plugins/webmap/webmap_gui_logic.h"
+#include "test_desktop.h"
 #include <iostream>
 
 namespace webmap_gui { SwResult init(SwPluginGuiApi* out); }
@@ -150,6 +151,17 @@ void test_mutations() {
     check(!f.success && f.tone == webmap_gui::tone_red && f.message == "設定ファイルに保存できませんでした。", "保存失敗札");
     f = webmap_gui::mutation_feedback("", true);
     check(f.unknown && f.tone == webmap_gui::tone_yellow && f.label == "変更結果不明", "通信異常の結果不明札");
+    // Saved, but the server has not re-read it yet: not the plain success.
+    f = webmap_gui::mutation_feedback("{\"ok\":true,\"saved\":true,\"reloaded\":false,\"config\":{}}", false);
+    check(f.success && f.pending && f.message == "保存しました。サーバーへの反映は次の接続のときに行います。", "saved, not re-read: a waiting message");
+    // Saved with no server: the next start applies it.
+    f = webmap_gui::mutation_feedback("{\"ok\":true,\"saved\":true,\"config\":{}}", false);
+    check(f.success && !f.pending && f.message == "保存しました。サーバーの起動時に反映されます。", "saved without a server: applied when the server starts");
+    f = webmap_gui::mutation_feedback("{\"ok\":true,\"saved\":true,\"reloaded\":true,\"config\":{}}", false);
+    check(f.success && !f.pending && f.message == "変更しました。", "re-read by the server: plain success");
+    check(std::string(webmap_gui::save_notice(true)) == "変更はすぐに効き、自動で保存されます。", "notice while the server runs");
+    check(std::string(webmap_gui::save_notice(false)).find("サーバーの起動時に反映されます") != std::string::npos,
+        "notice without the server says when the change applies");
 }
 
 // ---- the real screen -------------------------------------------------------------------------------------
@@ -374,6 +386,19 @@ void toggle_tests(Gui& gui) {
     check(gui.mock.last == webmap_gui::set_request(1, true) && SendMessageW(drone, BM_GETCHECK, 0, 0) == BST_UNCHECKED,
         "a rejected 無人機 change reverts to the last confirmed value");
     gui.mock.response = GuiMock::accept;
+    // The last kind (そのほか, index 6): an accepted change must become the confirmed value, so a later
+    // rejected change goes back to it.
+    HWND other = gui.item(4106);
+    check(SendMessageW(other, BM_GETCHECK, 0, 0) == BST_UNCHECKED, "the そのほか check reads OFF from the config");
+    SendMessageW(other, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(gui.view.child, WM_COMMAND, MAKEWPARAM(4106, BN_CLICKED), (LPARAM)other);
+    check(gui.mock.last == webmap_gui::set_request(6, true), "clicking そのほか sends addonOther ON");
+    gui.mock.response = GuiMock::reject;
+    SendMessageW(other, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(gui.view.child, WM_COMMAND, MAKEWPARAM(4106, BN_CLICKED), (LPARAM)other);
+    check(gui.mock.last == webmap_gui::set_request(6, false) && SendMessageW(other, BM_GETCHECK, 0, 0) == BST_CHECKED,
+        "a rejected そのほか change reverts to the accepted ON");
+    gui.mock.response = GuiMock::accept;
 }
 
 void layout_all() {
@@ -389,6 +414,8 @@ void layout_all() {
 }
 
 int main() {
+    // Before any window is created: the windows of this test go on a private desktop (test_desktop.h).
+    check(enter_private_desktop(L"webmap_gui_test") != nullptr, "run the test windows on a private desktop");
     INITCOMMONCONTROLSEX common{ sizeof common, ICC_WIN95_CLASSES };   // the tooltip window class
     InitCommonControlsEx(&common);
     test_states(); test_dispatch(); test_offset_text(); test_missing(); test_kinds(); test_mutations();

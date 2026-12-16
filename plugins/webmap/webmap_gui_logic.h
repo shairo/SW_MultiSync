@@ -214,6 +214,10 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
     } else {
         m.overall = "連携中"; m.overallTone = tone_green; m.overallTip = "WebMap の位置を使える状態です。";
     }
+    if (!(snapshotFlags & 0x01u)) {   // server not running (SWPLUGIN_GUI_SNAPSHOT_HOOKED clear): settings only
+        m.overall = "サーバー未起動"; m.overallTone = tone_gray;
+        m.overallTip = "サーバーが起動していないため、WebMap の位置は届きません。設定は保存され、次回の起動時に使われます。";
+    }
     if (haveMatchOk && haveMatchBad && haveMatchBand) m.matchOk = count_text(matchOk + matchBad + matchBand);
     if (haveMatchBad) m.matchBad = count_text(matchBad);
     if (haveKindVehicles) m.kindVehicles = count_text(kindVehicles);
@@ -256,7 +260,13 @@ inline std::string set_request(unsigned index, bool value) {
 }
 inline std::string defaults_request() { return "{\"cmd\":\"config.set\",\"plugin\":\"webmap\",\"defaults\":true}"; }
 
-struct MutationFeedback { bool success = false; bool unknown = false; std::string label, message; Tone tone = tone_gray; };
+// The notice under the kind checkboxes: with the server running the change is live at once; without it the change is
+// only saved and takes effect when the server starts.
+inline const char* save_notice(bool hooked) {
+    return hooked ? "変更はすぐに効き、自動で保存されます。" : "変更は自動で保存されます。サーバーの起動時に反映されます。";
+}
+
+struct MutationFeedback { bool success = false; bool unknown = false; bool pending = false; std::string label, message; Tone tone = tone_gray; };
 inline MutationFeedback mutation_feedback(const std::string& reply, bool transportFailed) {
     MutationFeedback result;
     if (transportFailed) {
@@ -265,6 +275,20 @@ inline MutationFeedback mutation_feedback(const std::string& reply, bool transpo
     }
     bool ok = false;
     if (json::get_bool(reply.c_str(), "ok", ok) && ok) {
+        // reloaded:false: saved, the server has not re-read it (applied at the next connection). No "reloaded" at all:
+        // saved without a server (applied when the server starts). Otherwise the server has applied it.
+        const bool hasReloaded = json::find_value(reply.c_str(), "reloaded") != nullptr;
+        bool reloaded = false, saved = false;
+        json::get_bool(reply.c_str(), "reloaded", reloaded);
+        json::get_bool(reply.c_str(), "saved", saved);
+        if (hasReloaded && !reloaded) {
+            result.success = true; result.pending = true; result.label = "保存しました"; result.tone = tone_yellow;
+            result.message = "保存しました。サーバーへの反映は次の接続のときに行います。"; return result;
+        }
+        if (saved && !hasReloaded) {
+            result.success = true; result.label = "保存しました"; result.tone = tone_green;
+            result.message = "保存しました。サーバーの起動時に反映されます。"; return result;
+        }
         result.success = true; result.label = "変更しました"; result.tone = tone_green;
         result.message = "変更しました。"; return result;   // the notice above already says it takes effect and is saved
     }

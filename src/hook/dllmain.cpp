@@ -848,13 +848,24 @@ static uint64_t write_marker() {
     return mid;
 }
 
-// Load swhook.ini from the DLL dir. Missing file = keep defaults. Logs the effective values so a
-// live capture records the config used. Caller must hold g_cs.
-static int load_relay_config() {
-    char ini[kPathMax];
-    int n = config::load_config_file(BasePath(ini, kPathMax, "swhook.ini"));
-    if (n < 0) logf("== config: no swhook.ini, using defaults ==\n");
-    else       logf("== config: swhook.ini loaded (%d keys) ==\n", n);
+// The folder the settings are read from and saved to: swhook.ini and plugins\<id>.ini. It is the DLL's own folder until
+// config.root names another one (the GUI's folder). Logs, captures and the walk-fail files stay in the DLL's folder.
+// Caller must hold g_cs.
+static std::wstring g_configRoot;          // empty: the DLL's folder
+static std::wstring ConfigRootLocked() {
+    if (!g_configRoot.empty()) return g_configRoot;
+    std::wstring dir = BaseDirW();         // ends with a backslash
+    if (!dir.empty() && dir.back() == L'\\') dir.pop_back();
+    return dir;
+}
+// Load swhook.ini from the config folder. Missing file = keep the running values. Logs the effective values so a
+// live capture records the config used. skipStartupOnly: the startup-only keys keep their running values (config.root).
+// Caller must hold g_cs.
+static int load_relay_config(bool skipStartupOnly = false) {
+    const std::string ini = pluginloader::utf8(ConfigRootLocked() + L"\\swhook.ini");
+    int n = config::load_config_file(ini, skipStartupOnly);
+    if (n < 0) logf("== config: %s not found, values kept ==\n", ini.c_str());
+    else       logf("== config: %s loaded (%d keys%s) ==\n", ini.c_str(), n, skipStartupOnly ? ", startup-only keys skipped" : "");
     logf("  ");
     for (const config::CfgField& f : config::kCfgFields) {
         char v[64]; config::fmt_cfg(f, v, sizeof v);
@@ -892,6 +903,8 @@ static void write_status(json::JsonW& w) {
     w.kvb("relay", g_relay).kvb("capturing", g_capturing && g_cap != nullptr);
     w.kv("captureFile", g_capPath).kv("captureBytes", g_capBytes).kv("logFile", g_logPath).kv("walkFailFile", g_wfPath);
     w.kv("ipcPort", ipc::g_port).kv("ipcClients", (int)ipc::g_clients).kv("ipcRequests", (int)ipc::g_requests);
+    // The folder this DLL reads and writes the settings in (swhook.ini, plugins\<id>.ini). config.root sets it (ipc-protocol.md).
+    w.kv("configDir", pluginloader::utf8(ConfigRootLocked()));
     w.kv("serverTick", g_worldTick).kv("serverTickMs", g_worldTickMs);
     w.kv("peerCount", (int)stats::g_peers.size()).kv("vehicleCount", (int)vehs::g_veh.size());
     w.key("walk").obj()
@@ -916,7 +929,7 @@ static void write_status(json::JsonW& w) {
         .kv("appliedPairs", appearance::pair_count(g_r18.appearances, false))
         .kv("pendingReleasePairs", appearance::pair_count(g_r18.appearances, true))
         .kv("rewritten", ac.rewritten).kv("appended", ac.appended).kv("snaps", ac.snaps).kv("restored", ac.restored)
-        .kv("expired", ac.expired).kv("skippedNoTemplate", ac.skippedNoTemplate).kv("skippedNoTarget", ac.skippedNoTarget)
+        .kv("expired", ac.expired).kv("skippedNoTemplate", ac.skippedNoTemplate).kv("skippedNotInFrame", ac.skippedNotInFrame).kv("skippedNoTarget", ac.skippedNoTarget)
         .kv("skippedBudget", ac.skippedBudget).kv("skippedLimit", ac.skippedLimit).kv("sendFailures", ac.sendFailures).end();
     if (g_plugins) g_plugins->write_status_items(w);
     else w.key("plugins").arr().end();
@@ -1017,7 +1030,7 @@ static bool plugin_config_snapshot(const std::string& id, PluginConfigSnapshot& 
     for (auto& p : g_plugins->host.slots) if (p->active && p->meta.id == id) { slot = p.get(); break; }
     if (!slot) { LeaveCriticalSection(&g_cs); return false; }
     out.manager = g_plugins.get(); out.slot = slot; out.id = id; out.generation = slot->generation;
-    out.path = BaseDirW() + L"\\plugins\\" + pluginloader::utf16(id) + L".ini";
+    out.path = ConfigRootLocked() + L"\\plugins\\" + pluginloader::utf16(id) + L".ini";
     out.fields = g_plugins->host.config_fields(*slot); out.values = g_plugins->host.config_values(*slot);
     LeaveCriticalSection(&g_cs); return true;
 }
@@ -1173,43 +1186,19 @@ static std::string config_set_ipc(const std::string& line) {
     if (!plugin_config_snapshot(plugin, snapshot)) {
         w.kv("error", "unknown_plugin").kv("message", "有効な連携プラグインが見つかりません。").end(); return w.out;
     }
-    size_t selected = (size_t)-1;
+    pluginconfig::Change change; change.defaults = defaultsForm;
     if (!defaultsForm) {
         const std::string localKey = key.substr(plugin.size() + 1);
+        size_t selected = (size_t)-1;
         for (size_t i = 0; i < snapshot.fields.size(); ++i) if (snapshot.fields[i].key == localKey) { selected = i; break; }
         if (selected == (size_t)-1) { w.kv("error", "unknown_key").kv("message", "設定項目が見つかりません。").end(); return w.out; }
-        snapshot.values[selected] = value;
-    } else {
-        for (size_t i = 0; i < snapshot.fields.size(); ++i) snapshot.values[i] = snapshot.fields[i].def;
+        change.index = selected; change.value = value;
     }
-    for (size_t i = 0; i < snapshot.fields.size(); ++i) {
-        const auto& f = snapshot.fields[i]; double v = snapshot.values[i];
-        if (!std::isfinite(v) || v < f.min || v > f.max ||
-            (f.type == SWPLUGIN_CFG_BOOL && v != 0 && v != 1) ||
-            (f.type == SWPLUGIN_CFG_I32 && (std::floor(v) != v || v < INT32_MIN || v > INT32_MAX))) {
-            w.kv("error", "config_invalid").kv("message", "設定値が型または範囲に合いません。").end(); return w.out;
-        }
-    }
-    pluginconfig::Document document = pluginconfig::read(snapshot.path, snapshot.fields);
-    if (document.state == pluginconfig::State::invalid || document.state == pluginconfig::State::io_error) {
-        w.kv("error", document.state == pluginconfig::State::invalid ? "config_invalid" : "config_read_failed")
-         .kv("message", document.message).end(); return w.out;
-    }
-    if (!defaultsForm) {   // a hand edit of another key not yet reloaded: saving the running values would undo it
-        for (size_t i = 0; i < snapshot.fields.size(); ++i) {
-            if (i == selected) continue;
-            auto fv = document.values.find(snapshot.fields[i].key);
-            if (fv != document.values.end() && fv->second != snapshot.values[i]) {
-                w.kv("error", "config_stale").kv("message", "設定ファイルが手で変更されています。config.reload で読み直してから変更してください。").end(); return w.out;
-            }
-        }
-    }
-    std::string bytes = pluginconfig::render(document, snapshot.fields, snapshot.values);
-    if (bytes.size() > pluginconfig::kMaxBytes) {   // the next read would reject it: keep the file and the values
-        w.kv("error", "config_too_large").kv("message", "設定ファイルが 64 KiB を超えるため保存できません。コメントなどを減らしてください。").end(); return w.out;
-    }
+    // Validation, the hand-edit check and the rendered bytes are shared with the GUI (pluginconfig.h).
+    pluginconfig::Plan plan = pluginconfig::plan_change(snapshot.path, snapshot.fields, snapshot.values, change);
+    if (!plan.ok) { w.kv("error", plan.code).kv("message", plan.message).end(); return w.out; }
     std::wstring tempPath; DWORD error = ERROR_SUCCESS;
-    if (!pluginconfig::atomic_write(snapshot.path, bytes, tempPath, error)) {
+    if (!pluginconfig::write_temp(plan, snapshot.path, tempPath, error)) {
         w.kv("error", "config_write_failed").kv("message", "設定ファイルの一時保存に失敗しました (" + std::to_string(error) + ")。").end(); return w.out;
     }
     EnterCriticalSection(&g_cs);
@@ -1217,30 +1206,29 @@ static std::string config_set_ipc(const std::string& line) {
     if (current) {
         current = snapshot.slot->active && snapshot.slot->meta.id == snapshot.id && snapshot.slot->generation == snapshot.generation;
     }
-    pluginconfig::FileMeta nowMeta{}; DWORD metaError = ERROR_SUCCESS;
-    bool metaOk = pluginconfig::file_meta(snapshot.path, nowMeta, &metaError);
-    if (!current || !metaOk || !pluginconfig::same_meta(document.meta, nowMeta)) {
-        LeaveCriticalSection(&g_cs); DeleteFileW(tempPath.c_str());
-        w.kv("error", !current ? "plugin_changed" : "config_changed").kv("message", "保存中に対象または設定ファイルが変わりました。再取得してから操作してください。").end(); return w.out;
-    }
-    if (!pluginconfig::replace(tempPath, snapshot.path, error)) {
-        LeaveCriticalSection(&g_cs); DeleteFileW(tempPath.c_str());
-        w.kv("error", "config_write_failed").kv("message", "設定ファイルの置換に失敗しました (" + std::to_string(error) + ")。").end(); return w.out;
+    const pluginconfig::Commit commit = pluginconfig::replace_planned(plan, snapshot.path, tempPath, current, error);
+    if (commit != pluginconfig::Commit::ok) {
+        LeaveCriticalSection(&g_cs);
+        if (commit == pluginconfig::Commit::replace_failed) {
+            w.kv("error", "config_write_failed").kv("message", "設定ファイルの置換に失敗しました (" + std::to_string(error) + ")。").end(); return w.out;
+        }
+        w.kv("error", commit == pluginconfig::Commit::plugin_changed ? "plugin_changed" : "config_changed")
+         .kv("message", "保存中に対象または設定ファイルが変わりました。再取得してから操作してください。").end(); return w.out;
     }
     std::vector<size_t> changed;
-    bool published = g_plugins->host.publish_config_values(*snapshot.slot, snapshot.values, changed);
+    bool published = g_plugins->host.publish_config_values(*snapshot.slot, plan.values, changed);
     if (published) {
         snapshot.slot->configState = "ok"; snapshot.slot->configMessage = pluginconfig::state_message(pluginconfig::State::ok);
         g_plugins->host.notify_config_changes(*snapshot.slot, changed, SWPLUGIN_CFG_SET);
     }
     bool disabled = !snapshot.slot->active;
-    double effective = defaultsForm ? 0 : snapshot.values[selected];
+    double effective = defaultsForm ? 0 : plan.values[change.index];
     LeaveCriticalSection(&g_cs);
     logf("== config.set plugin=%s (%s) ==\n", plugin.c_str(), defaultsForm ? "defaults" : key.c_str()); logflush();
     json::JsonW result; result.obj().kvb("ok", published); append_ipc_id(result, line);
     if (defaultsForm) {
         result.kv("plugin", plugin).key("config").obj();
-        for (size_t i = 0; i < snapshot.fields.size(); ++i) result.kv((plugin + "." + snapshot.fields[i].key).c_str(), snapshot.values[i]);
+        for (size_t i = 0; i < snapshot.fields.size(); ++i) result.kv((plugin + "." + snapshot.fields[i].key).c_str(), plan.values[i]);
         result.end();
     } else result.kv("key", key).kv("value", effective).kvb("startupOnly", false);
     if (disabled) result.kv("pluginState", "disabled");
@@ -1248,14 +1236,23 @@ static std::string config_set_ipc(const std::string& line) {
     result.end(); return result.out;
 }
 
-static std::string config_reload_ipc(const std::string& line) {
+// config.reload reads swhook.ini and every active plug-in's ini. With "plugin": only that plug-in's ini is read, and
+// swhook.ini is left alone (its runtime values may differ from the file until the user saves them).
+// sameRoot (config.root with the folder already in use): only the plug-in INI files are read; swhook.ini is not.
+static std::string config_reload_ipc(const std::string& line, bool rootChange = false, bool sameRoot = false) {
+    const bool single = json::find_value(line.c_str(), "plugin") != nullptr;
+    std::string onlyPlugin;
+    if (single && (!json::get_str(line.c_str(), "plugin", onlyPlugin) || onlyPlugin.empty())) {
+        json::JsonW w; w.obj().kvb("ok", false); append_ipc_id(w, line);
+        w.kv("error", "config_invalid").kv("message", "plugin には連携プラグインの ID を指定してください。").end(); return w.out;
+    }
     std::vector<PluginReloadPlan> plans;
     EnterCriticalSection(&g_cs);
     pluginloader::Manager* manager = g_plugins.get();
-    if (manager) for (auto& p : manager->host.slots) if (p->active) {
+    if (manager) for (auto& p : manager->host.slots) if (p->active && (!single || p->meta.id == onlyPlugin)) {
         PluginReloadPlan plan; PluginConfigSnapshot& s = plan.snapshot;
         s.manager = manager; s.slot = p.get(); s.id = p->meta.id; s.generation = p->generation;
-        s.path = BaseDirW() + L"\\plugins\\" + pluginloader::utf16(s.id) + L".ini";
+        s.path = ConfigRootLocked() + L"\\plugins\\" + pluginloader::utf16(s.id) + L".ini";
         s.fields = manager->host.config_fields(*p); s.values = manager->host.config_values(*p);
         plans.push_back(std::move(plan));
     }
@@ -1274,7 +1271,15 @@ static std::string config_reload_ipc(const std::string& line) {
     }
     EnterCriticalSection(&g_cs);
     bool sameManager = manager == g_plugins.get();
-    int keys = load_relay_config();
+    if (single && plans.empty()) {
+        LeaveCriticalSection(&g_cs);
+        json::JsonW w; w.obj().kvb("ok", false); append_ipc_id(w, line);
+        w.kv("error", "unknown_plugin").kv("message", "有効な連携プラグインが見つかりません。").end(); return w.out;
+    }
+    // A folder without swhook.ini keeps the running values (load_config_file); the reply says so for config.root.
+    int keys = (single || sameRoot) ? 0 : load_relay_config(rootChange);
+    const bool iniMissing = !single && !sameRoot && keys < 0;
+    if (iniMissing) keys = 0;
     if (sameManager && manager) {
         for (PluginReloadPlan& plan : plans) {
             pluginhost::Slot& slot = *plan.snapshot.slot;
@@ -1296,8 +1301,13 @@ static std::string config_reload_ipc(const std::string& line) {
         for (PluginReloadPlan& plan : plans) if (plan.document.state == pluginconfig::State::invalid || plan.document.state == pluginconfig::State::io_error)
             if (manager->host.logger) manager->host.logger(SWPLUGIN_LOG_WARNING, ("PLUGIN " + plan.snapshot.id + ": " + plan.document.message).c_str());
     }
-    json::JsonW w; w.obj().kvb("ok", keys >= 0); append_ipc_id(w, line); w.kv("keys", keys);
-    if (keys < 0) w.kv("error", "swhook.ini not found");
+    json::JsonW w; w.obj().kvb("ok", !iniMissing || rootChange); append_ipc_id(w, line); w.kv("keys", keys);
+    if (iniMissing && !rootChange) w.kv("error", "swhook.ini not found");
+    if (rootChange) {
+        // The GUI checks configDir against its own folder, and instance against the status it polled.
+        w.kv("instance", g_instance).kv("configDir", pluginloader::utf8(ConfigRootLocked()))
+         .kv("swhookIni", sameRoot ? "unchanged" : iniMissing ? "missing" : "loaded").kvb("startupApplied", false);
+    }
     w.key("pluginResults").arr();
     for (const PluginReloadPlan& plan : plans) {
         bool changed = !plan.changed.empty();
@@ -1310,6 +1320,51 @@ static std::string config_reload_ipc(const std::string& line) {
     if (manager && sameManager) manager->host.write_config(w);
     else { w.key("config").obj(); for (const config::CfgField& f : config::kCfgFields) w.kv(f.name, config::get_cfg(f)); w.end(); }
     w.end(); LeaveCriticalSection(&g_cs); return w.out;
+}
+
+// config.root {"dir": "<folder>"}: from now on swhook.ini and plugins\<id>.ini are read from and saved to this folder.
+// The GUI sends its own folder once per server connection. A folder that is not an existing absolute directory is
+// refused and the current folder stays. Accepted, the folder is read as config.reload does, except that swhook.ini's
+// startup-only keys keep their running values (they apply at the next start). Caller holds g_configTransactionMutex.
+static std::string config_root_ipc(const std::string& line) {
+    std::string dir;
+    std::wstring full;
+    if (json::get_str(line.c_str(), "dir", dir) && !dir.empty() && dir.size() <= 1024) {
+        const std::wstring wide = pluginloader::utf16(dir);
+        const bool drivePath = wide.size() >= 3 && wide[1] == L':' && (wide[2] == L'\\' || wide[2] == L'/') &&
+            ((wide[0] >= L'A' && wide[0] <= L'Z') || (wide[0] >= L'a' && wide[0] <= L'z'));
+        const bool uncPath = wide.size() >= 3 && wide[0] == L'\\' && wide[1] == L'\\';
+        if (drivePath || uncPath) {
+            DWORD n = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+            if (n) {
+                full.assign(n, L'\0');
+                DWORD got = GetFullPathNameW(wide.c_str(), n, &full[0], nullptr);
+                if (got && got < n) full.resize(got); else full.clear();
+            }
+        }
+        if (full.size() > 3 && full.back() == L'\\') full.pop_back();
+        const DWORD attr = full.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(full.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) full.clear();
+    }
+    if (full.empty()) {
+        EnterCriticalSection(&g_cs); const std::string current = pluginloader::utf8(ConfigRootLocked()); LeaveCriticalSection(&g_cs);
+        json::JsonW w; w.obj().kvb("ok", false);
+        w.kv("error", "config_root_invalid").kv("message", "設定フォルダーは、存在する絶対パスのフォルダーにしてください。")
+         .kv("configDir", current).kv("instance", g_instance).end();
+        return w.out;
+    }
+    // The same folder again (a GUI reconnecting or reopened): swhook.ini is not re-read, so body values applied but not
+    // yet saved (config.set without config.save) stay. The plug-in INI files are read again: a GUI closed before its
+    // unconfirmed save was re-read leaves the file ahead of the running values, and plug-in values are always saved,
+    // so re-reading them loses nothing. A different folder reads everything.
+    EnterCriticalSection(&g_cs);
+    if (_wcsicmp(ConfigRootLocked().c_str(), full.c_str()) == 0) {
+        LeaveCriticalSection(&g_cs);
+        return config_reload_ipc(line, true, true);
+    }
+    g_configRoot = full; LeaveCriticalSection(&g_cs);
+    logf("== config.root -> %s ==\n", pluginloader::utf8(full).c_str()); logflush();
+    return config_reload_ipc(line, true);
 }
 
 static void* swap_slot(int index, void* repl);   // defined with the install code below
@@ -1385,6 +1440,10 @@ static std::string ipc_handle(const std::string& line) {
     if (cmd == "config.reload") {
         std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
         return decorate_gui_reply(config_reload_ipc(line), scope);
+    }
+    if (cmd == "config.root") {
+        std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
+        return decorate_gui_reply(config_root_ipc(line), scope);
     }
     json::JsonW w; w.obj();
     std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);   // echoed for clients that pipeline
@@ -1553,9 +1612,10 @@ static std::string ipc_handle(const std::string& line) {
         if (t) { CloseHandle(t); w.kvb("ok", true).kvb("hooked", g_hooked); logf("== unload requested (ipc) ==\n"); logflush(); }
         else w.kvb("ok", false).kv("error", "CreateThread failed");
     } else if (cmd == "config.save") {
-        char ini[kPathMax];
-        bool ok = config::save_config_file(BasePath(ini, kPathMax, "swhook.ini"));
-        logf("== config.save -> %s: %s ==\n", ini, ok ? "ok" : "FAILED"); logflush();
+        // The startup-only lines of the file are kept as they are: they apply at the next start (config.h).
+        const std::string ini = pluginloader::utf8(ConfigRootLocked() + L"\\swhook.ini");
+        bool ok = config::save_config_file(ini, true);
+        logf("== config.save -> %s: %s ==\n", ini.c_str(), ok ? "ok" : "FAILED"); logflush();
         w.kvb("ok", ok).kv("path", ini);
         if (!ok) w.kv("error", "write failed");
     } else {
