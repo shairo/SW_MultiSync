@@ -13,7 +13,6 @@ namespace config {
 
 // Runtime-tunable knobs (loaded from swhook.ini; see set_cfg below).
 struct Cfg {
-    int    gap         = 5;    // least spacing (ticks) of the entries the relay adds and their X: the relayed vehicle renders about this far behind (1..30)
     int    budgetWindow    = 60;   // per-recipient budget window (ticks ≈ 1s)
     int    capKbpsPerPeer  = 2000; // per-recipient relay bandwidth cap (kbit/s) — safety valve
     // startup behaviour (read once at init by the DLL; a later config.reload does not re-apply them)
@@ -39,7 +38,6 @@ struct CfgField {
     const char* helpJa;   // Japanese: the GUI settings tab
 };
 inline const CfgField kCfgFields[] = {
-    {"gap",             true,  &Cfg::gap,             nullptr, false, "least spacing of added entries and their X (ticks, 1..30); the relayed vehicle renders about this far behind", "中継で足す位置の最小間隔（tick、1〜30）。遠くの車両がだいたいこの分だけ遅れて表示される。小さいほど滑らかになるが通信量が増える"},
     {"budgetWindow",    true,  &Cfg::budgetWindow,    nullptr, false, "bandwidth window (ticks)", "通信量の上限を数える区間（tick。60 ≒ 1 秒）"},
     {"capKbpsPerPeer",  true,  &Cfg::capKbpsPerPeer,  nullptr, false, "per-peer relay bandwidth cap (kbit/s)", "1人あたりの中継で増やす通信量の上限（kbit/s）。安全弁"},
     {"relay",           true,  &Cfg::relay,           nullptr, true,  "1 = relay ON at startup", "1 = 注入した時点で同期改善を ON にする"},
@@ -68,7 +66,6 @@ inline bool set_cfg(const char* k, double v) {
     if (!f) return false;
     if (f->isInt) g_cfg.*f->ip = ci(v); else g_cfg.*f->dp = v;
     // clamps
-    if (g_cfg.gap < 1) g_cfg.gap = 1; if (g_cfg.gap > 30) g_cfg.gap = 30;
     if (g_cfg.budgetWindow < 1) g_cfg.budgetWindow = 1;
     if (g_cfg.relay)   g_cfg.relay = 1;
     if (g_cfg.capture) g_cfg.capture = 1;

@@ -54,6 +54,19 @@ vehicle crossing a 1 km tile boundary (0 of 376 with boundaries at ±500 m; 6 wi
 **Relay time-rewrite:** when forwarding a fresher 0x81 into recipient B's stream, set
 `time = B_message.tick + desiredInterval` (e.g. 5) so B interpolates over a short future window.
 
+## msgType 18 (v1.15.28+) — send cadence per (peer, vehicle)
+
+Entry layout: `tools/swcap/Type18.cs` / `rec::walk18`. **When** the server sends vehicle V to peer p:
+
+- Every tick it compares the ticks since its last send of V to p with `clamp(0.1·d − 6, 5, 720)`, `d` = p's distance
+  to V **now** (the 0x81 rule above, still the same formula), and sends once that is reached. A vehicle closing in is
+  sent early (its interval shrinks under the counter); one receding faster than ~10 m/tick (625 m/s) is not sent again
+  until the 720 cap, since the interval grows faster than the counter.
+  session_20261216_234520_391 (missile fired from beside the recipient): sends after 306 / 388 / 392 ticks at
+  3145 / 3953 / 3980 m from the launcher, formula 308 / 389 / 392.
+- The entry's X is that interval, not the ticks since the previous entry: vehicles at rest on the launcher (same file,
+  vehicles 21..23) skip sends (gaps of 10..40 ticks) with X = 5, like 0x81's rest skip above.
+
 ## 0x39 (57) — vehicle low-frequency position sync  ✅ length fixed = 36
 ```
 u32 tag = 0x39

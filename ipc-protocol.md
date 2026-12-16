@@ -72,7 +72,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
    "inject":{"sends":0,"appended":0,"rewritten":0,"bytes":0},
    "relayStats":{"on":false,"activePairs":0, ...},
    "seq":921,"marks":0,
-   "config":{"gap":5,"budgetWindow":60, ...}}
+   "config":{"budgetWindow":60,"capKbpsPerPeer":2000, ...}}
 ```
 
 **基本**
@@ -105,26 +105,25 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 `dumped` は読み取れずに記録した数です。
 
 **`inject{sends appended rewritten bytes}`** — 同期改善で足したものの累計です。
-`sends` は足した送信の数、`appended` は足した車両の位置の数、`rewritten` はゲーム自身の位置の X（表示の遅らせ幅）を `gap` に書き換えた数、`bytes` は増えたバイト数です。
+`sends` は足した送信の数、`appended` は足した車両の位置の数、`rewritten` はゲーム自身の位置の X（表示の遅らせ幅）を中継の X に書き換えた数、`bytes` は増えたバイト数です。
 
-**`relayStats{…}`** — 同期改善の内訳（開発・調査向け）。`on` はスイッチ、`activePairs` は今中継している（受け手, 車両）の組の数です。残りは累計です。
+**`relayStats{…}`** — 同期改善の内訳（開発・調査向け）。`on` はスイッチ、`activePairs` は最近（720 tick 以内）位置を足した（受け手, 車両）の組の数です。残りは累計です。
 
 | 項目 | 内容 |
 |---|---|
-| `pairsStarted` `pairsStopped` | 中継を始めた / やめた組の数 |
-| `snapsStart` `snapsStop` | 表示の遅れを一度に切り替えた（flag=1）回数 |
-| `entriesAdded` `entriesReal` `entriesPredicted` | 足した位置の数と、そのうちほかの人宛ての本物 / 予測の数 |
+| `entriesAdded` | 足した位置の数（下の2つの合計） |
+| `entriesRelayed` | 足した、ほかの人宛ての本物の位置の数 |
+| `entriesBridged` | 止まる直前に足した、予測した位置の数 |
 | `bytesAdded` `msgs` | 足したバイト数、足したメッセージ数（1送信に1つまで） |
-| `ch2Rewrites` `ch2Frames` | ゲーム自身の位置の X を `gap` に書き換えた数と、その送信の数 |
+| `ch2Rewrites` `ch2Frames` | ゲーム自身の位置の X を、ほかの人宛てのいちばん小さい X に下げた数と、その送信の数 |
 | `nativeEntries` | ゲーム自身の位置の数 |
 | `refusedAppends` | 足すのをやめた送信（何も変えていない） |
 | `budgetSkips` | 1人あたりの通信量の上限で見送った数 |
-| `noPrediction` | 予測の時期なのに予測できなかった数（最新の本物が 720 tick より古い、瞬間移動など） |
+| `noEntry` | 足すはずの位置を作れなかった数（瞬間移動、古すぎる） |
 | `rollbacks` | Steam が送信を断り、中継の状態を戻した数 |
-| `idleResets` | 車両が止まった数（予測をやめる） |
+| `idleResets` | 車両が止まった数 |
 | `removed` | 車両が消えて（0x2C / 0x38）捨てた組の数 |
 | `deferredSameTick` | 同じ tick にゲーム自身の位置が出ていたので1 tick 遅らせた数 |
-| `stopOff` `stopNoData` `stopIdle` | やめた理由ごとの数：OFF にした / 足すもの（本物も予測も）がなくなった / 車両が止まった |
 
 **`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
 
@@ -226,9 +225,9 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 
 ```
 → {"cmd":"config.get"}
-← {"ok":true,"config":{"gap":5,"budgetWindow":60,"capKbpsPerPeer":2000, ...},
-   "fields":[{"name":"gap","type":"int","startupOnly":false,"default":5,
-              "help":"least spacing of added entries and their X (ticks, 1..30); ..."}, ...]}
+← {"ok":true,"config":{"budgetWindow":60,"capKbpsPerPeer":2000,"relay":0, ...},
+   "fields":[{"name":"budgetWindow","type":"int","startupOnly":false,"default":60,
+              "help":"bandwidth window (ticks)", ...}, ...]}
 ```
 
 | 項目 | 内容 |
@@ -247,8 +246,8 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 設定を1つ変えます。すぐ効きますが、ini には残りません（残すには `config.save`）。
 
 ```
-→ {"cmd":"config.set","key":"gap","value":4}
-← {"ok":true,"key":"gap","value":4,"startupOnly":false}
+→ {"cmd":"config.set","key":"capKbpsPerPeer","value":1000}
+← {"ok":true,"key":"capKbpsPerPeer","value":1000,"startupOnly":false}
 ```
 
 - `value` は数値です。範囲外の値は丸められ、返事の `value` に実際に入った値が返ります。
