@@ -353,6 +353,12 @@ inline void end_run(State& st, Pair& pr, uint8_t why, bool snapped) {
     st.cnt.pairsStopped++; if (snapped) st.cnt.snapsStop++;
     if (why < 4) st.cnt.stopWhy[why]++;
 }
+// A vehicle a plug-in appearance rule drives (FakeMissile's fake): appearance.h alone decides what every recipient is
+// shown, so the relay neither appends its real pose nor rewrites its native entries. appearance.h edits the fake only
+// when it is due, so a real pose the relay appended between those edits would show the fake back at its parking spot
+// (0.2.x overwrote every fake record last, the relay's included). A run of the fake is left as it is, not ended: the
+// rule may be gone before appearance.h ever snapped the fake, and then the run's own stop snap is still owed.
+inline bool appearance_owned(const State& st, uint32_t vid) { return st.appearances.rules.count(vid) != 0; }
 
 // ch2 msgType 18 frame to `sid` (`frame` = transport header + body, `es`/`n` = its entries, walked fully by the caller).
 // Observes, then edits a COPY for the recipient's runs: X = gap on running pairs' entries, and the stop (flag=1 with the
@@ -372,6 +378,7 @@ inline uint8_t* on_ch2(State& st, const Params& p, uint64_t sid, const uint8_t* 
         auto pit = ps.pairs.find(es[i].vehicleId);
         if (pit == ps.pairs.end() || !pit->second.active) continue;
         Pair& pr = pit->second;
+        if (appearance_owned(st, es[i].vehicleId)) continue;
         if (!usable_sample(es[i])) { end_run(st, pr, 3, false); continue; }   // idle entry: the server's own flag 1 stays
         if (!p.enabled && !pr.stopPending) { pr.stopPending = true; pr.stopWhy = 1; }
         if (pr.stopPending) {
@@ -436,6 +443,7 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
     std::vector<Cand> cands;
     for (auto& [vid, pr] : ps.pairs) {
         if (!pr.hasNat) continue;
+        if (appearance_owned(st, vid)) continue;
         int32_t since = (int32_t)(tick - newest_of(pr));
         if (since < g) continue;
         if (pr.natX <= g && since <= pr.natX) continue;     // the server's own cadence already meets gap and is not late
