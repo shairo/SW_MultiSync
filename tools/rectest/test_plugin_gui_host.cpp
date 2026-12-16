@@ -341,7 +341,7 @@ void test_link_flags() {
 // be offered as configurable, and saving for it must neither create nor touch any INI (not even one beside the folder).
 void test_invalid_ids(const std::wstring& folder) {
     const struct { const char* file; const char* id; const wchar_t* ini; } cases[] = {
-        {"bad_id_upper.dll", "Webmap", L"Webmap.ini"},
+        {"bad_id_upper.dll", "Upperid", L"Upperid.ini"},
         {"bad_id_path.dll", "..\\x", L"..\\x.ini"}
     };
     for (const auto& c : cases) {

@@ -214,6 +214,8 @@ int run_config_tests(SOCKET s, const std::string& root, const std::string& iniPa
     const std::string pluginBeforeRootSave = read_bytes(configIni);
     r = call(s, "{\"cmd\":\"config.save\"}");
     check(ok(r) && read_bytes(configIni) == pluginBeforeRootSave, "config.save does not write plugin configuration");
+    check(get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "sibling.enabled", 0),
+          "a change to one plug-in's setting leaves the sibling plug-in's effective value unchanged");
 
     const std::string goodValues = "# hand edited\r\nenabled = 1\r\ncount = 2\r\nratio = 0.25\r\nunknown = keep this value\r\n";
     if (!write_bytes(configIni, goodValues)) check(false, "prepare replacement failure case");
@@ -275,6 +277,18 @@ int run_config_tests(SOCKET s, const std::string& root, const std::string& iniPa
         r = call(s, "{\"cmd\":\"config.reload\"}");
         check(ok(r) && get_config_value(r, "configtest.count", 9), "the hand edit applies after config.reload");
     }
+    {   // a value outside the declared range, and a key the plug-in does not declare, are refused before anything is written
+        const std::string beforeRefusal = read_bytes(configIni);
+        r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.count\",\"value\":11}");
+        std::string code; json::get_str(r.c_str(), "error", code);
+        check(!ok(r) && code == "config_invalid" && read_bytes(configIni) == beforeRefusal &&
+              get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "configtest.count", 9),
+              "an out-of-range value is refused and the file and effective value stay unchanged");
+        r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.retired\",\"value\":1}");
+        code.clear(); json::get_str(r.c_str(), "error", code);
+        check(!ok(r) && code == "unknown_key" && read_bytes(configIni) == beforeRefusal,
+              "an undeclared key is refused as unknown_key and writes nothing");
+    }
     {   // a save that would grow the file past the 64 KiB read limit is refused before replacing it
         const std::string keys = "enabled = 1\ncount = 9\n";   // ratio is missing, so a save appends it
         std::string big = "# " + std::string(65536 - keys.size() - 3, 'x') + "\n" + keys;
@@ -301,140 +315,141 @@ int run_config_tests(SOCKET s, const std::string& root, const std::string& iniPa
     return failures - before;
 }
 
-int run_fakemissile_config_tests(SOCKET s, const std::string& fakeIni) {
+// The consumer (tblcons) checks its own settings file: its shared depth is loaded and
+// saved, a retired key stays verbatim in its file, a reload without the key uses the default, one defaults request
+// restores all four values, an out-of-range value is refused, and another plug-in's setting does not touch its file.
+int run_consumer_config_tests(SOCKET s, const std::string& consumerIni) {
     int before = failures;
-    const std::string initial = "# FakeMissile INI compatibility fixture\r\n"
-        "parkDepthM = 437.5\r\nstandbyDepthM = 777\r\ntrailM = 12.5\r\nstaleTicks = 200\r\n";
+    const std::string initial = "# consumer INI fixture\r\n"
+        "depth = 437.5\r\nretired = 777\r\ntrail = 12.5\r\nstale = 200\r\n";
     std::string r = call(s, "{\"cmd\":\"config.get\"}");
-    int fakeFields = 0; const char* fields = json::find_value(r.c_str(), "fields");
+    int consumerFields = 0; const char* fields = json::find_value(r.c_str(), "fields");
     if (fields) json::for_each_elem(fields, [&](const char* field) {
-        std::string owner; if (json::get_str(field, "plugin", owner) && owner == "fakemissile") ++fakeFields;
+        std::string owner; if (json::get_str(field, "plugin", owner) && owner == "tblcons") ++consumerFields;
     });
-    check(ok(r) && read_bytes(fakeIni) == initial &&
-          get_config_value(r, "fakemissile.enabled", 1) &&
-          get_config_value(r, "fakemissile.parkUnderShip", 1) &&
-          get_config_value(r, "fakemissile.parkDepthM", 437.5) &&
-          get_config_value(r, "fakemissile.trailM", 12.5) &&
-          get_config_value(r, "fakemissile.staleTicks", 200) &&
-          !config_has_key(r, "fakemissile.standbyDepthM") && fakeFields == 5 &&
-          has_plugin_field(r, "fakemissile", "fakemissile.parkDepthM") &&
-          !has_plugin_field(r, "fakemissile", "fakemissile.standbyDepthM"),
-          "FakeMissile loads the shared parkDepthM and defaults enabled while omitting retired standbyDepthM");
+    check(ok(r) && read_bytes(consumerIni) == initial &&
+          get_config_value(r, "tblcons.enabled", 1) &&
+          get_config_value(r, "tblcons.depth", 437.5) &&
+          get_config_value(r, "tblcons.trail", 12.5) &&
+          get_config_value(r, "tblcons.stale", 200) &&
+          !config_has_key(r, "tblcons.retired") && consumerFields == 4 &&
+          has_plugin_field(r, "tblcons", "tblcons.depth") &&
+          !has_plugin_field(r, "tblcons", "tblcons.retired"),
+          "the consumer loads its shared depth, defaults enabled, and omits the retired key while the file stays unchanged");
 
-    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"fakemissile.standbyDepthM\",\"value\":777}");
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"tblcons.retired\",\"value\":777}");
     std::string error; json::get_str(r.c_str(), "error", error);
-    check(!ok(r) && error == "unknown_key", "IPC rejects retired fakemissile.standbyDepthM as unknown_key");
+    check(!ok(r) && error == "unknown_key", "IPC rejects the retired tblcons.retired as unknown_key");
 
-    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"fakemissile.parkDepthM\",\"value\":625.25}");
-    std::string saved = read_bytes(fakeIni);
-    check(ok(r) && get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "fakemissile.parkDepthM", 625.25) &&
-          saved.find("# FakeMissile INI compatibility fixture\r\n") != std::string::npos &&
-          saved.find("parkDepthM = 625.25") != std::string::npos &&
-          saved.find("standbyDepthM = 777") != std::string::npos && saved.find("trailM = 12.5") != std::string::npos,
-          "shared depth changes persist while the comment, retired key, and unrelated setting stay verbatim");
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"tblcons.depth\",\"value\":625.25}");
+    std::string saved = read_bytes(consumerIni);
+    check(ok(r) && get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "tblcons.depth", 625.25) &&
+          saved.find("# consumer INI fixture\r\n") != std::string::npos && saved.find("depth = 625.25") != std::string::npos &&
+          saved.find("retired = 777") != std::string::npos && saved.find("trail = 12.5") != std::string::npos,
+          "a shared depth change persists while the comment, the retired key, and an unrelated setting stay verbatim");
 
-    const std::string standbyOnly = "# hand edit keeps the retired line opaque\r\n"
-        "standbyDepthM = 777\r\ntrailM = 12.5\r\nstaleTicks = 200\r\n";
-    bool edited = write_bytes(fakeIni, standbyOnly);
+    const std::string retiredOnly = "# hand edit keeps the retired line opaque\r\n"
+        "retired = 777\r\ntrail = 12.5\r\nstale = 200\r\n";
+    bool edited = write_bytes(consumerIni, retiredOnly);
     r = call(s, "{\"cmd\":\"config.reload\"}");
-    check(edited && ok(r) && get_config_value(r, "fakemissile.enabled", 1) &&
-          get_config_value(r, "fakemissile.parkDepthM", 300) &&
-          get_config_value(r, "fakemissile.trailM", 12.5) &&
-          get_config_value(r, "fakemissile.staleTicks", 200) &&
-          !config_has_key(r, "fakemissile.standbyDepthM"),
-          "reload ignores standbyDepthM when parkDepthM is absent and uses the 300 m default");
+    check(edited && ok(r) && get_config_value(r, "tblcons.enabled", 1) && get_config_value(r, "tblcons.depth", 300) &&
+          get_config_value(r, "tblcons.trail", 12.5) && get_config_value(r, "tblcons.stale", 200) &&
+          !config_has_key(r, "tblcons.retired"),
+          "reload ignores the retired key when depth is absent and uses the 300 default");
 
-    r = call(s, "{\"cmd\":\"config.set\",\"plugin\":\"fakemissile\",\"defaults\":true}");
-    const bool defaultsOk = ok(r) &&
-        get_config_value(r, "fakemissile.enabled", 1) && get_config_value(r, "fakemissile.trailM", 5) &&
-        get_config_value(r, "fakemissile.parkDepthM", 300) && get_config_value(r, "fakemissile.parkUnderShip", 1) &&
-        get_config_value(r, "fakemissile.staleTicks", 300);
-    std::string afterDefaults = read_bytes(fakeIni);
+    r = call(s, "{\"cmd\":\"config.set\",\"plugin\":\"tblcons\",\"defaults\":true}");
+    const bool defaultsOk = ok(r) && get_config_value(r, "tblcons.enabled", 1) && get_config_value(r, "tblcons.trail", 5) &&
+        get_config_value(r, "tblcons.depth", 300) && get_config_value(r, "tblcons.stale", 300);
+    std::string afterDefaults = read_bytes(consumerIni);
     check(defaultsOk && afterDefaults.find("# hand edit keeps the retired line opaque\r\n") != std::string::npos &&
-          afterDefaults.find("standbyDepthM = 777") != std::string::npos &&
-          afterDefaults.find("parkDepthM = 300") != std::string::npos,
-          "one defaults request restores all five values and retains the old row and comment");
+          afterDefaults.find("retired = 777") != std::string::npos && afterDefaults.find("depth = 300") != std::string::npos,
+          "one defaults request restores all four values and keeps the old row and comment");
     r = call(s, "{\"cmd\":\"config.reload\"}");
-    check(ok(r) && get_config_value(r, "fakemissile.enabled", 1) &&
-          get_config_value(r, "fakemissile.trailM", 5) && get_config_value(r, "fakemissile.parkDepthM", 300) &&
-          get_config_value(r, "fakemissile.parkUnderShip", 1) && get_config_value(r, "fakemissile.staleTicks", 300) &&
-          !config_has_key(r, "fakemissile.standbyDepthM"),
-          "all FakeMissile defaults remain effective after config.reload");
+    check(ok(r) && get_config_value(r, "tblcons.enabled", 1) && get_config_value(r, "tblcons.trail", 5) &&
+          get_config_value(r, "tblcons.depth", 300) && get_config_value(r, "tblcons.stale", 300) &&
+          !config_has_key(r, "tblcons.retired"),
+          "all consumer defaults remain effective after config.reload");
 
-    const std::string beforeRangeReject = read_bytes(fakeIni);
-    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"fakemissile.parkDepthM\",\"value\":10001}");
+    const std::string beforeRangeReject = read_bytes(consumerIni);
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"tblcons.depth\",\"value\":10001}");
     error.clear(); json::get_str(r.c_str(), "error", error);
     std::string afterReject = call(s, "{\"cmd\":\"config.get\"}");
-    check(!ok(r) && error == "config_invalid" && read_bytes(fakeIni) == beforeRangeReject &&
-          get_config_value(afterReject, "fakemissile.parkDepthM", 300),
-          "out-of-range shared depth is rejected without changing the file or effective value");
-    check(get_config_value(afterReject, "webmap.addonTank", 0),
-          "FakeMissile configuration changes leave WebMap configuration unchanged");
+    check(!ok(r) && error == "config_invalid" && read_bytes(consumerIni) == beforeRangeReject &&
+          get_config_value(afterReject, "tblcons.depth", 300),
+          "an out-of-range depth is rejected without changing the file or the effective value");
+
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"tblprov.enabled\",\"value\":1}");
+    check(ok(r) && get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "tblprov.enabled", 1) &&
+          read_bytes(consumerIni) == beforeRangeReject && get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "tblcons.depth", 300),
+          "a provider setting changes only the provider's own file, not the consumer's");
     return failures - before;
 }
 
-int run_webmap_tests(SOCKET s) {
+// cfgprobe (kind 27) checks the settings, command and status surface of a plug-in: a legacy root or section value is
+// ignored, the seven settings are Japanese-only, the command reply carries one reason on failure, and the status
+// reports the diagnostics and six Japanese rows.
+int run_probe_tests(SOCKET s) {
     std::string r = call(s, "{\"cmd\":\"config.get\"}");
-    check(ok(r) && get_config_value(r, "webmap.addonTank", 0) &&
-          json::find_value(json::find_value(r.c_str(), "config"), "webmap.addonPoses") == nullptr,
-          "legacy root and section settings are ignored and addonPoses is absent");
+    check(ok(r) && get_config_value(r, "cfgprobe.gamma", 0) &&
+          json::find_value(json::find_value(r.c_str(), "config"), "cfgprobe.poses") == nullptr,
+          "legacy root and section settings are ignored and a retired key is absent");
     const char* fields = json::find_value(r.c_str(), "fields"); bool japaneseOnly = true; int pluginFields = 0;
     json::for_each_elem(fields, [&](const char* f) {
-        std::string id; if (json::get_str(f, "plugin", id) && id == "webmap") {
+        std::string id; if (json::get_str(f, "plugin", id) && id == "cfgprobe") {
             ++pluginFields;
             if (!json::find_value(f, "label") || !json::find_value(f, "help") ||
                 json::find_value(f, "label_en") || json::find_value(f, "help_en") || json::find_value(f, "labelJa")) japaneseOnly = false;
         }
     });
-    check(pluginFields == 7 && japaneseOnly, "WebMap registers seven Japanese-only settings");
-    // No webmap.ini and a legacy swhook.ini without the key: the 無人機 switch is on by default.
-    check(get_config_value(r, "webmap.addonDrone", 1) && has_plugin_field(r, "webmap", "webmap.addonDrone"),
-          "無人機 (addonDrone) defaults to 1 when the INI has no such key");
-    r = call(s, "{\"cmd\":\"addon.poses\",\"tc\":1,\"data\":[]}");
+    check(pluginFields == 7 && japaneseOnly, "the probe registers seven Japanese-only settings");
+    check(get_config_value(r, "cfgprobe.alpha", 1) && has_plugin_field(r, "cfgprobe", "cfgprobe.alpha"),
+          "alpha defaults to 1 when the INI has no such key");
+
+    r = call(s, "{\"cmd\":\"cfgprobe.frames\",\"tc\":1,\"data\":[]}");
     check(ok(r) && number(r.c_str(), "records") == 0 && number(r.c_str(), "fed") == 0,
-          "addon.poses command and response remain compatible");
-    r = call(s, "{\"cmd\":\"addon.poses\",\"data\":[]}");
+          "a plug-in command with its arguments replies with its records and fed counts");
+    r = call(s, "{\"cmd\":\"cfgprobe.frames\",\"data\":[]}");
     {   // a failing plug-in command carries the plug-in's reason once, not a second generic "error"
         size_t errors = 0; for (size_t at = r.find("\"error\""); at != std::string::npos; at = r.find("\"error\"", at + 1)) ++errors;
         std::string reason; json::get_str(r.c_str(), "error", reason);
         check(!ok(r) && errors == 1 && reason.find("tc") != std::string::npos,
               "failed plug-in command replies with one error key holding the plug-in's reason");
     }
+
     r = call(s, "{\"cmd\":\"status\"}"); auto p = plugins(json::find_value(r.c_str(), "plugins"));
-    const Plugin* webmap = by_id(p, "webmap");
-    const char* data = webmap ? json::find_value(webmap->raw.c_str(), "data") : nullptr;
-    bool hasAge = data_number(webmap, "receiveAgeMs") >= 0 && data_number(webmap, "sentEntries") == 0;
+    const Plugin* probe = by_id(p, "cfgprobe");
+    const char* data = probe ? json::find_value(probe->raw.c_str(), "data") : nullptr;
+    bool hasAge = data_number(probe, "receiveAgeMs") >= 0 && data_number(probe, "sentEntries") == 0;
     bool noUnsentAge = data && json::find_value(data, "lastSentAgeMs") == nullptr;
-    check(webmap && hasAge && noUnsentAge && file_state(webmap) == "missing",
-          "WebMap diagnostics include receive age and sent count, omit unsent age, and report config state");
-    bool japaneseRows = true; const char* rows = webmap ? json::find_value(webmap->raw.c_str(), "rows") : nullptr;
+    check(probe && hasAge && noUnsentAge && file_state(probe) == "missing",
+          "diagnostics include receive age and sent count, omit unsent age, and report config state");
+    bool japaneseRows = true; const char* rows = probe ? json::find_value(probe->raw.c_str(), "rows") : nullptr;
     int rowCount = 0;
     if (rows) json::for_each_elem(rows, [&](const char* row) {
         ++rowCount; std::string label, value; json::get_str(row, "label", label); json::get_str(row, "value", value);
-        static const char* labels[] = { "受信", "時刻合わせ", "信頼状態", "照合", "中継元", "車両の種類" };
+        static const char* labels[] = { "項目一", "項目二", "項目三", "項目四", "項目五", "項目六" };
         bool found = false; for (const char* expected : labels) if (label == expected) found = true;
         if (!found || value.empty()) japaneseRows = false;
     });
-    check(rowCount == 6 && japaneseRows, "WebMap diagnostic row labels and values are Japanese");
+    check(rowCount == 6 && japaneseRows, "diagnostic row labels and values are Japanese");
     return failures;
 }
-}
 
-// webmap_drone_zero: an explicit `addonDrone = 0` in plugins\webmap.ini is read as 0, saved as 1 by config.set, and
-// the defaults button puts 無人機 and ミサイル back on.
-int run_webmap_drone_zero(SOCKET s, const std::string& webmapIni) {
+// cfgprobe with an explicit alpha = 0 in plugins\cfgprobe.ini is read as 0, saved as 1 by config.set, and the defaults
+// button puts alpha and beta back on.
+int run_probe_drone_zero(SOCKET s, const std::string& probeIni) {
     int before = failures;
     std::string r = call(s, "{\"cmd\":\"config.get\"}");
-    check(ok(r) && get_config_value(r, "webmap.addonDrone", 0) && get_config_value(r, "webmap.addonMissile", 1),
-          "an explicit addonDrone = 0 in webmap.ini is read as 0");
-    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"webmap.addonDrone\",\"value\":1}");
-    check(ok(r) && read_bytes(webmapIni).find("addonDrone") != std::string::npos &&
-          get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "webmap.addonDrone", 1),
-          "config.set addonDrone = 1 is applied and saved");
-    r = call(s, "{\"cmd\":\"config.set\",\"plugin\":\"webmap\",\"defaults\":true}");
+    check(ok(r) && get_config_value(r, "cfgprobe.alpha", 0) && get_config_value(r, "cfgprobe.beta", 1),
+          "an explicit alpha = 0 in cfgprobe.ini is read as 0");
+    r = call(s, "{\"cmd\":\"config.set\",\"key\":\"cfgprobe.alpha\",\"value\":1}");
+    check(ok(r) && read_bytes(probeIni).find("alpha = 1") != std::string::npos &&
+          get_config_value(call(s, "{\"cmd\":\"config.get\"}"), "cfgprobe.alpha", 1),
+          "config.set alpha = 1 is applied and saved");
+    r = call(s, "{\"cmd\":\"config.set\",\"plugin\":\"cfgprobe\",\"defaults\":true}");
     r = call(s, "{\"cmd\":\"config.get\"}");
-    check(ok(r) && get_config_value(r, "webmap.addonDrone", 1) && get_config_value(r, "webmap.addonMissile", 1),
-          "the defaults button turns 無人機 and ミサイル back on");
+    check(ok(r) && get_config_value(r, "cfgprobe.alpha", 1) && get_config_value(r, "cfgprobe.beta", 1),
+          "the defaults button turns alpha and beta back on");
     return failures - before;
 }
 
@@ -459,6 +474,16 @@ int run_plugin_reload_tests(SOCKET s, const std::string& root, const std::string
     return failures - before;
 }
 
+}
+
+// Stats (stats.get) gives the same reason for a plug-in as its status item does.
+bool stats_reason(SOCKET s, const char* id, const char* reason) {
+    std::string st = call(s, "{\"cmd\":\"stats.get\"}");
+    std::vector<Plugin> sp = plugins(json::find_value(st.c_str(), "plugins"));
+    const Plugin* q = by_id(sp, id);
+    return q && q->reason == reason;
+}
+
 int main(int argc, char** argv) {
     if (argc != 5) {
         std::puts("usage: test_plugin_dllload <swhook.dll> <port> <case> <swhook.ini>"); return 2;
@@ -466,18 +491,13 @@ int main(int argc, char** argv) {
     std::string hookPath = argv[1], mode = argv[3], iniPath = argv[4], root = parent_path(iniPath);
     int port = std::atoi(argv[2]); WSADATA wd{};
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) { std::puts("WSAStartup failed"); return 2; }
-    if (mode == "fake_both") {
-        const std::string pluginDir = root + "\\plugins";
-        const std::string fakeIni = pluginDir + "\\fakemissile.ini";
-        if (!CreateDirectoryA(pluginDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
-            check(false, "create isolated FakeMissile plugin configuration directory");
-        check(write_bytes(fakeIni, "# FakeMissile INI compatibility fixture\r\n"
-                          "parkDepthM = 437.5\r\nstandbyDepthM = 777\r\ntrailM = 12.5\r\nstaleTicks = 200\r\n"),
-              "write FakeMissile compatibility INI before loading the host");
-    }
-    const std::string webmapIni = root + "\\plugins\\webmap.ini";
-    if (mode == "webmap_drone_zero")
-        check(write_bytes(webmapIni, "addonDrone = 0\r\n"), "write WebMap INI with an explicit addonDrone = 0 before loading the host");
+    const std::string consumerIni = root + "\\plugins\\tblcons.ini";
+    if (mode == "tbl_both")
+        check(write_bytes(consumerIni, "# consumer INI fixture\r\ndepth = 437.5\r\nretired = 777\r\ntrail = 12.5\r\nstale = 200\r\n"),
+              "write the consumer's INI before loading the host");
+    const std::string probeIni = root + "\\plugins\\cfgprobe.ini";
+    if (mode == "probe_drone_zero")
+        check(write_bytes(probeIni, "alpha = 0\r\n"), "write the probe's INI with an explicit alpha = 0 before loading the host");
     HMODULE hook = nullptr; SOCKET s = INVALID_SOCKET;
     if (!start_host(hookPath.c_str(), port, hook, s)) { WSACleanup(); return 2; }
     check(ok(call(s, "{\"cmd\":\"ping\"}")), "IPC ping responds");
@@ -498,10 +518,10 @@ int main(int argc, char** argv) {
         check(p.empty(), "disabled loader or empty folder yields plugins:[]");
         if (mode == "disabled") check(GetFileAttributesA(tracePath.c_str()) == INVALID_FILE_ATTRIBUTES,
                                        "pluginsEnabled=0 does not inspect candidate DLLs");
-        std::string addon = call(s, "{\"cmd\":\"addon.poses\",\"tc\":1,\"data\":[]}"); std::string err;
+        std::string addon = call(s, "{\"cmd\":\"cfgprobe.frames\",\"tc\":1,\"data\":[]}"); std::string err;
         json::get_str(addon.c_str(), "error", err);
-        check(!ok(addon) && err.find("unknown cmd: addon.poses") != std::string::npos,
-              "unregistered addon command is rejected");
+        check(!ok(addon) && err.find("unknown cmd: cfgprobe.frames") != std::string::npos,
+              "unregistered plug-in command is rejected");
         check(ok(call(s, "{\"cmd\":\"relay.set\",\"enabled\":true}")) &&
               ok(call(s, "{\"cmd\":\"relay.set\",\"enabled\":false}")), "built-in relay IPC remains available");
     } else if (mode == "order") {
@@ -552,34 +572,46 @@ int main(int argc, char** argv) {
         bool lh = low && dependency_state(*low, "provider", lr, le);
         check(low && low->state == "active" && lh && !lr && le == "dependency_version",
               "an optional provider below the minimum version stays unresolved even if it initialized first");
-    } else if (mode == "webmap_drone_zero") {
-        run_webmap_drone_zero(s, webmapIni);
-    } else if (mode == "legacy") {
-        run_webmap_tests(s);
-    } else if (mode == "fake_missing") {
-        const Plugin* fake = by_id(p, "fakemissile"); bool resolved = true; std::string reason;
-        bool dependency = fake && dependency_state(*fake, "webmap", resolved, reason);
-        check(fake && fake->reason == "missing_dependency" && dependency && !resolved && reason == "missing_dependency",
-              "FakeMissile stays disabled when WebMap is absent");
-    } else if (mode == "fake_legacy") {
-        const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile"); bool resolved = false; std::string reason;
-        bool dependency = fake && dependency_state(*fake, "webmap", resolved, reason);
-        check(webmap && webmap->state == "active" && fake && fake->reason == "missing_dependency" && dependency && resolved,
-              "product-compatible old WebMap without fake_orders fails FakeMissile initialization");
-    } else if (mode == "fake_mismatch") {
-        const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile"); bool resolved = false; std::string reason;
-        bool dependency = fake && dependency_state(*fake, "webmap", resolved, reason);
-        check(webmap && webmap->state == "active" && fake && fake->reason == "abi_mismatch" && dependency && resolved,
-              "incompatible webmap.fake_orders version is rejected");
-    } else if (mode == "fake_initfail") {
-        const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile");
-        check(webmap && webmap->state == "active" && fake && fake->reason == "init_failed",
-              "FakeMissile initialization failure leaves WebMap active");
-    } else if (mode == "fake_both" || mode == "fake_unload") {
-        const Plugin* webmap = by_id(p, "webmap"), *fake = by_id(p, "fakemissile");
-        check(webmap && webmap->state == "active" && fake && fake->state == "active",
-              "WebMap and FakeMissile load together in dependency order");
-        if (mode == "fake_both") run_fakemissile_config_tests(s, root + "\\plugins\\fakemissile.ini");
+    } else if (mode == "probe_drone_zero") {
+        run_probe_drone_zero(s, probeIni);
+    } else if (mode == "probe_legacy") {
+        run_probe_tests(s);
+    } else if (mode == "tbl_missing") {
+        // the consumer's provider is absent: only the consumer fails
+        const Plugin* cons = by_id(p, "tblcons"); bool resolved = true; std::string reason;
+        bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
+        check(cons && cons->reason == "missing_dependency" && dependency && !resolved && reason == "missing_dependency",
+              "the consumer stays disabled when its required provider is absent");
+        check(by_id(p, "independent") && by_id(p, "independent")->state == "active", "an independent plug-in stays active");
+        check(stats_reason(s, "tblcons", "missing_dependency"), "stats.get gives the same reason as status");
+    } else if (mode == "tbl_legacy") {
+        // the provider is at the required version but has no table: the consumer's init gets NOT_FOUND
+        const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons"); bool resolved = false; std::string reason;
+        bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
+        check(prov && prov->state == "active" && cons && cons->reason == "missing_dependency" && dependency && resolved,
+              "a provider at the required version without the table fails the consumer's initialization");
+        check(by_id(p, "independent") && by_id(p, "independent")->state == "active", "an independent plug-in stays active");
+        check(stats_reason(s, "tblcons", "missing_dependency"), "stats.get gives the same reason as status");
+    } else if (mode == "tbl_mismatch") {
+        // the table is offered at 0.9 where the consumer needs 1.0: the host returns ABI
+        const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons"); bool resolved = false; std::string reason;
+        bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
+        check(prov && prov->state == "active" && cons && cons->reason == "abi_mismatch" && dependency && resolved,
+              "an incompatible table version is rejected for the consumer");
+        check(by_id(p, "independent") && by_id(p, "independent")->state == "active", "an independent plug-in stays active");
+        check(stats_reason(s, "tblcons", "abi_mismatch"), "stats.get gives the same reason as status");
+    } else if (mode == "tbl_initfail") {
+        const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons"); bool resolved = false; std::string reason;
+        bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
+        check(prov && prov->state == "active" && cons && cons->reason == "init_failed" && dependency && resolved,
+              "consumer initialization failure leaves its resolved provider active");
+        check(by_id(p, "independent") && by_id(p, "independent")->state == "active", "an independent plug-in stays active");
+        check(stats_reason(s, "tblcons", "init_failed"), "stats.get gives the same reason as status");
+    } else if (mode == "tbl_both" || mode == "tbl_unload") {
+        const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons");
+        check(prov && prov->state == "active" && cons && cons->state == "active",
+              "provider and consumer load together in dependency order");
+        if (mode == "tbl_both") run_consumer_config_tests(s, consumerIni);
     } else if (mode == "config") {
         check(by_id(p, "configtest") && by_id(p, "configtest")->state == "active" &&
               by_id(p, "sibling") && by_id(p, "sibling")->state == "active", "config test plugins are active");
@@ -609,15 +641,17 @@ int main(int argc, char** argv) {
         }
         check(sd >= 0 && sp > sd, "dependent shutdown precedes provider shutdown");
     }
-    if (mode == "fake_unload") {
+    if (mode == "tbl_both" || mode == "tbl_unload") {
         std::vector<std::string> lines = read_lines(tracePath);
-        int fakeShutdown = -1, webmapShutdown = -1;
+        int initProv = -1, initCons = -1, shutCons = -1, shutProv = -1;
         for (size_t i = 0; i < lines.size(); ++i) {
-            if (lines[i] == "shutdown:fakemissile") fakeShutdown = (int)i;
-            if (lines[i] == "shutdown:webmap") webmapShutdown = (int)i;
+            if (lines[i] == "init:tblprov") initProv = (int)i;
+            if (lines[i] == "init:tblcons") initCons = (int)i;
+            if (lines[i] == "shutdown:tblcons") shutCons = (int)i;
+            if (lines[i] == "shutdown:tblprov") shutProv = (int)i;
         }
-        check(fakeShutdown >= 0 && webmapShutdown > fakeShutdown,
-              "FakeMissile shutdown precedes its WebMap provider");
+        check(initProv >= 0 && initCons > initProv, "the provider initializes before the consumer although the consumer's file sorts first");
+        check(shutCons >= 0 && shutProv > shutCons, "consumer shutdown precedes provider shutdown");
     }
     if (mode == "reload" || mode == "config") {
         check(start_host(hookPath.c_str(), port, hook, s), "same process reloads host after unload");

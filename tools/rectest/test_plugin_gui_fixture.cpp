@@ -1,5 +1,6 @@
 #include "../../src/pluginapi/swplugin_gui.h"
 #include <cstdio>
+#include <cstring>
 #include <new>
 
 #ifndef TEST_GUI_VARIANT
@@ -36,6 +37,25 @@ void SWPLUGIN_CALL destroy(void* raw) {
 }
 }
 
+#if defined(TEST_GUI_SERVER)
+// The server-loadable variant: five switches the settings-screen test changes. The screen and the server register
+// the same table, in the same order, from this one definition.
+const char* const kServerKeys[5] = { "keyA", "keyB", "keyC", "keyD", "keyE" };
+const char* const kServerLabels[5] = { "切替A", "切替B", "切替C", "切替D", "切替E" };
+SwConfigDef* server_items() {
+    static SwConfigDef items[5]{};
+    for (int i = 0; i < 5; ++i) {
+        items[i].size = sizeof(SwConfigDef); items[i].type = SWPLUGIN_CFG_BOOL; items[i].flags = SWPLUGIN_CFG_SHOW;
+        items[i].key = SwText{ sizeof(SwText), (uint32_t)std::strlen(kServerKeys[i]), kServerKeys[i] };
+        items[i].label = SwText{ sizeof(SwText), (uint32_t)std::strlen(kServerLabels[i]), kServerLabels[i] };
+        items[i].help = SwText{ sizeof(SwText), 0, nullptr };
+        items[i].default_value = 0; items[i].min_value = 0; items[i].max_value = 1;
+    }
+    return items;
+}
+void SWPLUGIN_CALL server_shutdown(void*) { trace("server.shutdown"); }
+#endif
+
 // Side-effect free, as the offline scan requires (no trace: the GUI's load path never calls it anyway).
 SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo* out) {
     if (!out || out->size < sizeof(SwPluginInfo)) return SWPLUGIN_E_INVALID;
@@ -44,11 +64,34 @@ SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo* out) {
     out->id = SwText{ sizeof(SwText), (uint32_t)(sizeof(id) - 1), id };
     out->name = SwText{ sizeof(SwText), (uint32_t)(sizeof(name) - 1), name };
     out->dependencies = nullptr; out->dependency_count = 0;
+#if defined(TEST_GUI_SERVER)
+    out->required_major = SWPLUGIN_ABI_MAJOR; out->required_minor = SWPLUGIN_ABI_MINOR;
+#endif
     return SWPLUGIN_OK;
 }
-SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi*, SwPluginApi*) { trace("server.init"); return SWPLUGIN_E_INVALID; }
+SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_init(const SwHostApi* h, SwPluginApi* out) {
+#if defined(TEST_GUI_SERVER)
+    if (!h || !out || out->size < sizeof(SwPluginApi)) return SWPLUGIN_E_INVALID;
+    SwConfigDef* items = server_items();
+    for (int i = 0; i < 5; ++i) {
+        SwResult r = h->register_config(h->host_context, &items[i]);
+        if (r != SWPLUGIN_OK) return r;
+    }
+    SwPluginApi api{}; api.size = sizeof api; api.shutdown = server_shutdown;
+    *out = api; return SWPLUGIN_OK;
+#else
+    (void)h; (void)out; trace("server.init"); return SWPLUGIN_E_INVALID;
+#endif
+}
 SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_config_table(SwConfigTable* out) {
     if (!out || out->size < sizeof(SwConfigTable)) return SWPLUGIN_E_INVALID;
+#if defined(TEST_GUI_SERVER)
+    SwConfigTable server{}; server.size = sizeof server; server.count = 5; server.items = server_items();
+    static const char serverId[] = TEST_PLUGIN_ID;
+    server.id = SwText{ sizeof(SwText), (uint32_t)(sizeof(serverId) - 1), serverId };
+    server.version = SwVersion{ sizeof(SwVersion), 1, 2, 3 };
+    *out = server; return SWPLUGIN_OK;
+#endif
     static const char id[] = TEST_PLUGIN_ID;
     static const char key[] = "enabled", label[] = "有効", help[] = "";
     static const char key2[] = "level", label2[] = "段階";

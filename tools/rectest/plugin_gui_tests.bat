@@ -29,28 +29,6 @@ if errorlevel 1 exit /b 1
 "%OUT%\gui_abi_cpp.exe"
 if errorlevel 1 exit /b 1
 
-echo === WebMap GUI state logic and screen ===
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\webmap_gui_screen.obj" "%ROOT%\plugins\webmap\webmap_gui.cpp"
-if errorlevel 1 exit /b 1
-cl %CL_OPT% /Fo:"%OUT%\obj\test_webmap_gui.obj" /Fe:"%OUT%\test_webmap_gui.exe" "%ROOT%\tools\rectest\test_webmap_gui.cpp" "%OUT%\obj\webmap_gui_screen.obj" /link user32.lib gdi32.lib comctl32.lib
-if errorlevel 1 exit /b 1
-"%OUT%\test_webmap_gui.exe"
-if errorlevel 1 exit /b 1
-
-echo === FakeMissile GUI DLL ===
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\fakemissile.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp"
-if errorlevel 1 exit /b 1
-cl %CL_OPT% /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\fakemissile_gui.obj" "%ROOT%\plugins\fakemissile\fakemissile_gui.cpp"
-if errorlevel 1 exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\plugins\fakemissile.dll" /IMPLIB:"%OUT%\obj\fakemissile.lib" "%OUT%\obj\fakemissile.obj" "%OUT%\obj\fakemissile_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib
-if errorlevel 1 exit /b 1
-
-echo === FakeMissile GUI state and HWND layout ===
-cl %CL_OPT% /Fo:"%OUT%\obj\test_fakemissile_gui.obj" /Fe:"%OUT%\test_fakemissile_gui.exe" "%ROOT%\tools\rectest\test_fakemissile_gui.cpp" /link kernel32.lib user32.lib gdi32.lib comctl32.lib
-if errorlevel 1 exit /b 1
-"%OUT%\test_fakemissile_gui.exe" "%OUT%\plugins\fakemissile.dll"
-if errorlevel 1 exit /b 1
-
 echo === GUI message loop ===
 cl %CL_OPT% /Fo:"%OUT%\obj\test_gui_dispatch.obj" /Fe:"%OUT%\test_gui_dispatch.exe" "%ROOT%\tools\rectest\test_gui_dispatch.cpp" user32.lib
 if errorlevel 1 exit /b 1
@@ -78,7 +56,7 @@ cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DTEST_MISSING_GUI /c /Fo:"%OUT%\obj\no_gui.obj
 if errorlevel 1 exit /b 1
 link /NOLOGO /DLL /OUT:"%OUT%\plugins\no_gui.dll" /IMPLIB:"%OUT%\obj\no_gui.lib" "%OUT%\obj\no_gui.obj" kernel32.lib user32.lib
 if errorlevel 1 exit /b 1
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_VARIANT=4 /DTEST_PLUGIN_ID=\"Webmap\" /c /Fo:"%OUT%\obj\bad_id_upper.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_VARIANT=4 /DTEST_PLUGIN_ID=\"Upperid\" /c /Fo:"%OUT%\obj\bad_id_upper.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
 if errorlevel 1 exit /b 1
 link /NOLOGO /DLL /OUT:"%OUT%\plugins\bad_id_upper.dll" /IMPLIB:"%OUT%\obj\bad_id_upper.lib" "%OUT%\obj\bad_id_upper.obj" kernel32.lib user32.lib
 if errorlevel 1 exit /b 1

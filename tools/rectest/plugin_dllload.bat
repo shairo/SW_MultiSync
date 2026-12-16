@@ -2,6 +2,7 @@
 setlocal EnableExtensions
 rem Build isolated plug-in DLL loading and per-plug-in configuration tests.
 rem Run from the repository root: tools\rectest\plugin_dllload.bat [new-output-directory]
+rem Only the test plug-ins under tools\rectest are built here; no product plug-in is used.
 set ROOT=%CD%
 set OUT=%~1
 if "%OUT%"=="" set OUT=build\plugin_dllload
@@ -26,25 +27,19 @@ echo === isolated hook DLL ===
 cl %CL_OPT% /c /Fo:"%OUT%\obj\dllmain.obj" "%ROOT%\src\hook\dllmain.cpp" || exit /b 1
 link /NOLOGO /DLL /OUT:"%OUT%\swhook.dll" /IMPLIB:"%OUT%\obj\swhook.lib" "%OUT%\obj\dllmain.obj" kernel32.lib user32.lib ws2_32.lib ole32.lib || exit /b 1
 
-echo === WebMap DLL ===
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\webmap.obj" "%ROOT%\plugins\webmap\webmap.cpp" || exit /b 1
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\webmap_gui.obj" "%ROOT%\plugins\webmap\webmap_gui.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\webmap.dll" /IMPLIB:"%OUT%\obj\webmap.lib" "%OUT%\obj\webmap.obj" "%OUT%\obj\webmap_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib ole32.lib || exit /b 1
+echo === screen plug-in with a server side (test DLL) ===
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_SERVER=1 /DTEST_GUI_VARIANT=0 /DTEST_PLUGIN_ID=\"cfgscreen\" /c /Fo:"%OUT%\obj\cfgscreen.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\cfgscreen.dll" /IMPLIB:"%OUT%\obj\cfgscreen.lib" "%OUT%\obj\cfgscreen.obj" kernel32.lib user32.lib || exit /b 1
 
-echo === WebMap server and screen versions ===
+echo === plug-in versions: server and screen must agree ===
 cl %CL_OPT% /Fo:"%OUT%\obj\test_plugin_versions.obj" /Fe:"%OUT%\test_plugin_versions.exe" "%ROOT%\tools\rectest\test_plugin_versions.cpp" || exit /b 1
-"%OUT%\test_plugin_versions.exe" "%OUT%\obj\webmap.dll" || set /a FAIL+=1
-
-echo === FakeMissile DLLs ===
-cl %CL_OPT% /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\fakemissile_gui.obj" "%ROOT%\plugins\fakemissile\fakemissile_gui.cpp" || exit /b 1
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /c /Fo:"%OUT%\obj\fakemissile.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile.dll" /IMPLIB:"%OUT%\obj\fakemissile.lib" "%OUT%\obj\fakemissile.obj" "%OUT%\obj\fakemissile_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib || exit /b 1
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DFAKEMISSILE_TEST_INITFAIL /c /Fo:"%OUT%\obj\fakemissile_initfail.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile_initfail.dll" /IMPLIB:"%OUT%\obj\fakemissile_initfail.lib" "%OUT%\obj\fakemissile_initfail.obj" "%OUT%\obj\fakemissile_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib || exit /b 1
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DFAKEMISSILE_TEST_TRACE_SHUTDOWN /c /Fo:"%OUT%\obj\fakemissile_trace.obj" "%ROOT%\plugins\fakemissile\fakemissile.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\fakemissile_trace.dll" /IMPLIB:"%OUT%\obj\fakemissile_trace.lib" "%OUT%\obj\fakemissile_trace.obj" "%OUT%\obj\fakemissile_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib || exit /b 1
-cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DWEBMAP_TEST_TRACE_SHUTDOWN /c /Fo:"%OUT%\obj\webmap_trace.obj" "%ROOT%\plugins\webmap\webmap.cpp" || exit /b 1
-link /NOLOGO /DLL /OUT:"%OUT%\obj\webmap_trace.dll" /IMPLIB:"%OUT%\obj\webmap_trace.lib" "%OUT%\obj\webmap_trace.obj" "%OUT%\obj\webmap_gui.obj" kernel32.lib user32.lib gdi32.lib comctl32.lib ole32.lib || exit /b 1
+"%OUT%\test_plugin_versions.exe" "%OUT%\obj\cfgscreen.dll" > "%OUT%\tmp\versions.txt" 2>&1 || set /a FAIL+=1
+type "%OUT%\tmp\versions.txt"
+findstr /c:"RESULT: ok (1 with a screen)" "%OUT%\tmp\versions.txt" >nul || set /a FAIL+=1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_VARIANT=2 /c /Fo:"%OUT%\obj\mismatch_version.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp" || exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\obj\mismatch_version.dll" /IMPLIB:"%OUT%\obj\mismatch_version.lib" "%OUT%\obj\mismatch_version.obj" kernel32.lib user32.lib || exit /b 1
+"%OUT%\test_plugin_versions.exe" "%OUT%\obj\mismatch_version.dll" > "%OUT%\tmp\mismatch.txt" 2>&1 && set /a FAIL+=1
+type "%OUT%\tmp\mismatch.txt"
 
 echo === test plug-in DLLs ===
 call :fixture provider 1 || exit /b 1
@@ -68,12 +63,16 @@ call :fixture dependent_initfail 18 || exit /b 1
 call :fixture configtest 21 || exit /b 1
 call :fixture sibling 22 || exit /b 1
 call :fixture optional_low 25 || exit /b 1
-call :fixture webmap_legacy 23 || exit /b 1
-call :fixture webmap_mismatch 24 || exit /b 1
 call :fixture no_describe 3 /DTEST_MISSING_DESCRIBE || exit /b 1
 call :fixture no_init 3 /DTEST_MISSING_INIT || exit /b 1
 call :fixture cfgmismatch 26 || exit /b 1
 call :fixture notable 3 /DTEST_MISSING_TABLE || exit /b 1
+call :fixture cfgprobe 27 || exit /b 1
+call :fixture tblcons 28 || exit /b 1
+call :fixture tblcons_initfail 28 /DTEST_TBL_INITFAIL || exit /b 1
+call :fixture tblprov 29 || exit /b 1
+call :fixture tblprov_legacy 30 || exit /b 1
+call :fixture tblprov_mismatch 31 || exit /b 1
 
 echo === real DLL test harness ===
 cl %CL_OPT% /c /Fo:"%OUT%\obj\test_plugin_dllload.obj" "%ROOT%\tools\rectest\test_plugin_dllload.cpp" || exit /b 1
@@ -81,13 +80,6 @@ link /NOLOGO /OUT:"%OUT%\test_plugin_dllload.exe" "%OUT%\obj\test_plugin_dllload
 
 echo === settings screen against the real DLL ===
 cl %CL_OPT% /Fo:"%OUT%\obj\test_plugin_gui_real.obj" /Fe:"%OUT%\test_plugin_gui_real.exe" "%ROOT%\tools\rectest\test_plugin_gui_real.cpp" /link user32.lib gdi32.lib comctl32.lib ole32.lib advapi32.lib ws2_32.lib kernel32.lib || exit /b 1
-
-echo === FakeMissile server behavior ===
-cl %CL_OPT% /c /Fo:"%OUT%\obj\test_fakemissile.obj" "%ROOT%\tools\rectest\test_fakemissile.cpp" || exit /b 1
-link /NOLOGO /OUT:"%OUT%\test_fakemissile.exe" "%OUT%\obj\test_fakemissile.obj" ws2_32.lib || exit /b 1
-type nul > "%OUT%\fakemissile-test.ini"
-"%OUT%\test_fakemissile.exe" "%OUT%\obj\webmap.dll" "%OUT%\obj\fakemissile.dll" "%OUT%\fakemissile-test.ini"
-if errorlevel 1 exit /b 1
 
 call :case_order || set /a FAIL+=1
 call :case_missing || set /a FAIL+=1
@@ -102,15 +94,15 @@ call :case_optional || set /a FAIL+=1
 call :case_disabled || set /a FAIL+=1
 call :case_empty || set /a FAIL+=1
 call :case_reload || set /a FAIL+=1
-call :case_legacy || set /a FAIL+=1
-call :case_webmap_drone_zero || set /a FAIL+=1
+call :case_probe_legacy || set /a FAIL+=1
+call :case_probe_drone_zero || set /a FAIL+=1
 call :case_config || set /a FAIL+=1
-call :case_fake_missing || set /a FAIL+=1
-call :case_fake_legacy || set /a FAIL+=1
-call :case_fake_mismatch || set /a FAIL+=1
-call :case_fake_initfail || set /a FAIL+=1
-call :case_fake_both || set /a FAIL+=1
-call :case_fake_unload || set /a FAIL+=1
+call :case_tbl_missing || set /a FAIL+=1
+call :case_tbl_legacy || set /a FAIL+=1
+call :case_tbl_mismatch || set /a FAIL+=1
+call :case_tbl_initfail || set /a FAIL+=1
+call :case_tbl_both || set /a FAIL+=1
+call :case_tbl_unload || set /a FAIL+=1
 call :case_config_table || set /a FAIL+=1
 call :case_gui_real || set /a FAIL+=1
 set RESULT_COUNT=0
@@ -252,19 +244,22 @@ copy /y "%OUT%\obj\provider.dll" "%D%\plugins\99_provider.dll" >nul
 call :run reload 28413
 exit /b %ERRORLEVEL%
 
-:case_legacy
-call :begin legacy 28414 1
-copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
->>"%D%\swhook.ini" echo addonTank=1
->>"%D%\swhook.ini" echo [mod.webmap]
->>"%D%\swhook.ini" echo addonTank=1
-call :run legacy 28414
+:case_probe_legacy
+rem legacy keys: a root value and a section value from before the rename are ignored by the host
+call :begin probe_legacy 28414 1
+copy /y "%OUT%\obj\cfgprobe.dll" "%D%\plugins\cfgprobe.dll" >nul
+>>"%D%\swhook.ini" echo gamma=1
+>>"%D%\swhook.ini" echo poses=1
+>>"%D%\swhook.ini" echo [mod.cfgprobe]
+>>"%D%\swhook.ini" echo gamma=1
+call :run probe_legacy 28414
 exit /b %ERRORLEVEL%
 
-:case_webmap_drone_zero
-call :begin webmap_drone_zero 28422 1
-copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
-call :run webmap_drone_zero 28422
+:case_probe_drone_zero
+rem the probe's INI with an explicit alpha = 0 is written by the harness before the host loads
+call :begin probe_drone_zero 28422 1
+copy /y "%OUT%\obj\cfgprobe.dll" "%D%\plugins\cfgprobe.dll" >nul
+call :run probe_drone_zero 28422
 exit /b %ERRORLEVEL%
 
 :case_config
@@ -274,45 +269,50 @@ copy /y "%OUT%\obj\sibling.dll" "%D%\plugins\sibling.dll" >nul
 call :run config 28415
 exit /b %ERRORLEVEL%
 
-:case_fake_missing
-call :begin fake_missing 28416 1
-copy /y "%OUT%\obj\fakemissile.dll" "%D%\plugins\fakemissile.dll" >nul
-call :run fake_missing 28416
+:case_tbl_missing
+call :begin tbl_missing 28416 1
+copy /y "%OUT%\obj\tblcons.dll" "%D%\plugins\tblcons.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\independent.dll" >nul
+call :run tbl_missing 28416
 exit /b %ERRORLEVEL%
 
-:case_fake_legacy
-call :begin fake_legacy 28417 1
-copy /y "%OUT%\obj\webmap_legacy.dll" "%D%\plugins\webmap.dll" >nul
-copy /y "%OUT%\obj\fakemissile.dll" "%D%\plugins\fakemissile.dll" >nul
-call :run fake_legacy 28417
+:case_tbl_legacy
+call :begin tbl_legacy 28417 1
+copy /y "%OUT%\obj\tblprov_legacy.dll" "%D%\plugins\tblprov.dll" >nul
+copy /y "%OUT%\obj\tblcons.dll" "%D%\plugins\tblcons.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\independent.dll" >nul
+call :run tbl_legacy 28417
 exit /b %ERRORLEVEL%
 
-:case_fake_mismatch
-call :begin fake_mismatch 28418 1
-copy /y "%OUT%\obj\webmap_mismatch.dll" "%D%\plugins\webmap.dll" >nul
-copy /y "%OUT%\obj\fakemissile.dll" "%D%\plugins\fakemissile.dll" >nul
-call :run fake_mismatch 28418
+:case_tbl_mismatch
+call :begin tbl_mismatch 28418 1
+copy /y "%OUT%\obj\tblprov_mismatch.dll" "%D%\plugins\tblprov.dll" >nul
+copy /y "%OUT%\obj\tblcons.dll" "%D%\plugins\tblcons.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\independent.dll" >nul
+call :run tbl_mismatch 28418
 exit /b %ERRORLEVEL%
 
-:case_fake_initfail
-call :begin fake_initfail 28419 1
-copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
-copy /y "%OUT%\obj\fakemissile_initfail.dll" "%D%\plugins\fakemissile.dll" >nul
-call :run fake_initfail 28419
+:case_tbl_initfail
+call :begin tbl_initfail 28419 1
+copy /y "%OUT%\obj\tblprov.dll" "%D%\plugins\tblprov.dll" >nul
+copy /y "%OUT%\obj\tblcons_initfail.dll" "%D%\plugins\tblcons.dll" >nul
+copy /y "%OUT%\obj\independent.dll" "%D%\plugins\independent.dll" >nul
+call :run tbl_initfail 28419
 exit /b %ERRORLEVEL%
 
-:case_fake_both
-call :begin fake_both 28420 1
-copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
-copy /y "%OUT%\obj\fakemissile.dll" "%D%\plugins\fakemissile.dll" >nul
-call :run fake_both 28420
+:case_tbl_both
+rem the consumer's file sorts first, so the provider has to be initialized before it by dependency order
+call :begin tbl_both 28420 1
+copy /y "%OUT%\obj\tblcons.dll" "%D%\plugins\00_tblcons.dll" >nul
+copy /y "%OUT%\obj\tblprov.dll" "%D%\plugins\99_tblprov.dll" >nul
+call :run tbl_both 28420
 exit /b %ERRORLEVEL%
 
-:case_fake_unload
-call :begin fake_unload 28421 1
-copy /y "%OUT%\obj\webmap_trace.dll" "%D%\plugins\webmap.dll" >nul
-copy /y "%OUT%\obj\fakemissile_trace.dll" "%D%\plugins\fakemissile.dll" >nul
-call :run fake_unload 28421
+:case_tbl_unload
+call :begin tbl_unload 28421 1
+copy /y "%OUT%\obj\tblcons.dll" "%D%\plugins\00_tblcons.dll" >nul
+copy /y "%OUT%\obj\tblprov.dll" "%D%\plugins\99_tblprov.dll" >nul
+call :run tbl_unload 28421
 exit /b %ERRORLEVEL%
 
 :case_config_table
@@ -326,8 +326,8 @@ exit /b %ERRORLEVEL%
 :case_gui_real
 call :begin gui_real 28424 1
 mkdir "%D%\gui\plugins"
-copy /y "%OUT%\obj\webmap.dll" "%D%\plugins\webmap.dll" >nul
-copy /y "%OUT%\obj\webmap.dll" "%D%\gui\plugins\webmap.dll" >nul
+copy /y "%OUT%\obj\cfgscreen.dll" "%D%\plugins\cfgscreen.dll" >nul
+copy /y "%OUT%\obj\cfgscreen.dll" "%D%\gui\plugins\cfgscreen.dll" >nul
 echo --- gui_real
 pushd "%D%"
 "%OUT%\test_plugin_gui_real.exe" "%D%\swhook.dll" 28424 "%D%\gui" > "%OUT%\results\gui_real.txt" 2>&1
