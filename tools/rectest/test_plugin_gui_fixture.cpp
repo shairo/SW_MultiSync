@@ -6,6 +6,16 @@
 #ifndef TEST_GUI_VARIANT
 #define TEST_GUI_VARIANT 0
 #endif
+// The product version of the whole DLL (describe, config table and screen): 1.TEST_FIX_MINOR.TEST_FIX_PATCH.
+#ifndef TEST_FIX_MINOR
+#define TEST_FIX_MINOR 2u
+#endif
+#ifndef TEST_FIX_PATCH
+#define TEST_FIX_PATCH 3u
+#endif
+#ifndef TEST_FIX_LEVEL_DEFAULT   // a patch release that (against the rule) changed a default
+#define TEST_FIX_LEVEL_DEFAULT 5
+#endif
 #ifndef TEST_PLUGIN_ID
 #define TEST_PLUGIN_ID "fixture"
 #endif
@@ -60,7 +70,7 @@ void SWPLUGIN_CALL server_shutdown(void*) { trace("server.shutdown"); }
 SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_describe(SwPluginInfo* out) {
     if (!out || out->size < sizeof(SwPluginInfo)) return SWPLUGIN_E_INVALID;
     static const char id[] = TEST_PLUGIN_ID, name[] = "Fixture";
-    out->version = SwVersion{ sizeof(SwVersion), 1, 2, 3 };
+    out->version = SwVersion{ sizeof(SwVersion), 1, TEST_FIX_MINOR, TEST_FIX_PATCH };
     out->id = SwText{ sizeof(SwText), (uint32_t)(sizeof(id) - 1), id };
     out->name = SwText{ sizeof(SwText), (uint32_t)(sizeof(name) - 1), name };
     out->dependencies = nullptr; out->dependency_count = 0;
@@ -89,7 +99,7 @@ SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_config_table(SwConfigTable* out)
     SwConfigTable server{}; server.size = sizeof server; server.count = 5; server.items = server_items();
     static const char serverId[] = TEST_PLUGIN_ID;
     server.id = SwText{ sizeof(SwText), (uint32_t)(sizeof(serverId) - 1), serverId };
-    server.version = SwVersion{ sizeof(SwVersion), 1, 2, 3 };
+    server.version = SwVersion{ sizeof(SwVersion), 1, TEST_FIX_MINOR, TEST_FIX_PATCH };
     *out = server; return SWPLUGIN_OK;
 #endif
     static const char id[] = TEST_PLUGIN_ID;
@@ -105,10 +115,10 @@ SWPLUGIN_EXPORT SwResult SWPLUGIN_CALL swplugin_config_table(SwConfigTable* out)
     items[1].key = SwText{ sizeof(SwText), (uint32_t)(sizeof(key2) - 1), key2 };
     items[1].label = SwText{ sizeof(SwText), (uint32_t)(sizeof(label2) - 1), label2 };
     items[1].help = SwText{ sizeof(SwText), 0, nullptr };
-    items[1].default_value = 5; items[1].min_value = 0; items[1].max_value = 100;
+    items[1].default_value = TEST_FIX_LEVEL_DEFAULT; items[1].min_value = 0; items[1].max_value = 100;
     SwConfigTable table{}; table.size = sizeof table; table.count = 2; table.items = items;
     table.id = SwText{ sizeof(SwText), (uint32_t)(sizeof(id) - 1), id };
-    table.version = SwVersion{ sizeof(SwVersion), 1, 2, 3 };
+    table.version = SwVersion{ sizeof(SwVersion), 1, TEST_FIX_MINOR, TEST_FIX_PATCH };
     *out = table; return SWPLUGIN_OK;
 }
 
@@ -124,7 +134,7 @@ SWPLUGIN_GUI_EXPORT SwResult SWPLUGIN_CALL swplugin_gui_init(SwPluginGuiApi* out
     static const char id[] = TEST_PLUGIN_ID;
 #endif
     api.plugin_id = SwText{ sizeof(SwText), (uint32_t)(sizeof(id) - 1), id };
-    api.plugin_version = SwVersion{ sizeof(SwVersion), 1, 2, TEST_GUI_VARIANT == 2 ? 4u : 3u };
+    api.plugin_version = SwVersion{ sizeof(SwVersion), 1, TEST_FIX_MINOR, TEST_GUI_VARIANT == 2 ? 4u : TEST_FIX_PATCH };
     api.create = create; api.layout = layout; api.update = update;
     api.set_visible = visible; api.set_connected = connected; api.destroy = destroy;
     *output = api; return SWPLUGIN_OK;

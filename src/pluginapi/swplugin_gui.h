@@ -107,7 +107,7 @@ typedef struct SwPluginGuiApi {
     uint32_t required_minor;
     uint32_t reserved;
     SwText plugin_id;           /* サーバーの宣言と同じ ID。静的領域 */
-    SwVersion plugin_version;   /* サーバーの宣言と同じ製品版 */
+    SwVersion plugin_version;   /* 製品版。major.minor はサーバーの宣言と一致（patch は違ってよい） */
 
     /*
      * 全コールバック必須。create は非表示の子を作る。失敗時の部分状態は

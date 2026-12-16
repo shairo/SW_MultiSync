@@ -12,7 +12,7 @@
 - `swplugin_init` — ホスト関数表を受け取り、コールバック関数表を返します。
 - `swplugin_config_table` — 副作用を起こさず、ID、製品版、設定の項目（`SwConfigDef`）の並びを返します。`swplugin_init` が `register_config` で登録する項目と、同じ並び・同じ内容でなければ、ホストは読み込みを失敗にします。サーバーが起動していない間も、GUI はこの表で設定の項目を見せ、保存します。
 
-専用画面を持つ DLL は、GUI ABI の `swplugin_gui_init` も公開します。GUI は `plugins\<file>` に置かれたローカル DLL を保護した一時領域へ複製して読み込み、サーバーの `status.plugins[]` にあるファイル名と照合します。GUI は DLL の宣言 ID と製品版がサーバー側と完全一致し、GUI ABI major が一致し、要求 minor がホスト minor 以下で、関数表のサイズと必須コールバックが有効な場合にだけ専用画面を開きます。条件を満たさない場合は汎用の設定・診断表を表示します。GUI は `swplugin_init` を呼ばず、サーバーも `swplugin_gui_init` を呼びません。サーバーが起動していない間、GUI は手元の DLL の複製から `swplugin_describe` と `swplugin_config_table` だけを呼んで（副作用のない関数です）、プラグインの一覧と設定の項目を得ます。`swplugin_init` と、サーバーとの接続は行いません。
+専用画面を持つ DLL は、GUI ABI の `swplugin_gui_init` も公開します。GUI は `plugins\<file>` に置かれたローカル DLL を保護した一時領域へ複製して読み込み、サーバーの `status.plugins[]` にあるファイル名と照合します。GUI は DLL の宣言 ID がサーバー側と完全一致し、製品版の major.minor がサーバー側と一致し（patch は違ってよい）、同じ DLL の設定の表の版が画面の宣言と完全一致し、GUI ABI major が一致し、要求 minor がホスト minor 以下で、関数表のサイズと必須コールバックが有効な場合にだけ専用画面を開きます。条件を満たさない場合は汎用の設定・診断表を表示します。GUI は `swplugin_init` を呼ばず、サーバーも `swplugin_gui_init` を呼びません。サーバーが起動していない間、GUI は手元の DLL の複製から `swplugin_describe` と `swplugin_config_table` だけを呼んで（副作用のない関数です）、プラグインの一覧と設定の項目を得ます。`swplugin_init` と、サーバーとの接続は行いません。
 
 `SWPLUGIN_BUILD_DLL` を定義し、`SWPLUGIN_EXPORT` を使います。MSVC x64、C リンケージ、`__cdecl`、固定幅整数、POD 構造体を使い、C++ オブジェクト、例外、メモリ所有権を ABI の境界に出さないでください。テキストは NUL を含まない UTF-8 です。詳しい構造体・呼出規約・関数の有効段階は公開ヘッダーを参照してください。
 
@@ -54,7 +54,7 @@ GUI は、サーバーが起動していないときも、この同じ書き込�
 
 既定に戻すなど元に戻しにくい操作の前には、画面はホストの確認 `host.confirm`（`SwPluginGuiHost` の末尾に追加。はい・いいえ）で利用者に尋ねます。確認はホストが出し（MessageBox、オーナーはホストの窓、既定は「いいえ」）、はいのときだけ送ります。いいえのときは何も送らず、画面も変えません。確認を出している間、ホストは 1 秒ごとの更新と再取得を止め、閉じたあとに再取得を一度予約します。確認はボタン処理の中、利用者の入力の処理中、画面が見えているときだけ受け付けます。`size` が `confirm` の位置より小さい古いホスト（または `confirm` が null）では確認を出さず、従来どおり送ります。公開前のため GUI ABI の minor は上げていません。
 
-ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を上げます。既存項目の配置・意味・所有権・呼出段階や順序・ホスト呼出動作を変える場合は GUI ABI major を上げます。サーバー ABI の版を GUI ABI の版として再利用しません。プラグインの製品版もサーバーと GUI の DLL 間で完全一致させます。
+ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を上げます。既存項目の配置・意味・所有権・呼出段階や順序・ホスト呼出動作を変える場合は GUI ABI major を上げます。サーバー ABI の版を GUI ABI の版として再利用しません。サーバーと GUI の DLL の製品版は major.minor を一致させます（patch は違ってよい）。そのため patch の版では、画面が読む診断値（`status.plugins[].data`）、設定のキー・型・既定値・範囲・意味、コマンドの形を変えません。これらを変えるときは minor 以上を上げます。サーバーに接続中、GUI は画面 DLL の設定の表をサーバーの設定項目（`config.get` の `fields` のキー・型・既定値・範囲）と照合し、違う場合は画面からの保存と既定への復帰を `config_table_mismatch` で断ります。
 
 WebMap と FakeMissile は画面入口を含むため `swplugin_describe`、`swplugin_init`、`swplugin_gui_init` の三つを公開します。サーバー DLL は GUI ABI の入口を呼ばず、GUI はサーバー ABI の二つの入口を呼びません。設定変更は一回の `config.set` で反映・保存され、画面に保存ボタンはありません。WebMap の「既定に戻す」は全種類を一度に戻します。状態の札は診断値から計算し、取得できない値をゼロとして表示しません。WebMap の画面文言は `docs/progress/webmap-gui-mock.html`、FakeMissile の専用画面文言は `docs/progress/fakemissile-gui-design.md` に合わせます。
 

@@ -83,7 +83,10 @@ std::string item(const char* file, const char* version = "1.2.3") {
     return std::string("{\"file\":\"") + file + "\",\"id\":\"fixture\",\"name\":\"Fixture\",\"version\":\"" +
         version + "\",\"state\":\"active\",\"commands\":[\"fixture.ping\"]}";
 }
-const std::string configJson = "{\"config\":{\"fixture.enabled\":1},\"fields\":[{\"plugin\":\"fixture\",\"name\":\"fixture.enabled\",\"gui\":true}]}";
+// As the server writes it (pluginhost.h write_config_fields): the fixture server table, version 1.2.3.
+const std::string configJson = "{\"config\":{\"fixture.enabled\":1,\"fixture.level\":5},\"fields\":["
+    "{\"plugin\":\"fixture\",\"name\":\"fixture.enabled\",\"type\":\"bool\",\"default\":1,\"min\":0,\"max\":1,\"gui\":true},"
+    "{\"plugin\":\"fixture\",\"name\":\"fixture.level\",\"type\":\"int\",\"default\":5,\"min\":0,\"max\":100,\"gui\":true}]}";
 SwPluginGuiSnapshot snapshot(const std::string& status) {
     SwPluginGuiSnapshot value{}; value.size = sizeof value;
     value.plugin_status_json = SwText{ sizeof(SwText), (uint32_t)status.size(), status.data() };
@@ -104,7 +107,9 @@ bool setup_view(plugin_gui::PluginView& view, const std::wstring& folder, const 
 void test_fallbacks(const std::wstring& folder) {
     const struct { const char* file; plugin_gui::LoadState state; const char* name; } cases[] = {
         {"mismatch_id.dll", plugin_gui::LoadState::failed, "id mismatch falls back"},
-        {"mismatch_version.dll", plugin_gui::LoadState::failed, "product version mismatch falls back"},
+        {"mismatch_version.dll", plugin_gui::LoadState::failed, "a DLL whose screen and settings table differ falls back"},
+        {"mismatch_minor.dll", plugin_gui::LoadState::failed, "a different product minor version falls back"},
+        {"newer_patch.dll", plugin_gui::LoadState::ready, "a newer patch of the same major.minor opens the screen"},
         {"bad_abi.dll", plugin_gui::LoadState::failed, "GUI ABI mismatch falls back"},
         {"no_gui.dll", plugin_gui::LoadState::no_view, "missing GUI entry falls back"}
     };
@@ -197,6 +202,46 @@ void test_config_request(const std::wstring& folder, HWND parent) {
     check(server.request.find("config.set") == std::string::npos, "config.set is not forwarded to the server");
     check(read_text_file(fixture_ini(folder)).find("enabled = 0") != std::string::npos, "the plug-in's INI holds the new value");
     view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+}
+
+// A screen DLL of a newer patch (1.2.4 against the server's 1.2.3) opens the screen. With the same settings table it
+// saves; when the patch changed a default (against the rule), the save is refused and the INI is not written.
+void test_patch_screen_saves(const std::wstring& folder, HWND parent) {
+    {
+        FakeIpc server(ReplyMode::echo); check(server.start(), "patch-save IPC server starts");
+        if (!server.port) return;
+        ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "patch-save request connects");
+        if (!connected) { server.cancel(); return; }
+        bool busy = false, userInput = true;
+        plugin_gui::PluginView view;
+        remove_fixture_ini(folder);
+        check(setup_view(view, folder, "newer_patch.dll", &client, parent, &busy, &userInput), "newer patch view created");
+        SwResult result = SWPLUGIN_E_INTERNAL;
+        std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+        check(result == SWPLUGIN_OK && reply.find("\"ok\":true") != std::string::npos, "a newer patch with the same settings table saves");
+        check(read_text_file(fixture_ini(folder)).find("enabled = 0") != std::string::npos, "the newer patch's save reaches the INI");
+        view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+    }
+    {
+        FakeIpc server(ReplyMode::echo); check(server.start(), "changed-table IPC server starts");
+        if (!server.port) return;
+        ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "changed-table request connects");
+        if (!connected) { server.cancel(); return; }
+        bool busy = false, userInput = true;
+        plugin_gui::PluginView view;
+        remove_fixture_ini(folder);
+        check(setup_view(view, folder, "patch_changed_table.dll", &client, parent, &busy, &userInput), "changed-table patch view created");
+        SwResult result = SWPLUGIN_E_INTERNAL;
+        std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+        check(result == SWPLUGIN_OK && reply.find("\"error\":\"config_table_mismatch\"") != std::string::npos,
+            "a patch whose settings table differs from the server's is refused");
+        reply = send_config(view, "{\"cmd\":\"config.set\",\"plugin\":\"fixture\",\"defaults\":true}", result);
+        check(result == SWPLUGIN_OK && reply.find("\"error\":\"config_table_mismatch\"") != std::string::npos,
+            "its 既定に戻す is refused too");
+        check(GetFileAttributesW(fixture_ini(folder).c_str()) == INVALID_FILE_ATTRIBUTES, "the refused saves write no INI");
+        check(server.request.empty(), "the refused saves send nothing to the server");
+        view.shutdown(); client.close(); server.cancel(); remove_fixture_ini(folder);
+    }
 }
 
 // Two saves in a row before the next poll (the 確定 button sends each unsent setting): the second save must compare the
@@ -589,6 +634,7 @@ int main(int argc, char** argv) {
     test_request(ReplyMode::echo, folder, parent, "response check");
     test_confirm(folder, parent);
     test_config_request(folder, parent);
+    test_patch_screen_saves(folder, parent);
     test_config_reload_failure(folder, parent);
     test_config_two_saves(folder, parent);
     test_config_offline(folder, parent);

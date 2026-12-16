@@ -584,18 +584,20 @@ struct PluginView {
             error = "手元の画面 DLL とサーバー側のプラグイン ID が一致しません。"; FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::failed;
         }
         uint32_t serverMajor = 0, serverMinor = 0, serverPatch = 0;
+        // major.minor must match the server's: a patch release keeps the status data, settings and commands the
+        // screen reads, so a newer or older patch of the same major.minor still opens the screen.
         if (!parse_version(version, serverMajor, serverMinor, serverPatch) || api.plugin_version.major != serverMajor ||
-            api.plugin_version.minor != serverMinor || api.plugin_version.patch != serverPatch) {
-            error = "手元の画面 DLL とサーバー側の製品版が一致しません。"; FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::failed;
+            api.plugin_version.minor != serverMinor) {
+            error = "手元の画面 DLL とサーバー側の製品版 (major.minor) が一致しません。"; FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::failed;
         }
-        // The settings the screen edits come from the same DLL: the table must name this plug-in and version.
+        // The settings the screen edits come from the same DLL: the table must name this plug-in and the screen's own version.
         auto table = reinterpret_cast<ConfigTableFn>(GetProcAddress(module, "swplugin_config_table"));
         SwConfigTable raw{}; raw.size = sizeof raw; SwResult trc = SWPLUGIN_E_INTERNAL;
         if (table) { try { trc = table(&raw); } catch (...) { trc = SWPLUGIN_E_INTERNAL; } }
         std::string tableId, tableError;
         if (!table || trc != SWPLUGIN_OK || !pluginconfig::read_table(&raw, specs, tableError) ||
-            !read_text(raw.id, tableId, 32) || tableId != id || version_text_of(raw.version) != version) {
-            error = "手元の画面 DLL の設定の表が、サーバー側の宣言と一致しません。";
+            !read_text(raw.id, tableId, 32) || tableId != id || version_text_of(raw.version) != version_text_of(api.plugin_version)) {
+            error = "手元の画面 DLL の設定の表が、画面の宣言と一致しません。";
             specs.clear(); FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::failed;
         }
         iniPath = ini_path(root, id);
@@ -739,6 +741,36 @@ private:
     static bool raw_number(const std::string* raw, double& out) {
         return raw && json::get_num((std::string("{\"v\":") + *raw + "}").c_str(), "v", out) && std::isfinite(out);
     }
+    // With a server, the screen's settings table must be the server's own: a screen DLL of another patch release
+    // that changed a key, type, default or range would write an INI the server reads differently (the server
+    // reloads it without complaint). The numbers are compared as the server writes them (json::JsonW::num).
+    static std::string number_text(double v) { json::JsonW w; w.num(v); return w.out; }
+    static std::string table_mismatch_reply() {
+        return config_error("config_table_mismatch",
+            "手元の画面 DLL とサーバーの設定の定義が違うため保存できません。同じ版の DLL をサーバーに入れ直してください。");
+    }
+    bool fields_match_server() const {
+        if (instance.empty()) return true;   // without a server the table is this DLL's own
+        const char* fieldsRaw = json::find_value(configJson.c_str(), "fields");
+        if (!fieldsRaw) return false;
+        size_t count = 0; bool ok = true;
+        json::for_each_elem(fieldsRaw, [&](const char* rawField) {
+            size_t n = 0; if (!ok || !json::value_span(rawField, strlen(rawField), n)) { ok = false; return; }
+            const std::string field(rawField, n);
+            std::string owner, name, type; double def = 0, lo = 0, hi = 0;
+            if (!json::get_str(field.c_str(), "plugin", owner) || owner != id) return;
+            ++count;
+            if (!json::get_str(field.c_str(), "name", name) || !json::get_str(field.c_str(), "type", type) ||
+                !json::get_num(field.c_str(), "default", def) || !json::get_num(field.c_str(), "min", lo) ||
+                !json::get_num(field.c_str(), "max", hi)) { ok = false; return; }
+            const pluginconfig::Spec* spec = nullptr;
+            for (const pluginconfig::Spec& sp : specs) if (id + "." + sp.key == name) spec = &sp;
+            const char* want = !spec ? "" : spec->type == SWPLUGIN_CFG_BOOL ? "bool" : spec->type == SWPLUGIN_CFG_I32 ? "int" : "double";
+            if (!spec || type != want || number_text(spec->def) != number_text(def) ||
+                number_text(spec->min) != number_text(lo) || number_text(spec->max) != number_text(hi)) ok = false;
+        });
+        return ok && count == specs.size();
+    }
     ConfigTarget make_target() const {
         ConfigTarget t; t.plugin = id; t.instance = instance; t.fields = fields_of(specs);
         // Always this GUI's folder. With a server it is used only once the server confirmed that folder (config.root);
@@ -775,6 +807,7 @@ private:
         if (fields.size() == 3 && pluginRaw && defaultsRaw && !keyRaw && !valueRaw) {
             std::string owner; bool defaults = false;
             if (!raw_text(pluginRaw, owner) || owner != id || !raw_flag(defaultsRaw, defaults) || !defaults) return Local::rejected;
+            if (!fields_match_server()) { reply = table_mismatch_reply(); return Local::handled; }
             ConfigTarget target = make_target();
             reply = save_config(target, true, std::string(), 0); remember(target); return Local::handled;
         }
@@ -786,6 +819,7 @@ private:
             const std::string local = key.substr(prefix.size());
             bool known = false; for (const pluginconfig::Spec& s : specs) if (s.key == local) known = true;
             if (!known) return Local::rejected;
+            if (!fields_match_server()) { reply = table_mismatch_reply(); return Local::handled; }
             ConfigTarget target = make_target();
             reply = save_config(target, false, key, value); remember(target); return Local::handled;
         }

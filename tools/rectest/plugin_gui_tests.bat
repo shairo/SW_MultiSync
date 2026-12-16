@@ -48,6 +48,18 @@ cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_VARIANT=2 /
 if errorlevel 1 exit /b 1
 link /NOLOGO /DLL /OUT:"%OUT%\plugins\mismatch_version.dll" /IMPLIB:"%OUT%\obj\mismatch_version.lib" "%OUT%\obj\mismatch_version.obj" kernel32.lib user32.lib
 if errorlevel 1 exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_FIX_MINOR=3u /c /Fo:"%OUT%\obj\mismatch_minor.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
+if errorlevel 1 exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\plugins\mismatch_minor.dll" /IMPLIB:"%OUT%\obj\mismatch_minor.lib" "%OUT%\obj\mismatch_minor.obj" kernel32.lib user32.lib
+if errorlevel 1 exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_FIX_PATCH=4u /c /Fo:"%OUT%\obj\newer_patch.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
+if errorlevel 1 exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\plugins\newer_patch.dll" /IMPLIB:"%OUT%\obj\newer_patch.lib" "%OUT%\obj\newer_patch.obj" kernel32.lib user32.lib
+if errorlevel 1 exit /b 1
+cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_FIX_PATCH=4u /DTEST_FIX_LEVEL_DEFAULT=7 /c /Fo:"%OUT%\obj\patch_changed_table.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
+if errorlevel 1 exit /b 1
+link /NOLOGO /DLL /OUT:"%OUT%\plugins\patch_changed_table.dll" /IMPLIB:"%OUT%\obj\patch_changed_table.lib" "%OUT%\obj\patch_changed_table.obj" kernel32.lib user32.lib
+if errorlevel 1 exit /b 1
 cl %CL_OPT% /DSWPLUGIN_BUILD_DLL /DSWPLUGIN_GUI_BUILD_DLL /DTEST_GUI_VARIANT=3 /c /Fo:"%OUT%\obj\bad_abi.obj" "%ROOT%\tools\rectest\test_plugin_gui_fixture.cpp"
 if errorlevel 1 exit /b 1
 link /NOLOGO /DLL /OUT:"%OUT%\plugins\bad_abi.dll" /IMPLIB:"%OUT%\obj\bad_abi.lib" "%OUT%\obj\bad_abi.obj" kernel32.lib user32.lib
