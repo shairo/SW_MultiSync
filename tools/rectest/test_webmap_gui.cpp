@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -75,6 +76,23 @@ void test_states() {
     check(webmap_gui::badge_tooltip(m, 2, 2) == m.stages[2].tip, "全体拒否の札にモックの説明");
     m = webmap_gui::evaluate(status(data(0, 100)), config(false), 3);
     check(m.overall == "未使用" && m.overallTone == webmap_gui::tone_gray, "全種類 OFF は未使用");
+    // Sync improvement (relay) stopped: flags 1 = hooked without relay.
+    m = webmap_gui::evaluate(status(data(0, 100)), config(), 1);
+    check(m.overall == "待機中（同期改善が停止中）" && m.overallTone == webmap_gui::tone_gray,
+        "同期改善が停止中なら、受信と時刻が揃っていても連携中にしない");
+    check(m.stages[3].current == "停止" && m.stages[3].tip == "同期改善が停止しているため、配信していません。" &&
+        webmap_gui::badge_tooltip(m, 3, 0) == m.stages[3].tip, "同期改善の停止を配信の停止の理由として出す");
+    check(m.stages[0].current == "受信中" && m.stages[1].current == "完了", "同期改善が停止中でも受信と時刻の同期は動いて見える");
+    m = webmap_gui::evaluate(status(data(0, 100)), config(), 3);
+    check(m.overall == "連携中", "同期改善が動いていれば連携中のまま");
+    {   // Relay on, everything ready, but nothing sent (0 entries) though the last send was recent: 停止, not 配信中.
+        std::string d = data(0, 500); const std::string from = "\"sentEntries\":10", to = "\"sentEntries\":0";
+        d.replace(d.find(from), from.size(), to);
+        m = webmap_gui::evaluate(status(d), config(), 3);
+        check(m.stages[3].current == "停止" && m.stages[3].tone == webmap_gui::tone_gray, "0 件しか送っていなければ同期改善が動いていても停止");
+    }
+    m = webmap_gui::evaluate(status(data(0, 100)), config(false), 1);
+    check(m.overall == "未使用", "全種類 OFF は同期改善の停止より先に未使用");
 }
 void test_dispatch() {
     auto m = webmap_gui::evaluate(status(data(0, 1999)), config(), 3);
@@ -179,6 +197,23 @@ struct GuiMock {
         return SWPLUGIN_OK;
     }
     static SwResult SWPLUGIN_CALL refresh(void* ctx) { ++static_cast<GuiMock*>(ctx)->refreshes; return SWPLUGIN_OK; }
+    // host.confirm as the player answers it (see reset_confirm_tests).
+    enum class Answer { yes, no, cannotAnswer } answer = Answer::yes;
+    unsigned asks = 0;
+    std::string askedText;
+    bool disconnectWhileAsked = false;   // the connection drops while the question is open
+    SwPluginGuiApi* screenApi = nullptr;
+    void* screenContext = nullptr;
+    static SwResult SWPLUGIN_CALL confirm(void* ctx, const SwText* message, uint32_t* accepted) {
+        auto& m = *static_cast<GuiMock*>(ctx);
+        *accepted = 0;
+        ++m.asks;
+        m.askedText.assign(message->data, message->bytes);
+        if (m.disconnectWhileAsked && m.screenApi) m.screenApi->set_connected(m.screenContext, 0);
+        if (m.answer == Answer::cannotAnswer) return SWPLUGIN_GUI_E_BUSY;
+        *accepted = m.answer == Answer::yes ? 1u : 0u;
+        return SWPLUGIN_OK;
+    }
 };
 std::wstring text_of(HWND h) {
     std::wstring value((size_t)GetWindowTextLengthW(h) + 1, L'\0');
@@ -198,6 +233,7 @@ struct Gui {
     HFONT font = nullptr, heading = nullptr;
     int dpi = 96;
     GuiMock mock;
+    bool oldHost = false;   // the host reports the size it had before host.confirm was added
     bool load() {
         api.size = sizeof api;
         const bool ok = webmap_gui::init(&api) == SWPLUGIN_OK && api.create && api.layout && api.update && api.set_connected;
@@ -216,7 +252,8 @@ struct Gui {
         parent = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP | WS_VISIBLE,
             -20000, -20000, scale(840), scale(kLogicalHeight), nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!parent || !font || !heading) return false;
-        SwPluginGuiHost host{sizeof host, SWPLUGIN_GUI_ABI_MAJOR, SWPLUGIN_GUI_ABI_MINOR, 0, &mock, GuiMock::ipc, GuiMock::refresh};
+        SwPluginGuiHost host{sizeof host, SWPLUGIN_GUI_ABI_MAJOR, SWPLUGIN_GUI_ABI_MINOR, 0, &mock, GuiMock::ipc, GuiMock::refresh, nullptr, GuiMock::confirm};
+        if (oldHost) host.size = (uint32_t)offsetof(SwPluginGuiHost, confirm);
         SwPluginGuiCreate create{};
         create.size = sizeof create; create.parent = parent; create.module = GetModuleHandleW(nullptr); create.host = &host;
         create.layout = {sizeof(SwPluginGuiLayout), (uint32_t)dpi, scale(840), scale(kLogicalHeight), font, heading};
@@ -401,6 +438,55 @@ void toggle_tests(Gui& gui) {
     gui.mock.response = GuiMock::accept;
 }
 
+// 既定に戻す asks the player first (host.confirm): いいえ sends nothing; はい sends the one bulk request; a host without
+// confirm sends at once; a reset that cannot be sent is not asked about.
+void reset_confirm_tests() {
+    const std::string question = u8"すべての設定を既定の値に戻します。よろしいですか？";
+    Gui gui;
+    auto start = [&](bool withoutConfirm) {
+        gui.close();
+        gui.oldHost = withoutConfirm;
+        if (!gui.load() || !gui.create(96)) { check(false, "create the screen for the reset confirmation"); return false; }
+        gui.oldHost = false;
+        gui.update(status(data(0, 100)), config());
+        GuiMock& m = gui.mock;
+        m.calls = m.refreshes = m.asks = 0; m.last.clear(); m.askedText.clear();
+        m.answer = GuiMock::Answer::yes; m.disconnectWhileAsked = false;
+        m.screenApi = &gui.api; m.screenContext = gui.view.view_context;
+        return true;
+    };
+    if (start(false)) {
+        gui.mock.answer = GuiMock::Answer::no;
+        SendMessageW(gui.item(4300), BM_CLICK, 0, 0);
+        check(gui.mock.asks == 1 && gui.mock.askedText == question, "既定に戻す asks the player once, with the question");
+        check(gui.mock.calls == 0 && gui.mock.refreshes == 0 && gui.mock.last.empty(), "いいえ sends nothing");
+    }
+    if (start(false)) {
+        SendMessageW(gui.item(4300), BM_CLICK, 0, 0);
+        check(gui.mock.asks == 1 && gui.mock.calls == 1 && gui.mock.last == webmap_gui::defaults_request(),
+            "はい sends the one bulk request");
+    }
+    if (start(false)) {
+        gui.mock.answer = GuiMock::Answer::cannotAnswer;
+        SendMessageW(gui.item(4300), BM_CLICK, 0, 0);
+        check(gui.mock.asks == 1 && gui.mock.calls == 0, "an unanswered question sends nothing");
+    }
+    if (start(false)) {
+        gui.mock.disconnectWhileAsked = true;
+        SendMessageW(gui.item(4300), BM_CLICK, 0, 0);
+        check(gui.mock.asks == 1 && gui.mock.calls == 0, "a disconnect while the question is open: yes still sends nothing");
+    }
+    if (start(false)) {
+        gui.api.set_connected(gui.view.view_context, 0);
+        SendMessageW(gui.item(4300), BM_CLICK, 0, 0);
+        check(gui.mock.asks == 0 && gui.mock.calls == 0, "a reset that cannot be sent is not asked about");
+    }
+    if (start(true)) {
+        SendMessageW(gui.item(4300), BM_CLICK, 0, 0);
+        check(gui.mock.asks == 0 && gui.mock.calls == 1 && gui.mock.last == webmap_gui::defaults_request(),
+            "an older host without confirm sends at once, as before");
+    }
+}
 void layout_all() {
     for (int dpi : {96, 120, 144, 192}) {
         Gui gui;
@@ -420,6 +506,7 @@ int main() {
     InitCommonControlsEx(&common);
     test_states(); test_dispatch(); test_offset_text(); test_missing(); test_kinds(); test_mutations();
     layout_all();
+    reset_confirm_tests();
     if (failures) std::cout << "RESULT: FAIL (" << failures << "/" << checks << ")\n";
     else std::cout << "RESULT: ok (" << checks << " checks)\n";
     return failures ? 1 : 0;

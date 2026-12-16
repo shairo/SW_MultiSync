@@ -193,6 +193,9 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
         dispatch.tip = active ? "遠くの車両の位置を WebMap の位置で補って配信しています。"
             : "WebMap の位置は配信していません。種類がどれもチェックされていないか、上の項目のどれかが終わっていません。";
     }
+    // Sync improvement (relay) stopped: nothing is sent whatever the other stages say, so the reason says that.
+    if ((snapshotFlags & 0x01u) && !m.relay && dispatch.current == "停止")
+        dispatch.tip = "同期改善が停止しているため、配信していません。";
     m.stages[3] = dispatch;
 
     if (m.configValid && !anyEnabled) {
@@ -211,6 +214,10 @@ inline Model evaluate(const std::string& statusJson, const std::string& configJs
     } else if (!receiveComplete || !haveOffsetKnown || !offsetKnown) {
         m.overall = "時刻を同期中"; m.overallTone = tone_yellow;
         m.overallTip = "WebMap からの位置を待っているか、時刻のずれを測っています。";
+    } else if (!m.relay) {
+        // Receiving and the clock work without the relay, but nothing reaches the players until it starts.
+        m.overall = "待機中（同期改善が停止中）"; m.overallTone = tone_gray;
+        m.overallTip = "同期改善を開始すると、WebMap の位置を使って配信します。位置の受信と時刻の同期は続けています。";
     } else {
         m.overall = "連携中"; m.overallTone = tone_green; m.overallTip = "WebMap の位置を使える状態です。";
     }

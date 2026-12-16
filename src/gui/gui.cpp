@@ -40,6 +40,7 @@ static std::map<HWND, std::vector<int>> g_logicalColumns;
 static ipcc::Client g_c;
 static bool g_ipcBusy = false, g_uiInputDispatch = false, g_pluginRefreshPending = false;
 static bool g_pluginSnapshotReady = false;
+static plugin_gui::PollGate g_pollGate;   // the poll and the plug-in refresh wait while a plug-in's question is open
 static UINT g_pluginRefreshMessage = WM_APP + 73;
 static UINT g_pluginDisconnectMessage = WM_APP + 74;
 static int  g_port = 28215;
@@ -61,6 +62,7 @@ static bool g_rootUnsupported = false;       // the injected DLL predates config
 static std::string g_rootedInstance;        // the server instance that confirmed this GUI's folder as its settings folder (config.root)
 static plugin_gui::PendingStore g_pendingSaves;   // settings saved to an INI that the server has not confirmed yet
 static plugin_gui::RetryBackoff g_retryBackoff;   // waits between the retries of g_pendingSaves while connected
+static std::string g_retryInstance;                 // the server instance the retry has seen (retry_is_new)
 static bool g_showVeh = false;      // vehicle table is a debug aid (can be hundreds of rows): off unless toggled
 static std::wstring g_lastCap;      // most recent capture file path: stays shown after stop so it can be copied
 static std::string g_dllVersion;
@@ -722,7 +724,7 @@ static void render_plugin_tab() {
                 if (!page.attempted && topVisible && &page == g_selectedPlugin) {
                     page.attempted = true;
                     page.view.configure(&g_c, g_wnd, &g_ipcBusy, &g_uiInputDispatch,
-                        &g_pluginRefreshPending, g_pluginRefreshMessage, nullptr, plugin_gui_log);
+                        &g_pluginRefreshPending, g_pluginRefreshMessage, nullptr, plugin_gui_log, &g_pollGate);
                     page.view.set_pending_store(&g_pendingSaves);
                     page.loadState = page.view.load(gui_exe_dir() + L"\\plugins", page.itemJson);
                     if (page.loadState == plugin_gui::LoadState::failed) page.guiIssue = page.view.error;
@@ -908,7 +910,6 @@ static const wchar_t* kDeniedMsg =
 static DWORD g_deniedPid = 0;   // auto-inject retries every poll: show the dialog once per server process
 
 static void poll() {
-    const bool linkedBefore = g_c.connected();   // before this poll's requests: a connection made now is a new one
     DWORD pid = injector::find_pid("server64.exe");
     if (pid && injector::has_module(pid, "swhook.dll")) g_injectedPid = pid;   // however it got there
     else if (pid && g_autoInject && pid != g_injectedPid) {
@@ -941,10 +942,11 @@ static void poll() {
             if (taughtNow) g_rootedInstance = statusInstance;
         }
         const bool rooted = !statusInstance.empty() && g_rootedInstance == statusInstance && !g_rootForeign;
-        // Saved settings the server has not confirmed are re-read: at once when the connection came up (or the server was taught
-        // its folder now), and while connected on a growing wait (g_retryBackoff) after a failed round.
+        // Saved settings the server has not confirmed are re-read: at once for a server instance not seen before (once it
+        // knows its folder), and otherwise on a growing wait (g_retryBackoff) after a failed round.
         plugin_gui::retry_connected(g_pendingSaves, g_c, statusInstance, offline_folder(), &g_ipcBusy, rooted,
-                                    !linkedBefore || taughtNow, g_retryBackoff, GetTickCount64());
+                                    plugin_gui::retry_is_new(g_retryInstance, statusInstance, rooted),
+                                    g_retryBackoff, GetTickCount64());
         std::string cf = ipc("config.get");
         const std::string configInstance = Sx(cf.c_str(), "instance");
         g_instance = statusInstance;
@@ -1215,9 +1217,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             }
         }
         return 0; }
-    case WM_TIMER: poll(); return 0;
+    case WM_TIMER: if (!g_pollGate.allow()) return 0; poll(); return 0;   // a plug-in's question is open: no poll now
     case WM_APP + 73:
         g_pluginRefreshPending = false;
+        if (!g_pollGate.allow()) return 0;   // skipped; PluginView::do_confirm posts one refresh when the question closes
         if (wp) for (auto& page : g_pluginPages) if (page->view.needs_disconnect()) page->view.set_connected(false);
         poll(); return 0;
     case WM_SIZE:
@@ -1255,6 +1258,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         InvalidateRect(h, nullptr, TRUE); return 0;
     }
     case WM_CLOSE:
+        if (g_pollGate.hold_close()) return 0;   // a plug-in's question is open: closed once it is answered
         KillTimer(h, ID_TIMER); close_plugin_pages(); DestroyWindow(h); return 0;
     case WM_CTLCOLORSTATIC: {
         auto it = g_chip.find(GetDlgCtrlID((HWND)lp));

@@ -1,6 +1,7 @@
-// Runs a GUI test's windows on a desktop of their own. The reason is in test_fakemissile_gui.cpp (enter_private_desktop
-// there is the same function and stays as it is): on the user's desktop another app can take the foreground, and the
-// user's keys reach a test window while it is in front, so a result depended on what the user did during the run.
+// Runs a GUI test's windows on a desktop of their own. On the user's desktop another app can take the foreground
+// (WM_ACTIVATE 0 drops the focus from an edit), and the user's keys reach a test window while it is in front, so a
+// result depended on what the user did during the run. A private desktop receives no keys or activation from the
+// user's desktop, and the GUI code is the same on it.
 #pragma once
 #include <windows.h>
 #include <cstdio>

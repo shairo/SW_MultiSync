@@ -3,6 +3,8 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -11,6 +13,10 @@ namespace fakemissile_gui {
 namespace {
 constexpr wchar_t className[] = L"SWMultiSync.FakeMissile";
 unsigned liveViews = 0;
+// A host from before host.confirm is shorter: its missing functions are zero in the copy, and no question is asked.
+bool host_has_confirm(const SwPluginGuiHost& h) {
+    return h.size >= offsetof(SwPluginGuiHost, confirm) + sizeof(h.confirm) && h.confirm != nullptr;
+}
 
 // staleTicks has no field on this screen (the ini and config.set still carry it); it is the last setting.
 constexpr Item editors[] = {enableBox, trailEdit, depthEdit, shipBox};
@@ -24,7 +30,8 @@ constexpr Placement positions[] = {
     {28,228,318,22},{28,253,160,26},{190,253,96,26},{288,253,20,26},{310,253,48,26},{28,281,318,38},
     {28,322,318,26},{28,350,318,39},
     // 確定 right under the settings (with its Enter hint beside it), 既定に戻す below it (2026-12-16, user).
-    {28,392,126,30},{162,392,184,30},{28,426,126,30},{28,459,318,20},{28,481,318,34},
+    // The Enter hint is one line, centred on the 確定 button (a two-line hint hung below the button).
+    {28,392,126,30},{162,397,184,20},{28,426,126,30},{28,459,318,20},{28,481,318,34},
     {390,76,-418,28},{390,108,130,23},{528,108,-548,23},
     {390,135,86,25},{482,135,86,25},{574,135,86,25},
     {390,181,130,23},{528,181,-548,23},
@@ -93,6 +100,7 @@ struct View {
     std::array<bool, settingCount> dirty{};
     Model model;
     bool connected = false, visible = false, valid = false, busy = false, refreshPending = false;
+    bool confirming = false;   // the host's question for 既定に戻す is open
     bool assigning = false, layingOut = false;
     int width = -1, height = -1, scrollY = 0, contentHeight = 0, leftExtra = 0, rightExtra = 0, headExtra = 0;
     int wheel = 0, tracked = -1;
@@ -279,6 +287,23 @@ struct View {
         refreshPending = response.unknown;
         return response;
     }
+    // 既定に戻す asks first (host.confirm). いいえ sends nothing and changes nothing: the unsent numbers stay 未確定.
+    // A host without the question sends at once. A reset that cannot be sent is not asked about.
+    void reset_all() {
+        if (!can_send()) return;
+        const HWND focused = GetFocus();
+        if (host_has_confirm(host)) {
+            static const char message[] = u8"すべての設定を既定の値に戻します。よろしいですか？";
+            const SwText text{ sizeof(SwText), (uint32_t)(sizeof message - 1), message };
+            uint32_t accepted = 0;
+            confirming = true;
+            const SwResult rc = host.confirm(host.gui_context, &text, &accepted);
+            confirming = false;
+            restore_focus(focused);   // the question may have taken the focus; the focus stays where the user had it
+            if (rc != SWPLUGIN_OK || accepted != 1) return;
+        }
+        mutate(settingCount, {});   // checks can_send() again: the question may have been answered after a disconnect
+    }
     // Puts the focus back on `focused` unless the user has moved it to another enabled control of the screen.
     void restore_focus(HWND focused) {
         if (!focused || !IsChild(window, focused) || !visible || !IsWindowEnabled(focused)) return;
@@ -334,7 +359,7 @@ struct View {
         restore_all(false);
         show_pending();
         // 確定 keeps the focus while unsent edits remain. Once it has disabled itself, the focus goes to the
-        // edit that was sent last (never to 既定に戻す, which sends at once).
+        // edit that was sent last (never to 既定に戻す, which asks before it sends).
         if (focused == controls[confirm].window && !IsWindowEnabled(focused))
             focused = sentEdit ? sentEdit : controls[trailEdit].window;
         restore_focus(focused);
@@ -350,9 +375,9 @@ struct View {
         else mutate(index, normalized);   // a refused or failed save keeps the typed text and 未確定
     }
     void command(unsigned id, unsigned code) {
-        if (busy || assigning || id == 0 || id > itemCount) return;
+        if (busy || confirming || assigning || id == 0 || id > itemCount) return;
         unsigned i = id - 1;
-        if (i == defaults && code == BN_CLICKED) { mutate(settingCount, {}); return; }
+        if (i == defaults && code == BN_CLICKED) { reset_all(); return; }
         if (i == confirm && code == BN_CLICKED) { confirm_values(); return; }
         for (unsigned index = 0; index < editorCount; ++index) {
             if (editors[index] != i) continue;
@@ -439,7 +464,7 @@ struct View {
         label(shipBox, settings[underShip].label); label(shipHelp, settings[underShip].help);
         controls[trailLabel].tip = controls[trailEdit].tip = wide(settings[trail].help);
         label(defaults, "既定に戻す"); label(confirm, confirmText);
-        label(enterHelp, "未確定の数値は Enter か「確定」で送ります");
+        label(enterHelp, "Enter キーでも送れます");
         label(saveHelp, "変更はすぐに効き、自動で保存されます。");
         label(providerTitle, "WebMap との接続"); label(providerHelp, "命令の受け取り口");
         label(ordersTitle, "アドオンからの命令"); label(ordersHelp, "噴煙をどこへ動かすか");
@@ -721,7 +746,7 @@ void SWPLUGIN_CALL layout_view(void* context, const SwPluginGuiLayout* layout) {
 }
 SwResult SWPLUGIN_CALL create(const SwPluginGuiCreate* input, SwPluginGuiView* output) {
     if (!input || input->size < sizeof *input || !input->parent || !input->module || !input->host ||
-        input->host->size < sizeof(SwPluginGuiHost) || !input->host->call_ipc || !input->host->request_refresh ||
+        input->host->size < offsetof(SwPluginGuiHost, confirm) || !input->host->call_ipc || !input->host->request_refresh ||
         !output || output->size < sizeof *output) return SWPLUGIN_E_INVALID;
     std::unique_ptr<View> view(new (std::nothrow) View);
     if (!view) return SWPLUGIN_E_INTERNAL;
@@ -731,7 +756,9 @@ SwResult SWPLUGIN_CALL create(const SwPluginGuiCreate* input, SwPluginGuiView* o
         cls.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); cls.lpszClassName = className;
         if (!RegisterClassExW(&cls)) return SWPLUGIN_E_INTERNAL;
     }
-    view->module = input->module; view->host = *input->host;
+    view->module = input->module;
+    // Copies only what the host has (an older host is shorter than this header's struct); the rest stays zero.
+    std::memcpy(&view->host, input->host, (std::min)(static_cast<size_t>(input->host->size), sizeof view->host));
     HWND child = CreateWindowExW(WS_EX_CONTROLPARENT, className, L"", WS_CHILD | WS_VSCROLL,
         0, 0, input->layout.width_px, input->layout.height_px, input->parent, nullptr, input->module, view.get());
     if (!child) {

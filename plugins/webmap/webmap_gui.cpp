@@ -2,12 +2,20 @@
 #include "../../src/pluginapi/swplugin_gui.h"
 #include "webmap_gui_logic.h"
 #include <commctrl.h>
+#include <cstddef>
+#include <cstring>
+#include <algorithm>
 #include <new>
 #include <string>
 #include <vector>
 
 namespace webmap_gui {
 namespace {
+
+// A host from before host.confirm is shorter: its missing functions are zero in the copy, and no question is asked.
+bool host_has_confirm(const SwPluginGuiHost& h) {
+    return h.size >= offsetof(SwPluginGuiHost, confirm) + sizeof(h.confirm) && h.confirm != nullptr;
+}
 
 std::wstring W(const std::string& text) {
     if (text.empty()) return {};
@@ -358,6 +366,17 @@ struct View {
         resultMessage = W(m.message); set_text(feedback, resultMessage); InvalidateRect(feedback, nullptr, TRUE);
     }
 
+    // 既定に戻す asks first (host.confirm). いいえ sends nothing and changes nothing. A host without the question sends at once.
+    bool confirm_reset() {
+        if (!connected || !host.call_ipc) return false;   // no question for a reset that cannot be sent
+        if (!host_has_confirm(host)) return true;
+        static const char message[] = u8"すべての設定を既定の値に戻します。よろしいですか？";
+        const SwText text{ sizeof(SwText), (uint32_t)(sizeof message - 1), message };
+        uint32_t accepted = 0;
+        const SwResult rc = host.confirm(host.gui_context, &text, &accepted);
+        return rc == SWPLUGIN_OK && accepted == 1;
+    }
+
     void mutate(unsigned index, bool value, bool defaults) {
         if (!connected || !host.call_ipc) return;
         std::string request = defaults ? defaults_request() : set_request(index, value);
@@ -388,7 +407,10 @@ struct View {
             // Revert to the values from the last confirmed snapshot.
             for (unsigned i = 0; i < kGuiKindCount; ++i) SendMessageW(kind[i], BM_SETCHECK, model.kinds[i] ? BST_CHECKED : BST_UNCHECKED, 0);
         }
-        redraw();
+        // Only the result line and the checkboxes can have changed: repaint those, not the whole page (a full
+        // RedrawWindow here made the screen flash on every click). The next snapshot repaints what it changes.
+        redraw_control(feedback);
+        for (unsigned i = 0; i < kGuiKindCount; ++i) redraw_control(kind[i]);
     }
 
     void command(int id, int code) {
@@ -397,7 +419,10 @@ struct View {
             unsigned index = (unsigned)(id - kKindBase);
             bool value = SendMessageW(kind[index], BM_GETCHECK, 0, 0) == BST_CHECKED;
             mutate(index, value, false);
-        } else if (id == kResetId) mutate(0, false, true);
+        } else if (id == kResetId) {
+            // Asked first; mutate() checks connected again, since the question may have been answered after a disconnect.
+            if (confirm_reset()) mutate(0, false, true);
+        }
     }
 
     void scroll(int command, int thumb) {
@@ -451,7 +476,7 @@ LRESULT CALLBACK panel_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 SwResult SWPLUGIN_CALL create(const SwPluginGuiCreate* input, SwPluginGuiView* output) {
     if (!input || input->size < sizeof(SwPluginGuiCreate) || !input->parent || !input->host ||
-        input->host->size < sizeof(SwPluginGuiHost) || !output || output->size < sizeof(SwPluginGuiView)) return SWPLUGIN_E_INVALID;
+        input->host->size < offsetof(SwPluginGuiHost, confirm) || !output || output->size < sizeof(SwPluginGuiView)) return SWPLUGIN_E_INVALID;
     if (!g_classRegistered) {
         WNDCLASSEXW cls{}; cls.cbSize = sizeof cls; cls.lpfnWndProc = panel_proc;
         cls.hInstance = input->module; cls.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
@@ -460,7 +485,9 @@ SwResult SWPLUGIN_CALL create(const SwPluginGuiCreate* input, SwPluginGuiView* o
         g_classRegistered = true;
     }
     View* view = new (std::nothrow) View(); if (!view) return SWPLUGIN_E_INTERNAL;
-    view->module = input->module; view->host = *input->host; view->layout = input->layout;
+    view->module = input->module; view->layout = input->layout;
+    // Copies only what the host has (an older host is shorter than this header's struct); the rest stays zero.
+    std::memcpy(&view->host, input->host, (std::min)(static_cast<size_t>(input->host->size), sizeof view->host));
     view->window = CreateWindowExW(WS_EX_CONTROLPARENT, kClassName, L"", WS_CHILD | WS_VSCROLL,   // no WS_CLIPCHILDREN: see redraw()
         0, 0, input->layout.width_px, input->layout.height_px, input->parent, nullptr, input->module, view);
     if (!view->window) {

@@ -362,6 +362,27 @@ void test_invalid_ids(const std::wstring& folder) {
 }
 
 // The wait between retries: 1 s after the first failed round, doubling to 30 s; a success starts again at 1 s.
+// A reconnect to the same server (a timed-out config.reload closes the client) keeps the wait; a new instance or a
+// newly taught folder retries at once.
+void test_retry_is_new() {
+    std::string seen;
+    check(!plugin_gui::retry_is_new(seen, "a", false), "an instance that does not know the folder yet is not retried");
+    check(plugin_gui::retry_is_new(seen, "a", true), "first rooted instance retries at once");
+    check(!plugin_gui::retry_is_new(seen, "a", true), "a reconnect to the same instance keeps the wait");
+    // A failed status clears the root; the same instance is taught again on the next poll: still not new.
+    check(!plugin_gui::retry_is_new(seen, "", false), "a failed status is not new");
+    check(!plugin_gui::retry_is_new(seen, "a", false), "the same instance before it is taught again is not new");
+    check(!plugin_gui::retry_is_new(seen, "a", true), "the same instance taught again keeps the wait");
+    check(plugin_gui::retry_is_new(seen, "b", true), "a new server instance retries at once");
+    check(!plugin_gui::retry_is_new(seen, "b", true), "the new instance's next poll keeps the wait");
+    // The wait itself survives that sequence: one failed round, then the status failure and the re-teach.
+    plugin_gui::RetryBackoff backoff; std::string seen2;
+    check(plugin_gui::retry_is_new(seen2, "x", true), "x rooted");
+    backoff.record(true, true, 1000);   // a failed round at t=1000 (sent, still pending)
+    plugin_gui::retry_is_new(seen2, "", false);
+    const bool fresh = plugin_gui::retry_is_new(seen2, "x", true);
+    check(!fresh && !backoff.due(1500), "after a status failure and a re-teach, the same server still waits");
+}
 void test_retry_backoff() {
     check(plugin_gui::retry_delay_ms(0) == 0, "no wait before any failed round");
     const uint64_t expectedDelays[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000 };
@@ -459,6 +480,102 @@ void test_lifecycle(const std::wstring& folder, HWND parent, const std::string& 
 }
 }
 
+// ---- host.confirm: the question a screen asks for 既定に戻す ----
+// The dialog is replaced by fake_ask, so no window is shown. It checks that the GUI's poll is refused while it is open,
+// and that the screen's own IPC is refused too (the nested loop could reach it).
+plugin_gui::PollGate* g_askGate = nullptr;
+plugin_gui::PluginView* g_askView = nullptr;
+bool g_askAnswer = false, g_pollHeldInside = false, g_closeInside = false, g_closeHeld = false;
+int g_askCalls = 0;
+SwResult g_ipcInside = SWPLUGIN_OK;
+std::wstring g_question;
+bool fake_ask(HWND, const std::wstring& message) {
+    ++g_askCalls; g_question = message;
+    g_pollHeldInside = !g_askGate->allow();
+    if (g_closeInside) g_closeHeld = g_askGate->hold_close();   // as gui.cpp's WM_CLOSE does
+    static char reply[SWPLUGIN_GUI_MAX_REPLY_BYTES];
+    static const std::string probe = "{\"cmd\":\"fixture.ping\"}";
+    uint32_t replyBytes = 0;
+    SwText request{ sizeof(SwText), (uint32_t)probe.size(), probe.c_str() };
+    g_ipcInside = g_askView->host.call_ipc(g_askView->host.gui_context, &request, reply, sizeof reply, &replyBytes);
+    return g_askAnswer;
+}
+void test_confirm(const std::wstring& folder, HWND parent) {
+    FakeIpc server(ReplyMode::echo);
+    check(server.start(), "fake IPC server starts for the question test");
+    if (!server.port) return;
+    ipcc::Client client; bool connected = client.connect(server.port, 300);
+    check(connected, "GUI host connects for the question test");
+    if (!connected) { server.cancel(); return; }
+    bool busy = false, userInput = true;
+    plugin_gui::PluginView view;
+    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "fixture view created for the question test");
+    plugin_gui::PollGate gate;
+    bool refreshFlag = false;
+    view.gate = &gate; view.askUser = fake_ask; g_askGate = &gate; g_askView = &view;
+    view.topWindow = parent; view.refreshPending = &refreshFlag; view.refreshMessage = WM_APP + 73;
+    const std::string question = u8"すべての設定を既定の値に戻します。よろしいですか？";
+    SwText text{ sizeof(SwText), (uint32_t)question.size(), question.c_str() };
+    uint32_t accepted = 7;
+    auto ask = [&](const SwText* t) { return view.host.confirm(view.host.gui_context, t, &accepted); };
+    check(view.host.confirm != nullptr && view.host.size == sizeof(SwPluginGuiHost), "the host offers the question at its full size");
+
+    // はい: the answer comes back; the poll was refused while the question was open; one refresh is posted afterwards.
+    g_askCalls = 0; g_askAnswer = true; g_pollHeldInside = false;
+    check(ask(&text) == SWPLUGIN_OK && accepted == 1 && g_askCalls == 1, "はい returns 1");
+    check(g_question == L"すべての設定を既定の値に戻します。よろしいですか？", "the question text reaches the dialog");
+    check(g_pollHeldInside, "the GUI's poll is refused while the question is open");
+    check(g_ipcInside == SWPLUGIN_GUI_E_BUSY && server.requestCount == 0, "the screen's own IPC is refused while the question is open");
+    check(!gate.confirming && !gate.deferred && gate.allow(), "the gate is open again after the question");
+    MSG posted{};
+    check(refreshFlag && PeekMessageW(&posted, parent, WM_APP + 73, WM_APP + 73, PM_REMOVE) && !PeekMessageW(&posted, parent, WM_APP + 73, WM_APP + 73, PM_REMOVE),
+        "exactly one refresh is posted after the question closes");
+    refreshFlag = false;
+
+    // A WM_CLOSE while the question is open is held, then posted once after it closes (not run inside it).
+    check(!gate.hold_close(), "no question open: the close is not held");
+    g_closeInside = true; g_closeHeld = false; g_askAnswer = false;
+    check(ask(&text) == SWPLUGIN_OK && accepted == 0, "a question with a close request inside");
+    g_closeInside = false;
+    check(g_closeHeld && !gate.closeRequested, "the close was held while the question was open, and handed on after");
+    check(PeekMessageW(&posted, parent, WM_CLOSE, WM_CLOSE, PM_REMOVE) && !PeekMessageW(&posted, parent, WM_CLOSE, WM_CLOSE, PM_REMOVE),
+        "exactly one WM_CLOSE is posted after the question closes");
+    while (PeekMessageW(&posted, parent, WM_APP + 73, WM_APP + 73, PM_REMOVE)) {}
+    refreshFlag = false;
+
+    // いいえ: the answer is 0 and nothing else changes.
+    g_askCalls = 0; g_askAnswer = false; accepted = 7;
+    check(ask(&text) == SWPLUGIN_OK && accepted == 0 && g_askCalls == 1, "いいえ returns 0");
+
+    // No question without the player's own input, from a hidden screen, without a gate, or while one is open.
+    g_askCalls = 0; userInput = false; accepted = 7;
+    check(ask(&text) == SWPLUGIN_GUI_E_DISCONNECTED && accepted == 0 && g_askCalls == 0, "no question outside the player's input");
+    userInput = true;
+    view.set_visible(false);
+    check(ask(&text) == SWPLUGIN_GUI_E_DISCONNECTED && g_askCalls == 0, "no question from a hidden screen");
+    view.set_visible(true);
+    view.gate = nullptr;
+    check(ask(&text) == SWPLUGIN_GUI_E_DISCONNECTED && g_askCalls == 0, "no question without the GUI's poll gate");
+    view.gate = &gate;
+    gate.confirming = true;
+    check(ask(&text) == SWPLUGIN_GUI_E_BUSY && g_askCalls == 0, "a second question while one is open is refused");
+    gate.confirming = false;
+    SwText empty{ sizeof(SwText), 0, question.c_str() };
+    check(ask(&empty) == SWPLUGIN_E_INVALID && g_askCalls == 0, "an empty question is refused");
+
+    // The send after はい still goes through the input gate: the request reaches the server.
+    g_askAnswer = true;
+    check(ask(&text) == SWPLUGIN_OK && accepted == 1, "はい again");
+    std::string request = "{\"cmd\":\"fixture.ping\"}";
+    char reply[SWPLUGIN_GUI_MAX_REPLY_BYTES]{}; uint32_t replyBytes = 0;
+    SwText req{ sizeof(SwText), (uint32_t)request.size(), request.data() };
+    check(view.host.call_ipc(view.host.gui_context, &req, reply, sizeof reply, &replyBytes) == SWPLUGIN_OK && replyBytes != 0,
+        "the send after はい is accepted by the input gate");
+    check(server.requestCount == 1, "the send after はい reaches the server once");
+    while (PeekMessageW(&posted, parent, WM_APP + 73, WM_APP + 73, PM_REMOVE)) {}
+    view.shutdown(); client.close(); server.wait();
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) { std::cout << "usage: test_plugin_gui_host <plugin-folder> <trace-file>\nRESULT: FAIL\n"; return 2; }
     WSADATA wsa{}; WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -470,6 +587,7 @@ int main(int argc, char** argv) {
     { std::ofstream clear(tracePath, std::ios::trunc); }
     test_lifecycle(folder, parent, tracePath, GetCurrentThreadId());
     test_request(ReplyMode::echo, folder, parent, "response check");
+    test_confirm(folder, parent);
     test_config_request(folder, parent);
     test_config_reload_failure(folder, parent);
     test_config_two_saves(folder, parent);
@@ -478,6 +596,7 @@ int main(int argc, char** argv) {
     test_config_scan(folder);
     test_invalid_ids(folder);
     test_link_flags();
+    test_retry_is_new();
     test_retry_backoff();
     test_retry_while_connected(folder, parent);
     test_request(ReplyMode::wrong_id, folder, parent, "wrong response id disconnects");

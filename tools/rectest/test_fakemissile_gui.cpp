@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include "../../plugins/fakemissile/fakemissile_gui_logic.h"
 #include "../../src/gui/ui_dispatch.h"
+#include "test_desktop.h"   // the test windows run on a desktop of their own (see there)
 
 using namespace fakemissile_gui;
 
@@ -183,6 +184,24 @@ struct Mock {
         return SWPLUGIN_OK;
     }
     static SwResult SWPLUGIN_CALL refresh(void* ctx) { ++static_cast<Mock*>(ctx)->refreshes; return SWPLUGIN_OK; }
+    // host.confirm as the player answers it: `answer` is the choice; `asks` counts the questions and `askedText` keeps the last one.
+    enum class Answer { yes, no, cannotAnswer } answer = Answer::yes;
+    unsigned asks = 0;
+    std::string askedText;
+    // The connection drops while the question is open (the screen must not send after it).
+    bool disconnectWhileAsked = false;
+    SwPluginGuiApi* screenApi = nullptr;
+    void* screenContext = nullptr;
+    static SwResult SWPLUGIN_CALL confirm(void* ctx, const SwText* message, uint32_t* accepted) {
+        auto& m = *static_cast<Mock*>(ctx);
+        *accepted = 0;
+        ++m.asks;
+        m.askedText.assign(message->data, message->bytes);
+        if (m.disconnectWhileAsked && m.screenApi) m.screenApi->set_connected(m.screenContext, 0);
+        if (m.answer == Answer::cannotAnswer) return SWPLUGIN_GUI_E_BUSY;
+        *accepted = m.answer == Answer::yes ? 1u : 0u;
+        return SWPLUGIN_OK;
+    }
 };
 struct Gui {
     HMODULE module = nullptr;
@@ -193,6 +212,7 @@ struct Gui {
     int dpi = 96;
     Mock mock;
     Monitor monitor;
+    bool oldHost = false;   // the host reports the size it had before host.confirm was added
     bool load(const char* dll) {
         module = LoadLibraryA(dll);
         check(module != nullptr, "load FakeMissile DLL");
@@ -226,7 +246,8 @@ struct Gui {
             std::printf("CreateWindow/CreateFont: %lu (parent=%p font=%p heading=%p)\n",
                 GetLastError(), (void*)parent, (void*)font, (void*)heading); return false;
         }
-        SwPluginGuiHost host{sizeof host, SWPLUGIN_GUI_ABI_MAJOR, SWPLUGIN_GUI_ABI_MINOR, 0, &mock, Mock::ipc, Mock::refresh};
+        SwPluginGuiHost host{sizeof host, SWPLUGIN_GUI_ABI_MAJOR, SWPLUGIN_GUI_ABI_MINOR, 0, &mock, Mock::ipc, Mock::refresh, nullptr, Mock::confirm};
+        if (oldHost) host.size = (uint32_t)offsetof(SwPluginGuiHost, confirm);
         SwPluginGuiCreate create{};
         create.size = sizeof create; create.parent = parent; create.module = module; create.host = &host;
         create.layout = {sizeof(SwPluginGuiLayout), (uint32_t)dpi, scale(840), height, font, heading};
@@ -610,6 +631,75 @@ void operation_tests(Gui& gui) {
     gui.close();
 }
 }
+// 既定に戻す asks the player first, through host.confirm. いいえ sends nothing and changes nothing; はい sends the one
+// bulk request as before; a host without confirm sends at once; a question that cannot be answered sends nothing.
+void reset_confirm_tests(Gui& gui) {
+    auto& m = gui.mock;
+    auto set = [](HWND hwnd, const wchar_t* value) { SetFocus(hwnd); SetWindowTextW(hwnd, value); };
+    auto press = [](HWND button) { if (button) SendMessageW(button, BM_CLICK, 0, 0); };
+    const std::string question = u8"すべての設定を既定の値に戻します。よろしいですか？";
+    // A fresh screen (the host variant chosen), a connected status, and the counters cleared.
+    auto start = [&](bool withoutConfirm) {
+        gui.close();
+        gui.oldHost = withoutConfirm;
+        if (!gui.create(96, 525)) { check(false, "recreate GUI for reset confirmation"); return false; }
+        gui.oldHost = false;
+        gui.update(status());
+        m.calls = m.refreshes = m.asks = 0; m.last.clear(); m.answer = Mock::Answer::yes; m.response = Mock::accept;
+        m.disconnectWhileAsked = false; m.screenApi = &gui.api; m.screenContext = gui.view.view_context;
+        return true;
+    };
+    if (start(false)) {
+        const HWND panel = gui.view.child, depthControl = gui.hwnd(depthEdit), defaultsControl = gui.hwnd(defaults);
+        const HWND feedbackControl = gui.hwnd(feedback);
+        set(depthControl, L"987");
+        const std::wstring feedbackBefore = text(feedbackControl);
+        m.answer = Mock::Answer::no;
+        press(defaultsControl);
+        check(m.asks == 1 && m.askedText == question, "既定に戻す asks the player once, with the question");
+        check(m.calls == 0 && m.refreshes == 0 && m.last.empty(), "いいえ sends nothing");
+        check(text(depthControl) == L"987" && windows_with_text(panel, L"未確定").size() == 1,
+            "いいえ keeps the unsent number and its 未確定 mark");
+        check(text(feedbackControl) == feedbackBefore, "いいえ leaves the feedback unchanged");
+    }
+    if (start(false)) {
+        const HWND panel = gui.view.child, depthControl = gui.hwnd(depthEdit), defaultsControl = gui.hwnd(defaults);
+        set(depthControl, L"987");
+        press(defaultsControl);
+        check(m.asks == 1 && m.calls == 1 && m.last == defaults_request && m.refreshes == 1,
+            "はい sends the one bulk request");
+        check(text(depthControl) == L"300" && windows_with_text(panel, L"未確定").empty(),
+            "はい discards the unsent number, as before");
+    }
+    if (start(false)) {
+        const HWND depthControl = gui.hwnd(depthEdit), defaultsControl = gui.hwnd(defaults);
+        set(depthControl, L"987");
+        m.answer = Mock::Answer::cannotAnswer;
+        press(defaultsControl);
+        check(m.asks == 1 && m.calls == 0 && text(depthControl) == L"987", "an unanswered question sends nothing");
+    }
+    if (start(false)) {
+        const HWND depthControl = gui.hwnd(depthEdit), defaultsControl = gui.hwnd(defaults);
+        set(depthControl, L"987");
+        m.disconnectWhileAsked = true;
+        press(defaultsControl);
+        check(m.asks == 1 && m.calls == 0, "a disconnect while the question is open: yes still sends nothing");
+    }
+    if (start(false)) {
+        const HWND defaultsControl = gui.hwnd(defaults);
+        gui.api.set_connected(gui.view.view_context, 0);
+        press(defaultsControl);
+        check(m.asks == 0 && m.calls == 0, "a reset that cannot be sent is not asked about");
+    }
+    if (start(true)) {
+        const HWND depthControl = gui.hwnd(depthEdit), defaultsControl = gui.hwnd(defaults);
+        set(depthControl, L"987");
+        press(defaultsControl);
+        check(m.asks == 0 && m.calls == 1 && m.last == defaults_request && text(depthControl) == L"300",
+            "an older host without confirm sends at once, as before");
+    }
+    gui.close();
+}
 // Clicks go through the GUI's own message loop step (ui_dispatch), with the host's input gate.
 void dispatch_tests(Gui& gui) {
     if (!gui.create(96, 525)) { check(false, "recreate GUI for dispatch"); return; }
@@ -680,20 +770,9 @@ void feedback_tests() {
     check(f.message == savedOffline, "saved without a server: applied when the server starts");
 }
 
-// The windows of this test go on a desktop of their own. On the user's desktop another app can take the
-// foreground (WM_ACTIVATE 0 drops the focus from the edit), and the user's keys reach the test window while
-// it is in front (the unsent text changes). Both depended on what the user did during the test. A private
-// desktop receives no keys or activation from the user's desktop, and the GUI code is the same on it.
-HDESK enter_private_desktop() {
-    HDESK desk = CreateDesktopW(L"fakemissile_gui_test", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
-    if (!desk) { std::printf("CreateDesktop: %lu\n", GetLastError()); return nullptr; }
-    if (!SetThreadDesktop(desk)) { std::printf("SetThreadDesktop: %lu\n", GetLastError()); CloseDesktop(desk); return nullptr; }
-    return desk;   // kept open until the process exits, so the windows stay valid
-}
-
 int main(int argc, char** argv) {
     if (argc != 2) { std::puts("usage: test_fakemissile_gui <fakemissile.dll>"); return 2; }
-    check(enter_private_desktop() != nullptr, "run the test windows on a private desktop");
+    check(enter_private_desktop(L"fakemissile_gui_test") != nullptr, "run the test windows on a private desktop");
     model_tests();
     feedback_tests();
     Gui gui;
@@ -704,6 +783,7 @@ int main(int argc, char** argv) {
         layout_tests(gui, 144, 525, true);
         layout_tests(gui, 144, 850, false);
         operation_tests(gui);
+        reset_confirm_tests(gui);
         dispatch_tests(gui);
     }
     if (failures) { std::printf("RESULT: FAIL (%d checks)\n", failures); return 1; }

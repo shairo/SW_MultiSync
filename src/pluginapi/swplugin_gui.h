@@ -73,6 +73,16 @@ typedef struct SwPluginGuiHost {
     SwResult (SWPLUGIN_CALL *request_refresh)(void *);
     /* GUI のホストログにコピー。create/destroy の中からも使用可。 */
     SwResult (SWPLUGIN_CALL *log)(void *, uint32_t level, const SwText *);
+
+    /*
+     * 利用者に はい / いいえ を尋ねる（末尾に追加。古いホストには無い。プラグインは
+     * size と null を確かめてから使う）。プラグインの操作の処理中（利用者の入力を
+     * 処理しているボタンなど）からのみ同期呼出可。message は空でない UTF-8 の文。
+     * SWPLUGIN_OK は確認が済んだことを表し、*accepted = 1 がはい、0 がいいえ（閉じた
+     * 場合を含む）。それ以外の戻り値のときは *accepted = 0 で、何も送ってはいけない。
+     * 確認を出す間、ホストは 1 秒ごとの更新と再取得を止め、閉じたあとに 1 回だけ再取得する。
+     */
+    SwResult (SWPLUGIN_CALL *confirm)(void *, const SwText *message, uint32_t *accepted);
 } SwPluginGuiHost;
 
 typedef struct SwPluginGuiCreate {

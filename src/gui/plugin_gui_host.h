@@ -358,10 +358,20 @@ struct RetryBackoff {
         ++failures; nextAt = now + retry_delay_ms(failures);
     }
 };
-// Called on every poll: re-sends the config.reload of the unconfirmed saves while connected. justConnected (the connection
-// came up, or the server was just taught its folder) retries at once, once per connection, and restarts the wait. Otherwise a
+// Called on every poll: re-sends the config.reload of the unconfirmed saves while connected. justConnected (retry_is_new:
+// a server instance not seen before) retries at once, once per instance, and restarts the wait. Otherwise a
 // round waits for the backoff and for the GUI's own request (busy) to finish. Nothing is sent unless the server's folder
 // is confirmed (rooted). Returns the number of config.reload requests sent.
+// True the first time this GUI sees a server instance that knows its folder (rooted). Only a new instance is new:
+// a reconnect to the same one keeps the wait, even when a failed status cleared the root and the folder was taught
+// again (a timed-out config.reload closes the client), or a slow server would get a config.reload every second.
+// An instance not rooted yet is not remembered, so it retries at once when it becomes rooted.
+inline bool retry_is_new(std::string& seenInstance, const std::string& instance, bool rooted) {
+    if (!rooted || instance.empty()) return false;
+    const bool fresh = instance != seenInstance;
+    seenInstance = instance;
+    return fresh;
+}
 inline int retry_connected(PendingStore& store, ipcc::Client& client, const std::string& instance,
                            const std::wstring& serverFolder, bool* busy, bool rooted, bool justConnected,
                            RetryBackoff& backoff, uint64_t now) {
@@ -436,8 +446,33 @@ inline std::string save_config(ConfigTarget& t, bool defaults, const std::string
     w.end(); return w.out;
 }
 
+// The GUI's own 1-second poll and its refresh message wait while a plug-in's question is open. The dialog runs a nested
+// message loop inside the plug-in's button handler: a poll there could update or destroy the screen whose handler is
+// still on the stack. PluginView::do_confirm posts one refresh after the question closes when any work was skipped.
+struct PollGate {
+    bool confirming = false;   // a question is open now
+    bool deferred = false;     // work was asked for while it was open, and skipped
+    // True when the work may run now. False: the caller returns at once, and the work waits for the refresh.
+    bool allow() {
+        if (!confirming) return true;
+        deferred = true; return false;
+    }
+    // WM_CLOSE while a question is open would destroy the screen and unload the DLL whose button handler is still on the
+    // stack. True: the close is held, and PluginView::do_confirm posts it again once the question closes.
+    bool closeRequested = false;
+    bool hold_close() {
+        if (!confirming) return false;
+        closeRequested = true; return true;
+    }
+};
+
 struct PluginView {
     using LogFn = void (*)(void*, uint32_t, const std::string&);
+    // The yes/no question for host.confirm. show_question is the real dialog; a test replaces it with askUser.
+    using AskFn = bool (*)(HWND owner, const std::wstring& message);
+    static bool show_question(HWND owner, const std::wstring& message) {
+        return MessageBoxW(owner, message.c_str(), L"SWMultiSync", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+    }
     ipcc::Client* client = nullptr;
     HWND topWindow = nullptr;
     HWND parent = nullptr;
@@ -469,6 +504,8 @@ struct PluginView {
     // and refuse itself as a hand edit (config_stale).
     std::vector<double> lastSaved;
     std::wstring lastSavedPath;
+    AskFn askUser = show_question;           // host.confirm asks through this (tests replace it)
+    PollGate* gate = nullptr;                // set by configure: the GUI's poll waits while a question is open
 
     PluginView() = default;
     PluginView(const PluginView&) = delete;
@@ -479,6 +516,10 @@ struct PluginView {
                                            uint32_t capacity, uint32_t* replyBytes) {
         if (!context) return SWPLUGIN_E_INVALID;
         return static_cast<PluginView*>(context)->do_call(request, reply, capacity, replyBytes);
+    }
+    static SwResult SWPLUGIN_CALL confirm_call(void* context, const SwText* message, uint32_t* accepted) {
+        if (!context || !accepted) return SWPLUGIN_E_INVALID;
+        return static_cast<PluginView*>(context)->do_confirm(message, accepted);
     }
     static SwResult SWPLUGIN_CALL request_refresh(void* context) {
         if (!context) return SWPLUGIN_E_INVALID;
@@ -496,10 +537,11 @@ struct PluginView {
     }
 
     void configure(ipcc::Client* ipc, HWND top, bool* busy, bool* userInput,
-                   bool* refresh, UINT refreshMsg, void* loggerContext = nullptr, LogFn logger = nullptr) {
+                   bool* refresh, UINT refreshMsg, void* loggerContext = nullptr, LogFn logger = nullptr,
+                   PollGate* pollGate = nullptr) {
         client = ipc; topWindow = top; ipcBusy = busy; uiInputDispatch = userInput;
         refreshPending = refresh; refreshMessage = refreshMsg; logContext = loggerContext; logFn = logger;
-        uiThread = GetCurrentThreadId();
+        gate = pollGate; uiThread = GetCurrentThreadId();
     }
 
     LoadState load(const std::wstring& pluginFolder, const std::string& serverItem) {
@@ -560,6 +602,7 @@ struct PluginView {
         loaded = true;
         host = {}; host.size = sizeof host; host.abi_major = SWPLUGIN_GUI_ABI_MAJOR; host.abi_minor = SWPLUGIN_GUI_ABI_MINOR;
         host.gui_context = this; host.call_ipc = call_ipc; host.request_refresh = request_refresh; host.log = log;
+        host.confirm = confirm_call;
         return LoadState::ready;
     }
 
@@ -748,11 +791,41 @@ private:
         }
         return Local::rejected;
     }
+    // host.confirm: a yes/no question a screen asks from its own button handler, which the player's input started.
+    // Only that case gets a dialog: the UI thread, the input gate open, the screen visible, the gate present, and no
+    // other question open. While it is open the GUI's poll waits (PollGate). Once it closes, one refresh is posted if
+    // work was skipped. *accepted is 1 only for はい.
+    SwResult do_confirm(const SwText* message, uint32_t* accepted) {
+        *accepted = 0;
+        if (!message || message->size < sizeof(SwText) || !message->data || !message->bytes || message->bytes > 1024 ||
+            memchr(message->data, 0, message->bytes)) return SWPLUGIN_E_INVALID;
+        const std::wstring text = from_utf8(std::string(message->data, message->bytes));
+        if (text.empty()) return SWPLUGIN_E_INVALID;
+        if (GetCurrentThreadId() != uiThread || !uiInputDispatch || !*uiInputDispatch || !visible || !gate)
+            return SWPLUGIN_GUI_E_DISCONNECTED;
+        if (gate->confirming) return SWPLUGIN_GUI_E_BUSY;
+        gate->confirming = true;
+        bool yes = false;
+        try { yes = askUser(topWindow, text); } catch (...) { yes = false; }
+        gate->confirming = false;
+        if (gate->closeRequested) {   // a WM_CLOSE came while it was open: close now, after the handler has returned
+            gate->closeRequested = false;
+            if (topWindow) PostMessageW(topWindow, WM_CLOSE, 0, 0);
+        }
+        if (gate->deferred) {
+            gate->deferred = false;
+            if (refreshPending && !*refreshPending && topWindow) { *refreshPending = true; PostMessageW(topWindow, refreshMessage, 1, 0); }
+        }
+        *accepted = yes ? 1u : 0u;
+        return SWPLUGIN_OK;
+    }
     SwResult do_call(const SwText* request, char* reply, uint32_t capacity, uint32_t* replyBytes) {
         if (replyBytes) *replyBytes = 0;
         if (!request || !reply || !replyBytes || request->size < sizeof(SwText) ||
             !request->data || !request->bytes || request->bytes > SWPLUGIN_GUI_MAX_REPLY_BYTES ||
             capacity < SWPLUGIN_GUI_MAX_REPLY_BYTES || memchr(request->data, 0, request->bytes)) return SWPLUGIN_E_INVALID;
+        // While the question is open the nested message loop runs, and it can reach the screen's own handlers; no request then.
+        if (gate && gate->confirming) return SWPLUGIN_GUI_E_BUSY;
         // The user's input gate applies to every request. Only server commands need a server connection.
         if (GetCurrentThreadId() != uiThread || !uiInputDispatch || !*uiInputDispatch || !visible) return SWPLUGIN_GUI_E_DISCONNECTED;
         if (ipcBusy && *ipcBusy) return SWPLUGIN_GUI_E_BUSY;
