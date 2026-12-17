@@ -608,7 +608,7 @@ private:
         const auto& q = c->host->relay.extOwnerCounters[c->slot->owner];
         out->samples = q.samples; out->no_template = q.noTemplate; out->idle = q.idle; out->heavy_not_zero = q.heavyNotZero;
         out->old = q.old; out->dropped = q.dropped; out->gone = q.gone; out->stale = q.stale; out->handback = q.handback;
-        out->empty_stops = 0; /* no runs since the 0.3.1 relay: an emptied history is simply not added from */ out->sent_entries = q.sentEntries;
+        out->empty_stops = c->host->relay.cnt.emptyStops; out->sent_entries = q.sentEntries;
         out->last_sent_age_ms = q.lastSentMs ? GetTickCount64() - q.lastSentMs : UINT64_MAX;
         return SWPLUGIN_OK;
     }

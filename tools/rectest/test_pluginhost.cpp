@@ -475,6 +475,18 @@ int main() {
         // A3 on the bytes B gets: the source is dropped; B's next native entry of V is flag 1 at its own X (D goes back at once)
         compat.action = "drop"; host.ipc("{\"cmd\":\"compat.run\"}");
         check(compat.lastResult == SWPLUGIN_OK && relay.srcs[88].extTick == 0, "drop_external: the source's history is gone");
+        const uint64_t stopsBefore = compat.counters.empty_stops;
+        compat.action = "counters"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(stopsBefore == 0 && compat.counters.empty_stops == 1,
+              "get_external_counters: empty_stops counts the run that ended with its source");
+        // a new source before B's stop went out, dropped again: B's run still owes the same one stop (not counted twice)
+        observe_native(relay, 555, 88, 116, 294, 0);   // the drop emptied the history: a native sample (to another peer) first
+        compat.action = "external"; compat.poseTick = 118; compat.poseX = 30; host.ipc("{\"cmd\":\"compat.run\"}");
+        const bool reheld = compat.lastResult == SWPLUGIN_OK && relay.srcs[88].extTick == 118;
+        compat.action = "drop"; host.ipc("{\"cmd\":\"compat.run\"}");
+        compat.action = "counters"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(reheld && relay.srcs[88].extTick == 0 && compat.counters.empty_stops == 1,
+              "get_external_counters: a run that already owes its stop is counted once");
         std::vector<uint8_t> nat = wire_ch2(120, wire_entry(88, 294, 0, 0));
         rec::Entry18 es[4]; rec::Walk18 w = rec::walk18(nat.data() + 8, (int)nat.size() - 8, es, 4);
         uint32_t cub = 0;

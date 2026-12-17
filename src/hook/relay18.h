@@ -11,7 +11,8 @@
 // hundreds of ticks.
 //
 // For every (recipient B, vehicle V) the server sends natively. No run state and no flags: each entry is decided on its
-// own, from the samples and the X values seen.
+// own, from the samples and the X values seen. The one exception is a vehicle fed by an external source (below), which
+// keeps a per-recipient run and uses flag = 1 at its start and its stop.
 //   relay   : another peer got a sample of V newer than B's newest, at least kMinSpacing ticks after it -> that sample
 //             goes to B on its per-tick type-8 frame (ch0), extrapolated the few ticks to the frame tick.
 //             X = the smallest X the server last gave any peer for V (B's own included).
@@ -104,6 +105,7 @@ struct Counters {
     uint64_t extNoTmpl = 0, extIdle = 0, extHeavy = 0, extOld = 0;   // external poses refused, by reason
     uint64_t extDropped = 0, extGone = 0, extStale = 0, extHandback = 0;
     uint64_t extStarts = 0;        // entries added with flag = 1 from an external source (a run's first)
+    uint64_t emptyStops = 0;       // external runs that came to owe a stop because their source ended (once per recipient and run)
     uint64_t extStops = 0;         // native entries that ended a run (flag = 1 when their X is far)
 };
 
@@ -166,7 +168,7 @@ inline bool ext_held(const State& st, uint32_t vid) {
 inline void ext_ended(State& st, uint32_t vid) {
     for (auto& [sid, ps] : st.peers) {
         auto it = ps.pairs.find(vid);
-        if (it != ps.pairs.end() && it->second.extOn) it->second.extEnd = true;
+        if (it != ps.pairs.end() && it->second.extOn && !it->second.extEnd) { it->second.extEnd = true; st.cnt.emptyStops++; }
     }
 }
 

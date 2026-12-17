@@ -86,6 +86,19 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 
 位置・オフセットは有限値に限られます。絶対位置は各軸 ±10,000,000 m、相対位置と世界オフセットは各軸 ±10,000 m、`trail_m` は 0〜10,000 m、四元数は単位長から 0.001 以内です。FOLLOW の対象は自分自身や別の見え方規則で隠す車両にできません。登録は所有者あたり128件、全体512件までです。失敗コードは `SWPLUGIN_E_INVALID`（形式・範囲）、`SWPLUGIN_E_PHASE`（許可外の段階）、`SWPLUGIN_E_OLD`（期限・世代）、`SWPLUGIN_E_CONFLICT`（別所有者または追従制約）、`SWPLUGIN_E_LIMIT`（上限）、`SWPLUGIN_E_UNSUPPORTED`（ABI 1.0）です。
 
+## 外部の位置（`put_external`）の中継
+
+`SWPLUGIN_CAP_EXTERNAL` を受けた DLL は、車両の世界位置を `put_external` で入れられます。本体の同期改善（`relay`）はそれを
+その車両の最新のサンプルとして使い、遠くの受け手へ次の形で届けます（設計は `目的と設計.md` §3.4「外部の源」）。
+
+- 外部の位置が 30 tick 以内に届いている間、受け手へ足すエントリと、その受け手への元のエントリの `X` は 5 です。
+  受け手ごとの最初の1件は `flag = 1` で、受け手の表示の遅れはすぐ 5 tick になります。この車両には予測を足しません。
+- 源が終わると（`drop_external`、`drop_all_external`、60 tick 位置が届かない、サーバーの位置に戻す、relay OFF、
+  プラグインのアンロードなど）、受け手への次の元のエントリの `X` が 10 を超えていれば `flag = 1` を付け、表示の遅れを
+  一度にサーバーの間隔へ戻します。`get_external_counters` の `empty_stops` は、源が終わったために受け手が中継をやめた回数
+  （本体全体。受け手と中継の1回ごとに1回）です。relay OFF でやめた分は数えません（源は終わっていないため）。
+- 見え方ルールのある車両は、外部の位置があっても中継しません。
+
 ## ABI の互換性
 
 現在のサーバー ABI は **1.1**、GUI ABI は **1.0** です。各 ABI で追加フィールドやコールバックは末尾に加えて、その ABI の minor を上げます。既存フィールドの配置・意味・所有権・呼出段階・順序を変える場合は該当する ABI の major を上げます。削除した値や意味を再利用しないでください。ABI を変更した場合はこの文書と `ipc-protocol.md` など関係するプロトコル文書を同時に更新してください。
@@ -117,6 +130,7 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 | `log`（警告が指定の段階でホストのログに届く） | `test_pluginhost.cpp` | `log: the plug-in's line reaches the host log at its level` |
 | `put_external`（取り込まれ、外部の最新標本になる） | `test_pluginhost.cpp` | `put_external: the pose becomes the vehicle's newest sample` |
 | `get_external_counters`（受理数の計上） | `test_pluginhost.cpp` | `get_external_counters: the accepted sample is counted` |
+| `get_external_counters`（`empty_stops`: 源が止まって受け手がやめた回数、1回の中継につき1回） | `test_pluginhost.cpp` | `get_external_counters: empty_stops counts the run that ended with its source`、`get_external_counters: a run that already owes its stop is counted once` |
 | `drop_external`（外部の履歴が消える） | `test_pluginhost.cpp` | `drop_external: the source's history is gone` |
 | 外部の送り手の最初の項目は flag 1、X 5 で、ブリッジされない（バイト） | `test_pluginhost.cpp` | `A2 (bytes): the source's first entry to B is flag 1 at X 5` |
 | 外部の送り手の残りの項目は flag 0、X 5（バイト） | `test_pluginhost.cpp` | `A2 (bytes): the rest of the run is flag 0 at X 5` |
