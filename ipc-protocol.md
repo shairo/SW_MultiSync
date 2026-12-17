@@ -136,6 +136,67 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 **`plugins[]`** は有効化順の項目、その後に失敗・隔離された候補が続く配列です。項目には `file`、取得できた場合は `id`・`name`・`version`・`abiMajor`・`abiMinor`、`state` と `reasonCode` があります。有効項目は登録済み `commands[]`、診断行 `rows:[{key,label,value}]`、プラグイン固有 `data{}`、設定ファイルの `{state,message}`、依存 `dependencies[]` を持ちます。`state` は `active`、`failed`、実行中に隔離した `disabled` です。失敗の機械判定は `reasonCode` を使います。`status.plugins[]` と `stats.get.plugins[]` の形は同じです。プラグインがない場合は空配列です。`data{}` と `rows` の中身は各プラグインの仕様（[plugin-api.md](plugin-api.md) の「公開されているプラグイン」）にあります。
 
+## `stats.get`
+
+`status` の内容に、`peers.get` の `peers[]` を足したものです。1回で両方ほしいときに使います。
+
+## `peers.get`
+
+DLL が見ているプレイヤー（Steam の接続先）の一覧です。
+
+```
+→ {"cmd":"peers.get"}
+← {"ok":true,"nowMs":99054375,"peers":[{"steamId":76561197994178477,"name":"","connected":true,
+   "firstSeenMs":99047000,"lastSeenMs":99054359,"lastTick":959341,
+   "sendCount":460,"sendBytes":19089,"sendFail":0,"sendFailBytes":0,"lastFailRc":0,
+   "recvCount":461,"recvBytes":16004,"injSends":0,"injBytes":0,"injRecords":0,
+   "type8":460,"walkFull":460,"walkPartial":0,"vehicles":0,"type3":461,"rwalkFull":461,"rwalkPartial":0,
+   "sync":{"clientTick":959308,"clientTps":62,"framesBehind":4,"tickLag":5,"hbMs":99053921},
+   "pos":[4097,9.45174,-5919.74],"posMs":99054343}]}
+```
+
+| 項目 | 内容 |
+|---|---|
+| `steamId` | SteamID64 |
+| `name` | ゲーム内のプレイヤー名。参加時の要求から取ります。DLL を入れる前に参加した人は、最初のチャットで分かるまで `""` |
+| `connected` | 接続中か。切断の合図（ch15）か、5 秒間通信がないと `false`。10 分以上通信がないと一覧から消えます |
+| `firstSeenMs` `lastSeenMs` | 最初と最後に通信した時刻（`nowMs` と比べる） |
+| `lastTick` | 最後に送ったワールド tick |
+| `sendCount` `sendBytes` | ゲーム自身がこの人に送り、Steam が受け付けた数とバイト数 |
+| `sendFail` `sendFailBytes` `lastFailRc` | Steam が送信を断った数、そのバイト数、最後の結果コード。送信待ちがいっぱいで断られると（25）ゲームが同じデータをすぐ送り直すので、これは実際の通信量ではありません |
+| `recvCount` `recvBytes` | この人から受けた数とバイト数 |
+| `injSends` `injBytes` `injRecords` | 同期改善で足した送信の数、バイト数、位置の数 |
+| `type8` `walkFull` `walkPartial` | この人への毎 tick の送信の数と、読み取れた / 途中までだった数 |
+| `type3` `rwalkFull` `rwalkPartial` | この人からの送信（msgType 3）の数と、読み取れた / 途中までだった数 |
+| `vehicles` | この人に位置が届いている車両の数 |
+| `pos[3]` `posMs` | プレイヤーの最後の位置（x, y, z）とその時刻。まだ分からなければ項目がありません |
+| `sync{…}` | クライアントが約1秒ごとに報告する同期の状態。最初の報告までは項目がありません |
+
+`sync` の中身：`clientTick`（クライアントが計算し終えた tick。参加直後の読み込み中は 0）、`clientTps`、
+`framesBehind`（ゲーム内のプレイヤー一覧の「+N f」と同じ）、`tickLag`（報告が届いた時点の `lastTick − clientTick`）、
+`hbMs`（報告の時刻。数秒以上古ければ当てにしない）。
+
+## `vehicles.get`
+
+サーバーがだれかに位置を送っている車両の一覧です。ゲームの車両位置の送信（msgType 18）から作っています。
+
+```
+→ {"cmd":"vehicles.get"}
+← {"ok":true,"nowMs":99054375,"vehicles":[{"id":16,"tick":12521,"pos":[4011.7,9.6,-5934.8],
+   "rot":[0,0.7,0,0.7],"bodies":8,"heavy":0,"srcGap":5,"group":16,
+   "feeds":[{"steamId":76561197994178477,"gap":5,"tick":12521,"relayed":false}]}]}
+```
+
+| 項目 | 内容 |
+|---|---|
+| `id` | 車両 ID |
+| `tick` | いちばん新しい位置のワールド tick |
+| `pos[3]` `rot[4]` | 車両の基準になるボディの位置（x, y, z）と向き（四元数 x, y, z, w） |
+| `bodies` `heavy` | ボディの数と、基準のボディの番号 |
+| `srcGap` | この車両がだれかに送られているいちばん細かい間隔（tick）。0 = どこでも止まっている |
+| `group` | スポーンのグループ ID（いくつかの車両を一度に出したとき共通）。DLL を入れてから出た車両だけ |
+| `feeds[]` | この車両の位置が届いている受け手 |
+
 `feeds[]` の中身：`steamId`、`gap`（その人への送信間隔＝距離の目安。16447 は停止中）、`tick`（その人への最後の位置の tick）、
 `relayed`（同期改善で中継中か）。見え方規則が関係する場合は `appearanceState` が `pending` / `applied` / `releasing`、確定済みの送信 tick が `appearanceTick` に入ります。すべての受け手から消えると、車両は一覧から消えます。
 
