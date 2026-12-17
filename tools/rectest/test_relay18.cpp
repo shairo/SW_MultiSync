@@ -327,6 +327,30 @@ static void ext_feed(State& st, uint32_t t) {
 static std::vector<uint8_t> nat294(State& st, const Params& p, uint64_t sid, uint32_t t) {   // a native entry of V at X 294
     return ch2(st, p, sid, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) }));
 }
+// A recipient the server already feeds at the finest cadence (X 5) gets nothing from an external source, even while the
+// source is fed every tick and the frame goes out before the native entry of the tick (as in a real session: 114641 on
+// 2026-12-18 got an added pose beside every native one, the same tick, and shook). Once the server's X to it widens,
+// the run starts at X 5 without flag 1: the client's D is already about 5, and flag 1 would make it drop the samples it
+// holds (the trail split on 2026-12-18 04:41, gone without it at 04:44).
+static void scenario_ext_near() {
+    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+    at(st, kB, 10);
+    const uint32_t TW = 400;                                    // the server's X to B widens from 5 to 30 here
+    for (uint32_t t = 0; t <= 700; t++) {
+        if (t >= 100) ext_feed(st, t);
+        type8(st, p, kB, t, ev, &ents);                        // the type-8 frame of the tick goes out first
+        if (t < TW ? t % 5 == 0 : t % 30 == 0)
+            ch2(st, p, kB, make_ch2(t, { make_entry(7, (uint16_t)(t < TW ? 5 : 30), 0, 1, posx(t), 10, 0) }));
+    }
+    int nearAdds = 0, farAdds = 0, firstFlag = -1;
+    for (size_t i = 0; i < ev.size(); i++) {
+        if (ev[i].vid != 7) continue;
+        if (ev[i].tick < TW) nearAdds++;
+        else { if (farAdds == 0 && i < ents.size()) firstFlag = ents[i][7]; farAdds++; }
+    }
+    check(nearAdds == 0, "near: nothing added from the external source while the server's X to B is 5");
+    check(farAdds > 0 && firstFlag == 0, "near: once the server's X to B widens, the run starts without flag 1 (D is already about 5)");
+}
 // A2 + A3 + A4 on the bytes: a run (X 5, its first entry flag 1, native X 5), no bridge, the stop (flag 1 once) on the
 // next native entry after drop_external, and Steam's refusal of that copy takes the stop back.
 static void scenario_ext_run() {
@@ -444,10 +468,12 @@ static void scenario_ext_stop_near() {
         if (t == 588) ch2(st, p, kB, make_ch2(588, { make_entry(7, 5, 0, 1, posx(588), 10, 0) }));   // ends the run: X 5, no flag
         type8(st, p, kB, t, ev, &ents);
     }
-    // the first entry after B's native at 588 (the run's stop) must start a run again: flag 1
+    // the first entry after B's native at 588 (the run's stop) must start a run again. B's client never got the stop,
+    // so its D is still about 5: flag 0 (flag 1 would make it drop its samples and jump)
     size_t first = ev.size();
     for (size_t i = 0; i < ev.size(); i++) if (ev[i].vid == 7 && ev[i].tick > 588 && (first == ev.size() || ev[i].tick < ev[first].tick)) first = i;
-    check(first < ev.size() && ents[first][7] == 1, "relay back on while the source feeds V: the run starts again with flag 1");
+    check(first < ev.size(), "relay back on while the source feeds V: the run starts again");
+    check(first < ev.size() && ents[first][7] == 0, "relay back on while the source feeds V: D is about 5, no flag");
 }
 
 // The source is dropped at 700, then fed again from 710 (a native of A came first, which gives the history back): the
@@ -465,7 +491,8 @@ static void scenario_ext_reacquire() {
     }
     size_t first = ev.size();
     for (size_t i = 0; i < ev.size(); i++) if (ev[i].vid == 7 && ev[i].x == 5 && ev[i].tick >= 705 && (first == ev.size() || ev[i].tick < ev[first].tick)) first = i;
-    check(first < ev.size() && ents[first][7] == 1, "re-acquired source: the new run starts with flag 1");
+    check(first < ev.size(), "re-acquired source: the new run starts");
+    check(first < ev.size() && ents[first][7] == 0, "re-acquired source: D is about 5, no flag");
 }
 
 // The same, for the other ways the source ends: stale (no sample for 60+ ticks), handback (a native of A, no source fed for
@@ -486,7 +513,12 @@ static void scenario_ext_reacquire_kinds() {
         }
         size_t first = ev.size();
         for (size_t i = 0; i < ev.size(); i++) if (ev[i].vid == 7 && ev[i].x == 5 && ev[i].tick >= 600 && (first == ev.size() || ev[i].tick < ev[first].tick)) first = i;
-        check(first < ev.size() && ents[first][7] == 1, "re-acquired after stale / handback / idle: the new run starts with flag 1");
+        check(first < ev.size(), "re-acquired after stale / handback / idle: the new run starts");
+        // B's D: the run left it at 5, then B gets V's relayed natives at X 294 (from 600; with handback also from 588),
+        // which pull D up at 0.1 % a tick. At 610 it is about 7.9 (stale, idle): no flag. With handback it is about 11,
+        // above 2 * kMinSpacing: flag 1 brings it back to 5 at once.
+        check(first < ev.size() && ents[first][7] == (how == 1 ? 1 : 0),
+              "re-acquired after stale / handback / idle: flag 1 only when B's D has crept above 10");
     }
 }
 
@@ -505,7 +537,7 @@ static void scenario_ext_prune_keeps_stop() {
 static int run_unit_tests() {
     scenario_relay(true); scenario_relay(false); scenario_min_x(); scenario_equal(); scenario_steady_sparse();
     scenario_bridge(); scenario_guards(); scenario_off(); scenario_removal_idle(); scenario_caps(); scenario_same_tick();
-    scenario_ext_run(); scenario_ext_append_rollback(); scenario_ext_stop_kinds(); scenario_ext_stop_near(); scenario_ext_no_bridge();
+    scenario_ext_near(); scenario_ext_run(); scenario_ext_append_rollback(); scenario_ext_stop_kinds(); scenario_ext_stop_near(); scenario_ext_no_bridge();
     scenario_ext_reacquire(); scenario_ext_reacquire_kinds(); scenario_ext_prune_keeps_stop();
     printf("unit scenarios: %s\n", g_fail ? "FAILED" : "all ok");
     return g_fail;

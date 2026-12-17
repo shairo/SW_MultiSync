@@ -91,8 +91,11 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 `SWPLUGIN_CAP_EXTERNAL` を受けた DLL は、車両の世界位置を `put_external` で入れられます。本体の同期改善（`relay`）はそれを
 その車両の最新のサンプルとして使い、遠くの受け手へ次の形で届けます（設計は `目的と設計.md` §3.4「外部の源」）。
 
-- 外部の位置が 30 tick 以内に届いている間、受け手へ足すエントリと、その受け手への元のエントリの `X` は 5 です。
-  受け手ごとの最初の1件は `flag = 1` で、受け手の表示の遅れはすぐ 5 tick になります。この車両には予測を足しません。
+- サーバーがその受け手へ最も細かい間隔（`X` 5）で送っていて遅れていない間は、外部の位置を足しません（元の位置だけが届きます）。
+- それ以外の受け手には、外部の位置が 30 tick 以内に届いている間、足すエントリと、その受け手への元のエントリの `X` を 5 にします。
+  受け手ごとの最初の1件は、受け手の表示の遅れが 10 tick を超えているときだけ `flag = 1` にし、遅れをすぐ 5 tick にします。
+  近くでゲームの位置を細かく受けていた受け手（遅れがもう 5 tick ほど）には付けません。`flag = 1` はクライアントに
+  持っているサンプルを捨てさせるので、付けるとその瞬間に車両が飛びます（ミサイルの煙の線が分かれます）。この車両には予測を足しません。
 - 源が終わると（`drop_external`、`drop_all_external`、60 tick 位置が届かない、サーバーの位置に戻す、relay OFF、
   プラグインのアンロードなど）、受け手への次の元のエントリの `X` が 10 を超えていれば `flag = 1` を付け、表示の遅れを
   一度にサーバーの間隔へ戻します。`get_external_counters` の `empty_stops` は、源が終わったために受け手が中継をやめた回数
@@ -135,8 +138,10 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 | 外部の送り手の最初の項目は flag 1、X 5 で、ブリッジされない（バイト） | `test_pluginhost.cpp` | `A2 (bytes): the source's first entry to B is flag 1 at X 5` |
 | 外部の送り手の残りの項目は flag 0、X 5（バイト） | `test_pluginhost.cpp` | `A2 (bytes): the rest of the run is flag 0 at X 5` |
 | 外部の送り手が消えた後の、受け手の次の自前の項目は flag 1、自分の X（バイト） | `test_pluginhost.cpp` | `A3 (bytes): B's next native entry of V is flag 1 at its own X` |
-| 外部の送り手の走行（X 5、最初 flag 1、停止時 flag 1 は一度だけ） | `test_relay18.cpp` | `run: every added entry of V carries X 5 and is not bridged`、`run: the first added entry is flag 1, the others flag 0`、`stop: B's next native entry of V is flag 1 at its X` |
+| 外部の送り手の走行（X 5、遅れが大きい受け手への最初は flag 1、停止時 flag 1 は一度だけ） | `test_relay18.cpp` | `run: every added entry of V carries X 5 and is not bridged`、`run: the first added entry is flag 1, the others flag 0`、`stop: B's next native entry of V is flag 1 at its X` |
 | Steam が断った、または Steam に渡らなかった ch2 のコピーの停止は、次の元のエントリでもう一度送る（`ch2_sent`、`dllmain.cpp` が送信の結果で呼ぶ） | `test_relay18.cpp` | `refused copy: the stop is sent again`、`copy not handed to Steam: the stop is sent again`、`stop: sent once, the native entry after it is flag 0` |
+| 実際のキャプチャで、動くすべての車両に外部の位置を入れた再生（最も細かい間隔の受け手には足さない、X 5、走りの始めは遅れが大きいときだけ flag 1、止めの flag 1、出力のハッシュ） | `test_relay18_ext.cpp`（`relay_baseline.sh`） | `check near`、`x`、`start`、`stop`、`bytes` が 0、`relay_ext_*.dump` のハッシュ |
+| 外部の位置があっても、サーバーが最も細かい間隔（X 5）で送っている受け手には足さない。間隔が広がると走り始める（遅れは 5 tick ほどなので flag 1 は付けない） | `test_relay18.cpp` | `near: nothing added from the external source while the server's X to B is 5`、`near: once the server's X to B widens, the run starts without flag 1 (D is already about 5)` |
 | 送り手が静かな間（held・未供給）はブリッジしない | `test_relay18.cpp` | `held, not fed: no bridged entry for the externally fed vehicle`、`held, not fed: nothing added while the source is quiet` |
 | `on_tick` が時計と世代を受け取る | `test_pluginhost.cpp` | `on_tick: the plug-in gets the tick and its generation` |
 | `on_world_reset` が理由・新 tick・世代を受け取る | `test_pluginhost.cpp` | `on_world_reset: the plug-in gets the reason, the new tick and the generation` |

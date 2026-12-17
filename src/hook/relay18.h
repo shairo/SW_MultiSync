@@ -597,6 +597,10 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         const T18Dense& h = sit->second.hist;
         int32_t since = (int32_t)(tick - newest_of(pr));
         if (since < kMinSpacing) continue;
+        // An external source is for recipients the server feeds coarsely. One it already feeds at the finest cadence, and
+        // not late, gets the server's own entries only: an external pose beside them (the same tick, a few cm and a few
+        // ticks off) makes the vehicle shake (as before the 0.3.1 merge, and as the 0x81 relay with relayMinGap).
+        if (sit->second.extTick != 0 && pr.natX <= kMinSpacing && since <= pr.natX) continue;
         const bool held = sit->second.extTick != 0;           // an external source feeds V (its X and flag rules apply)
         if ((int32_t)(h.s[1].tick - newest_of(pr)) > 0) {   // relay: a newer sample went to another peer
             cands.push_back({ vid, since, held ? (uint16_t)kMinSpacing : min_nat_x(st, vid), false });
@@ -629,9 +633,12 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         const Src& s = st.srcs[c.vid];
         std::vector<uint8_t> ent;
         if (!build_entry(s.hist, tick, c.x, ent)) { st.cnt.noEntry++; continue; }
-        // A run's first entry from an external source is flag 1 (D = its X at once); the rest of the run is flag 0.
         const bool ext = s.extTick != 0;
-        const uint8_t flag = ext && (!pr.extOn || pr.extEnd) ? 1 : 0;
+        // A run's first entry from an external source is flag 1 only when the client's D is far above the source's cadence
+        // (the recipient was fed coarsely): flag 1 makes the client drop the samples it holds, which shows the vehicle
+        // jumping (a missile's trail splits) when it hands over from a close native feed whose D is already about X.
+        const double dNow = pr.hasD ? d_at(pr, tick) : pr.hasNat ? (double)pr.natX : 0.0;   // no sample yet: its first sets D itself
+        const uint8_t flag = ext && (!pr.extOn || pr.extEnd) && dNow > 2.0 * kMinSpacing ? 1 : 0;
         ent[7] = flag;
         uint32_t sz = (uint32_t)ent.size();
         if (total + sz > kMaxAppendBytes) continue;            // does not fit beside the others: a smaller one still may

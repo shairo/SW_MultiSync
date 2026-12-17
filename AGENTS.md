@@ -61,13 +61,15 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
   control-plane note below.
 - `tools/swcap/` — offline analyzer; `tools/rectest/` — `test_rec` applies `rec.h` to real captures
   (type-8 and msgType 18 walk rates); `test_relay18` replays `relay18.h` over a capture and checks
-  every added / rewritten entry (must print `RESULT: ok`); `test_appearance` covers transactional appearance edits;
+  every added / rewritten entry (must print `RESULT: ok`); `test_relay18_ext` replays it with an external source
+  (a plug-in's `put_external`) for every moving vehicle and checks the external path (no entry beside a finest-cadence
+  native feed, X 5, flag 1 at a run's start and stop); `test_appearance` covers transactional appearance edits;
   `test_t18` checks `debug.t18` edits;
   `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring; `test_dist` pairs 0x81
   dETA with recipient-vehicle distance (old captures only, see protocol/sync.md). GUI plug-in checks
   use `test_swplugin_gui_abi.c` and `test_plugin_gui_host.cpp`, launched by
   `tools/rectest/plugin_gui_tests.bat`; plug-in loading, dependencies and config files use the test plug-ins
-  of `test_badplugin.cpp` through `tools/rectest/plugin_dllload.bat`; `relay_baseline.sh` compares `test_relay18` dumps. Build each from a
+  of `test_badplugin.cpp` through `tools/rectest/plugin_dllload.bat`; `relay_baseline.sh` compares `test_relay18` and `test_relay18_ext` dumps. Build each from a
   vcvars64 shell: `cl /std:c++17 /O2 /EHsc /utf-8 /Fe:build\test_x.exe tools\rectest\test_x.cpp`.
 - Server tag numbering changed twice (protocol.md top): captures from the 2026-11 update up to game v1.15.27 need
   `--pre1528`, captures from before the 2026-11 update need `--legacy`, on every `swcap` command and `test_*` tool.
