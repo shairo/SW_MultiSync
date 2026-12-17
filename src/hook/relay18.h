@@ -2,26 +2,37 @@
 // the DLL runs (dllmain.cpp Hooked_Send). Design: 目的と設計.md §3.4.
 //
 // The client keeps a sample queue per vehicle, renders `D` ticks behind the newest sample (D drifts toward the X of the
-// samples; flag=1 sets D = X at once) and extrapolates at most 30 ticks past the newest sample: a longer hole freezes
-// the vehicle until the next sample, which then jumps. The server sends a far vehicle every X ticks (up to 720), and X
-// can jump from 5 to ~600 at once when the recipient moves away fast, so far vehicles freeze and lag.
+// samples, 0.1 % a frame; flag=1 sets D = X at once) and extrapolates at most 30 ticks past the newest sample: a longer
+// hole freezes the vehicle until the next sample, which then jumps.
 //
-// For every (recipient B, vehicle V) the server sends natively, on B's per-tick type-8 frame (ch0):
-//   1. real    : a sample of V newer than B's newest (it went to another peer) and at least `gap` ticks since B's newest
-//                -> that sample (extrapolated the few ticks to the frame tick)
-//   2. predict : no such sample, and kPredictAfter ticks since B's newest -> V predicted from its two newest real samples
-//                (never from predicted ones). Not when the newest is older than kMaxNativeGap (the server's longest
-//                cadence: it should have sent one), nor across a jump faster than kMaxSpeed (a teleport / map wrap).
-//   Entries carry X = gap. The first one of a run has flag=1 (D = gap at once); while a run is on, the X of V's native
-//   entries to B is set to gap as well, so the server's large X does not pull D back up.
-//   Stop (relay off, nothing to send any more, V idle): nothing is added; V's next native entry to B goes out with its own
-//   X and flag=1 (D = the server's cadence at once) when that X is above 2 x gap, so the client does not freeze-and-jump
-//   while its D creeps up.
+// The server sends vehicle V to each peer p when the ticks since its last send to p reach interval(distance(p, V)) =
+// clamp(0.1 d - 6, 5, 720) (checked every tick with the current distance; a vehicle that barely moves is skipped), and
+// carries that interval as X. So a peer near V gets it often, a far one rarely, and one receding fast gets nothing for
+// hundreds of ticks.
+//
+// For every (recipient B, vehicle V) the server sends natively. No run state and no flags: each entry is decided on its
+// own, from the samples and the X values seen.
+//   relay   : another peer got a sample of V newer than B's newest, at least kMinSpacing ticks after it -> that sample
+//             goes to B on its per-tick type-8 frame (ch0), extrapolated the few ticks to the frame tick.
+//             X = the smallest X the server last gave any peer for V (B's own included).
+//   rewrite : V's native entries to B carry that smallest X too (when it is below theirs), so B's D follows the densest
+//             source rather than its own far feed.
+//   bridge  : no newer sample, and B's newest is about to be kMaxHole ticks past its estimated D (dEst, the client's D
+//             replayed from the X values B got) -> one entry predicted from V's two newest real samples, so the client
+//             does not freeze. X = the smallest interval() over the peers by their current distance (0x2F) to V.
+//             Not for a vehicle at rest, nor from a sample older than kMaxNativeGap, nor across a jump.
+//
+// External sources (plug-ins, see pluginhost.h): a plug-in may supply V's world pose (observe_external). That pose becomes
+// the newest real sample of V's history, so relay and bridge use it like a native sample of another peer. The history
+// stays external while the external feed is fresh (kExtFedTicks); a vehicle with no external sample for kExtStaleTicks
+// is dropped. Appearance rules (appearance.h) own their vehicles: the relay neither appends nor rewrites them.
 //
 // All calls run under the DLL's g_cs.
 //   observe + rewrite : on_ch2()      every ch2 msgType 18 frame that walks fully, to any peer
+//   peer position     : on_peer_pos() every client 0x2F (world position of the peer's player)
 //   removals          : on_type8()    every fully walked type-8 frame (0x2C gone for that peer, 0x38 despawned)
 //   append            : apply_type8() the type-8 frame of a recipient, appends at most one msgType 18 message
+//   external pose     : observe_external() / drop_external() / drop_all_external() (plug-in host)
 //   reset             : reset_peer()  on ch15 close / join
 #pragma once
 #include <cstdint>
@@ -38,50 +49,53 @@
 namespace relay18 {
 
 constexpr int32_t  kMaxHole        = 30;    // the client extrapolates this far past its newest sample, then freezes
-constexpr int32_t  kPredictAfter   = 26;    // predict once B's newest sample is this old (frames to a peer are 1..4 ticks apart)
+constexpr int32_t  kBridgeMargin   = 5;     // bridge this many ticks before the freeze (frames to a peer are 1..4 ticks apart)
+constexpr double   kDRate          = 0.001; // the client's D moves this share of (X - D) a tick (0.1 % a frame, ~1 frame a tick)
 constexpr int32_t  kMaxNativeGap   = 720;   // the server's longest cadence: a newest real sample older than this is not used
 constexpr double   kMaxSpeed       = 40.0;  // m/tick between the two samples; faster = a jump (teleport, map wrap), not motion
-constexpr int      kMaxGap         = 30;    // Params::gap range 1..30
+constexpr int32_t  kMinSpacing     = 5;     // least ticks between samples to a recipient (the server's own finest cadence)
 constexpr uint32_t kMaxAppendBytes = 4096;  // bytes added to one type-8 frame
 constexpr int      kMaxFrameEnt    = 512;   // entries of one ch2 frame we are willing to walk (more: frame left alone)
 constexpr int32_t  kPruneTicks     = 3750;  // idle pairs / sources are dropped after this (1 minute)
+constexpr int32_t  kRelayedTicks   = 720;   // a pair counts as relayed (status, vehicles.get) this long after an added entry
 constexpr uint16_t kIdleX          = 16447; // X of the server's entries for a vehicle at rest (flag 1)
 // An external source is preferred for this many ticks after its latest sample.
-constexpr int32_t  kExtFedTicks  = 30;
-// External history with no sample for this many ticks is dropped; recipient runs end on their next native entry.
-constexpr int32_t  kExtStaleTicks = 60;
+constexpr int32_t  kExtFedTicks    = 30;
+// External history with no sample for this many ticks is dropped; the recipients stop getting the vehicle from it.
+constexpr int32_t  kExtStaleTicks  = 60;
 constexpr uint32_t kMaxExternalOwners = 16;
 
 struct Params {
     bool enabled = false;          // `relay`
-    int  gap = 5;                  // Cfg::gap: least spacing of added entries and their X (1..30)
     int  budgetWindow = 60;        // per-recipient budget window (ticks)
     int  capKbpsPerPeer = 2000;    // per-recipient bandwidth cap (kbit/s)
 };
-inline int gap_of(const Params& p) { return p.gap < 1 ? 1 : p.gap > kMaxGap ? kMaxGap : p.gap; }
+// The server's send interval to a peer `d` metres from the vehicle (protocol/sync.md, distance LOD).
+inline int32_t interval_for(double d) {
+    double v = 0.1 * d - 6;
+    return v <= 5 ? 5 : v >= 720 ? 720 : (int32_t)lround(v);
+}
+// Bytes a recipient may take in one budget window (per-recipient cap).
 inline uint64_t budget_cap(const Params& p) {
     const int window = p.budgetWindow < 1 ? 1 : p.budgetWindow;
     return (uint64_t)(p.capKbpsPerPeer < 0 ? 0 : p.capKbpsPerPeer) * 1000 / 8 * (uint64_t)window / 60;
 }
 
 struct Counters {
-    uint64_t pairsStarted = 0, pairsStopped = 0, snapsStart = 0, snapsStop = 0;
-    uint64_t entriesAdded = 0, entriesReal = 0, entriesPredicted = 0, bytesAdded = 0, msgs = 0;
-    uint64_t ch2Rewrites = 0;      // native entries whose X was set to gap
+    uint64_t entriesAdded = 0, entriesRelayed = 0, entriesBridged = 0, bytesAdded = 0, msgs = 0;
+    uint64_t ch2Rewrites = 0;      // native entries whose X was lowered to the smallest source X
     uint64_t ch2Frames = 0;        // ch2 frames edited
     uint64_t refusedAppends = 0;   // type-8 append refused (state left as it was; retried next tick)
     uint64_t rollbacks = 0;        // frames with added entries that Steam refused (state taken back)
     uint64_t budgetSkips = 0;      // entry held back by the per-recipient cap
-    uint64_t noPrediction = 0;     // a prediction was due but not possible (one sample, too old, a jump)
+    uint64_t noEntry = 0;          // an entry was due but could not be built (one sample, too old, a jump)
     uint64_t deferredSameTick = 0; // entry held one tick: a native entry already went to the recipient at this tick
     uint64_t idleResets = 0;       // a vehicle went idle (X = 16447): its samples restart
     uint64_t removed = 0;          // pairs dropped on 0x2C / 0x38
     uint64_t nativeEntries = 0;
-    uint64_t stopWhy[4] = { 0, 0, 0, 0 };   // stops by reason: 1 relay off, 2 nothing to send, 3 vehicle idle
-    uint64_t extSamples = 0;
-    uint64_t extNoTmpl = 0, extIdle = 0, extHeavy = 0, extOld = 0;
+    uint64_t extSamples = 0;       // external poses accepted
+    uint64_t extNoTmpl = 0, extIdle = 0, extHeavy = 0, extOld = 0;   // external poses refused, by reason
     uint64_t extDropped = 0, extGone = 0, extStale = 0, extHandback = 0;
-    uint64_t emptyStops = 0;       // runs ended because their vehicle's history was emptied
 };
 
 struct ExternalCounters {
@@ -102,14 +116,14 @@ struct Src {                                                     // one vehicle,
 };
 struct Pair {                                                    // one (recipient, vehicle)
     uint32_t vid = 0;
-    bool hasNat = false; uint16_t natX = 0; uint32_t natTick = 0;   // the server's own last entry to this recipient
+    bool hasNat = false; uint16_t natX = 0; uint32_t natTick = 0;   // the server's own last entry to this recipient (its X)
     bool hasAdded = false; uint32_t lastAdded = 0;                  // our last added entry
-    bool active = false;                            // a run is on (its first entry went out with flag=1)
-    bool stopPending = false; uint8_t stopWhy = 0;   // end the run on the next native entry
+    bool hasD = false; double d = 0; uint16_t dX = 0; uint32_t dTick = 0;   // the client's D as estimated at dTick, drifting to dX
     uint64_t added = 0;
 };
 struct PeerState {
     std::map<uint32_t, Pair> pairs;
+    bool hasPos = false; double pos[3] = { 0, 0, 0 };   // the peer's player, from its newest 0x2F
     uint32_t budgetWin = 0; uint64_t budgetUsed = 0; bool budgetInit = false;
     // The pairs as they were before the last commit, so a send Steam refuses can be taken back (rollback()).
     std::vector<std::pair<uint32_t, Pair>> undo; uint64_t undoBytes = 0; uint32_t undoTick = 0; bool hasUndo = false;
@@ -122,10 +136,11 @@ struct State {
     Counters cnt;
     ExternalCounters extOwnerCounters[kMaxExternalOwners + 1];
     uint32_t lastPrune = 0; bool pruneInit = false;
+    uint32_t lastTick = 0;                                       // newest frame tick seen (status only)
 };
 
 inline void reset_world(State& st) {
-    st.srcs.clear(); st.peers.clear(); st.lastPrune = 0; st.pruneInit = false;
+    st.srcs.clear(); st.peers.clear(); st.lastPrune = 0; st.pruneInit = false; st.lastTick = 0;
 }
 
 // Appearance additions share the same recipient window as relay18. The hook holds g_cs
@@ -160,7 +175,7 @@ enum ExternalResult { kExternalAccepted, kExternalNoTemplate, kExternalIdle, kEx
                       kExternalOld, kExternalConflict, kExternalInvalidOwner };
 
 // One entry of an appended message, as the test sees it.
-struct Added { uint32_t vid; uint16_t x; uint8_t flag; bool predicted; uint32_t bytes; int32_t age; };   // age: frame tick - newest real sample
+struct Added { uint32_t vid; uint16_t x; bool bridged; uint32_t bytes; int32_t age; };   // age: frame tick - newest real sample
 
 // Tick of the newest sample the recipient has for the pair (native or added).
 inline uint32_t newest_of(const Pair& pr) {
@@ -170,6 +185,46 @@ inline uint32_t newest_of(const Pair& pr) {
 // A native entry with a real cadence (1..720). Idle entries (X = 16447) and others are not samples.
 inline bool usable_sample(const rec::Entry18& e) { return e.gap >= 1 && e.gap <= 720; }
 
+// The client's D for the pair at `tick` (D drifts toward the newest X; dTick is never ahead of a frame tick).
+inline double d_at(const Pair& pr, uint32_t tick) {
+    if (!pr.hasD) return 0;
+    int32_t dt = (int32_t)(tick - pr.dTick);
+    return dt <= 0 ? pr.d : pr.dX + (pr.d - pr.dX) * pow(1.0 - kDRate, dt);
+}
+// The recipient got an entry with X = `x` (flag = the server's flag 1, which sets D = X) at `tick`.
+inline void d_got(Pair& pr, uint32_t tick, uint16_t x, bool flag) {
+    if (x < 1 || x > 720) { pr.hasD = false; return; }          // idle: D restarts with the next sample
+    if (!pr.hasD || flag) pr.d = x;                             // the first sample of a vehicle: D = its X (assumed)
+    else pr.d = d_at(pr, tick);
+    pr.hasD = true; pr.dX = x; pr.dTick = tick;
+}
+
+// The smallest X the server last gave any peer for vehicle `vid` (720 when none is known).
+inline uint16_t min_nat_x(const State& st, uint32_t vid) {
+    uint16_t best = 720;
+    for (const auto& [sid, ps] : st.peers) {
+        auto q = ps.pairs.find(vid);
+        if (q != ps.pairs.end() && q->second.hasNat && q->second.natX >= 1 && q->second.natX < best) best = q->second.natX;
+    }
+    return best;
+}
+// The smallest send interval over the peers that get vehicle `vid`, by their current distance to it (`vpos`); a peer
+// whose position is not known yet counts with the X the server last gave it.
+inline uint16_t min_dist_x(const State& st, uint32_t vid, const double vpos[3]) {
+    int32_t best = 720;
+    for (const auto& [sid, ps] : st.peers) {
+        auto q = ps.pairs.find(vid);
+        if (q == ps.pairs.end() || !q->second.hasNat) continue;
+        int32_t v;
+        if (ps.hasPos) {
+            double d2 = 0; for (int c = 0; c < 3; c++) { double w = ps.pos[c] - vpos[c]; d2 += w * w; }
+            v = interval_for(sqrt(d2));
+        } else v = q->second.natX >= 1 && q->second.natX <= 720 ? q->second.natX : 720;
+        best = (std::min)(best, v);
+    }
+    return (uint16_t)best;
+}
+
 // Quaternion helpers, (x, y, z, w).
 inline void q_mul(const double a[4], const double b[4], double o[4]) {
     o[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
@@ -178,7 +233,8 @@ inline void q_mul(const double a[4], const double b[4], double o[4]) {
     o[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
 }
 // The vehicle's entry at frame tick `tick` with X = `x`, from its two newest real samples: the heavy body (world pose)
-// moved on at the samples' velocity and turned at their angular velocity; the other bodies keep their newest relative
+// moved on at the samples' velocity and turned at their angular velocity (the few ticks from the newest sample to the
+// frame); the other bodies keep their newest relative
 // poses (目的と設計.md §4 invariant 5). Age 0 = the newest sample itself. False when no usable motion is known.
 inline bool build_entry(const T18Dense& d, uint32_t tick, uint16_t x, std::vector<uint8_t>& out) {
     if (d.n < 1 || d.tmpl.empty()) return false;
@@ -221,8 +277,8 @@ inline bool build_entry(const T18Dense& d, uint32_t tick, uint16_t x, std::vecto
     return true;
 }
 
-// The two newest samples differ (the heavy body moved or turned): only then is there anything to predict. One sample
-// (a far vehicle sent once) or two equal ones look the same frozen or not.
+// The two newest samples differ (the heavy body moved or turned): only then is there anything to bridge. A vehicle at
+// rest looks the same frozen or not.
 inline bool moving(const T18Dense& d) {
     if (d.n < 2) return false;
     const T18Pose &p0 = d.s[0].bodies[d.heavy], &p1 = d.s[1].bodies[d.heavy];
@@ -305,29 +361,19 @@ inline ExternalResult observe_external(State& st, uint32_t owner, uint32_t vid, 
     return kExternalAccepted;
 }
 
-// The caller's external poses of `vid` are no longer to be used: empty the history so nothing is predicted from them.
-// The running pairs of `vid` end on their next native entry (its own X, flag=1 when far: the client's delay goes back to
-// the server's cadence at once). Called when the vehicle's history is emptied: without it a run would go on rewriting
-// the native X to gap with nothing to add between them, and the client would freeze and jump.
-inline void stop_runs(State& st, uint32_t vid) {
-    for (auto& [sid, ps] : st.peers) {
-        auto it = ps.pairs.find(vid);
-        if (it != ps.pairs.end() && it->second.active && !it->second.stopPending) { it->second.stopPending = true; it->second.stopWhy = 2; }
-    }
-}
+// The caller's external poses of `vid` are no longer to be used: empty the history, so nothing is added from them. The
+// recipients then get the vehicle natively again (apply_type8 skips a vehicle with no history).
 inline void drop_external(State& st, uint32_t owner, uint32_t vid) {
     auto it = st.srcs.find(vid);
     if (it == st.srcs.end() || it->second.extTick == 0 || it->second.extOwner != owner) return;
     it->second.hist.n = 0; it->second.extTick = 0; it->second.extOwner = 0;
     st.cnt.extDropped++;
     if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].dropped++;
-    stop_runs(st, vid);
 }
 inline void drop_all_external(State& st, uint32_t owner) {
     for (auto& [vid, s] : st.srcs) if (s.extTick != 0 && s.extOwner == owner) {
         s.hist.n = 0; s.extTick = 0; s.extOwner = 0; st.cnt.extDropped++;
         if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].dropped++;
-        stop_runs(st, vid);
     }
 }
 
@@ -338,7 +384,7 @@ inline void prune(State& st, uint32_t tick) {
     for (auto& [sid, ps] : st.peers)
         for (auto qit = ps.pairs.begin(); qit != ps.pairs.end();) {
             const Pair& q = qit->second;
-            if (!q.active && (int32_t)(tick - newest_of(q)) > kPruneTicks) qit = ps.pairs.erase(qit);
+            if ((int32_t)(tick - newest_of(q)) > kPruneTicks) qit = ps.pairs.erase(qit);
             else ++qit;
         }
     for (auto sit = st.srcs.begin(); sit != st.srcs.end();) {
@@ -348,59 +394,52 @@ inline void prune(State& st, uint32_t tick) {
     }
 }
 
-inline void end_run(State& st, Pair& pr, uint8_t why, bool snapped) {
-    pr.active = false; pr.stopPending = false; pr.hasAdded = false;
-    st.cnt.pairsStopped++; if (snapped) st.cnt.snapsStop++;
-    if (why < 4) st.cnt.stopWhy[why]++;
-}
-// A vehicle a plug-in appearance rule drives (e.g. FakeMissile's fake): appearance.h alone decides what every recipient is
+// A vehicle an appearance rule drives (e.g. FakeMissile's fake): appearance.h alone decides what every recipient is
 // shown, so the relay neither appends its real pose nor rewrites its native entries. appearance.h edits the fake only
 // when it is due, so a real pose the relay appended between those edits would show the fake back at its parking spot
-// (0.2.x overwrote every fake record last, the relay's included). A run of the fake is left as it is, not ended: the
-// rule may be gone before appearance.h ever snapped the fake, and then the run's own stop snap is still owed.
+// (0.2.x overwrote every fake record last, the relay's included).
 inline bool appearance_owned(const State& st, uint32_t vid) { return st.appearances.rules.count(vid) != 0; }
 
 // ch2 msgType 18 frame to `sid` (`frame` = transport header + body, `es`/`n` = its entries, walked fully by the caller).
-// Observes, then edits a COPY for the recipient's runs: X = gap on running pairs' entries, and the stop (flag=1 with the
-// entry's own X) on pairs whose run ends. Returns the copy (caller frees), or nullptr when nothing changes.
+// Observes, then (relay on) edits a COPY: the X of each entry is lowered to the smallest X the server last gave any peer
+// for that vehicle. Poses, flags and lengths stay. Returns the copy (caller frees), or nullptr when nothing changes.
+// Either way the recipient's D estimate takes the X that goes out.
 inline uint8_t* on_ch2(State& st, const Params& p, uint64_t sid, const uint8_t* frame, uint32_t cub,
                        const rec::Entry18* es, int n, uint32_t& outcub, bool rewrite = true) {
     const uint8_t* body = frame + 8; int blen = (int)cub - 8;
     uint32_t tick = rec::U32(body, blen, 8);
+    st.lastTick = tick;
     observe(st, sid, tick, body, es, n);
     prune(st, tick);
-    if (!rewrite) return nullptr;                          // observe only (a debug.t18 run is armed for this peer)
     PeerState& ps = st.peers[sid];
-    const uint16_t g = (uint16_t)gap_of(p);
-    struct Edit { int i; bool setX; bool setFlag; };
-    std::vector<Edit> edits;
+    std::vector<uint16_t> xs(n);
+    bool any = false;
     for (int i = 0; i < n; i++) {
-        auto pit = ps.pairs.find(es[i].vehicleId);
-        if (pit == ps.pairs.end() || !pit->second.active) continue;
-        Pair& pr = pit->second;
-        if (appearance_owned(st, es[i].vehicleId)) continue;
-        if (!usable_sample(es[i])) { end_run(st, pr, 3, false); continue; }   // idle entry: the server's own flag 1 stays
-        if (!p.enabled && !pr.stopPending) { pr.stopPending = true; pr.stopWhy = 1; }
-        if (pr.stopPending) {
-            bool snap = es[i].gap > 2 * g;                  // close: D drifts from gap to the server's X by itself
-            if (snap && es[i].flag == 0) edits.push_back({ i, false, true });
-            end_run(st, pr, pr.stopWhy, snap);
-        } else if (es[i].gap != g) edits.push_back({ i, true, false });
+        xs[i] = es[i].gap;
+        if (!p.enabled || !rewrite || !usable_sample(es[i]) || appearance_owned(st, es[i].vehicleId)) continue;
+        uint16_t m = min_nat_x(st, es[i].vehicleId);
+        if (m < es[i].gap) { xs[i] = m; any = true; }
     }
-    if (edits.empty()) return nullptr;
-    uint8_t* s = static_cast<uint8_t*>(malloc(cub));
+    uint8_t* s = nullptr;
+    if (any && (s = static_cast<uint8_t*>(malloc(cub))) != nullptr) {
+        memcpy(s, frame, cub);
+        for (int i = 0; i < n; i++) if (xs[i] != es[i].gap) memcpy(s + 8 + es[i].off + 5, &xs[i], 2);   // X only
+        rec::Walk18 w = rec::walk18(s + 8, blen);
+        if (!w.full || w.entries != n) { free(s); s = nullptr; }
+    }
+    if (!s) for (int i = 0; i < n; i++) xs[i] = es[i].gap;    // nothing rewritten: what goes out is the server's own
+    for (int i = 0; i < n; i++) d_got(ps.pairs[es[i].vehicleId], tick, xs[i], es[i].flag == 1);
     if (!s) return nullptr;
-    memcpy(s, frame, cub);
-    for (const Edit& e : edits) {                          // X and flag only: poses and lengths untouched
-        if (e.setX) memcpy(s + 8 + es[e.i].off + 5, &g, 2);
-        if (e.setFlag) s[8 + es[e.i].off + 7] = 1;
-    }
-    rec::Walk18 w = rec::walk18(s + 8, blen);
-    if (!w.full || w.entries != n) { free(s); return nullptr; }
-    for (const Edit& e : edits) if (e.setX) st.cnt.ch2Rewrites++;
+    for (int i = 0; i < n; i++) if (xs[i] != es[i].gap) st.cnt.ch2Rewrites++;
     st.cnt.ch2Frames++;
     outcub = cub;
     return s;
+}
+
+// The peer's player is at `pos` (client 0x2F).
+inline void on_peer_pos(State& st, uint64_t sid, const double pos[3]) {
+    PeerState& ps = st.peers[sid];
+    ps.hasPos = true; for (int c = 0; c < 3; c++) ps.pos[c] = pos[c];
 }
 
 // A fully walked type-8 frame to `sid`: 0x2C = the vehicle is gone for this recipient, 0x38 = despawned for everyone.
@@ -429,56 +468,59 @@ inline void on_type8(State& st, uint64_t sid, const uint8_t* body, int blen) {
 // nothing is committed (retried next tick). Returns nullptr when nothing is due or on refusal.
 inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t tick,
                             const uint8_t* frame, uint32_t cub, uint32_t& outcub, std::vector<Added>* log = nullptr) {
-    if (!p.enabled) return nullptr;                       // runs end on their next native entry (on_ch2)
+    if (!p.enabled) return nullptr;
     if (cub < 12 || rec::U32(frame, (int)cub, 0) != 0 || rec::U32(frame, (int)cub, 4) != cub - 8) return nullptr;
     uint32_t count = rec::U32(frame, (int)cub, 8);
     if (count < 1 || count > 16) return nullptr;
     auto it = st.peers.find(sid);
     if (it == st.peers.end()) return nullptr;
     PeerState& ps = it->second;
+    st.lastTick = tick;
     prune(st, tick);
-    const int g = gap_of(p);
-    // ---- what is due: the most starved first ----
-    struct Cand { uint32_t vid; int32_t since; bool predicted; };
+    // ---- what is due, the most starved first ----
+    struct Cand { uint32_t vid; int32_t since; uint16_t x; bool bridged; };
     std::vector<Cand> cands;
     for (auto& [vid, pr] : ps.pairs) {
         if (!pr.hasNat) continue;
         if (appearance_owned(st, vid)) continue;
-        int32_t since = (int32_t)(tick - newest_of(pr));
-        if (since < g) continue;
-        if (pr.natX <= g && since <= pr.natX) continue;     // the server's own cadence already meets gap and is not late
         auto sit = st.srcs.find(vid);
         if (sit != st.srcs.end() && sit->second.extTick != 0 && (int32_t)(tick - sit->second.extTick) > kExtStaleTicks) {
             uint32_t owner = sit->second.extOwner;
             sit->second.hist.n = 0; sit->second.extTick = 0; sit->second.extOwner = 0; st.cnt.extStale++;
             if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].stale++;
-            stop_runs(st, vid);
         }
-        if (sit == st.srcs.end() || sit->second.idle || sit->second.hist.n == 0) {
-            bool emptied = sit == st.srcs.end() || (!sit->second.idle && sit->second.hist.n == 0);   // idle ends on its own entry
-            if (emptied && pr.active && !pr.stopPending) { pr.stopPending = true; pr.stopWhy = 2; st.cnt.emptyStops++; }
-            continue;
-        }
+        if (sit == st.srcs.end() || sit->second.idle || sit->second.hist.n == 0) continue;
         // An external source can keep samples fresh after the server stopped sending to this recipient (0x2C missed):
-        // no native entry for longer than the server's longest cadence means the recipient no longer has the vehicle.
-        if (sit->second.extTick != 0 && (int32_t)(tick - pr.natTick) > kMaxNativeGap + kPredictAfter) {
+        // no native entry for longer than the server's longest cadence (plus the bridge's reach) means the recipient
+        // no longer has the vehicle.
+        if (sit->second.extTick != 0 && (int32_t)(tick - pr.natTick) > kMaxNativeGap + kMaxHole) {
             st.cnt.extGone++;
             uint32_t owner = sit->second.extOwner;
             if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].gone++;
             continue;
         }
-        bool real = (int32_t)(sit->second.hist.s[1].tick - newest_of(pr)) > 0;
-        if (!real && (since < kPredictAfter || !moving(sit->second.hist))) continue;   // a vehicle at rest stays put when frozen
-        cands.push_back({ vid, since, !real });
+        const T18Dense& h = sit->second.hist;
+        int32_t since = (int32_t)(tick - newest_of(pr));
+        if (since < kMinSpacing) continue;
+        if ((int32_t)(h.s[1].tick - newest_of(pr)) > 0) {   // relay: a newer sample went to another peer
+            cands.push_back({ vid, since, min_nat_x(st, vid), false });
+            continue;
+        }
+        // bridge: the client is about to run past its newest sample
+        if (!pr.hasD || since < d_at(pr, tick) + kMaxHole - kBridgeMargin || !moving(h)) continue;
+        const T18Pose &p0 = h.s[0].bodies[h.heavy], &p1 = h.s[1].bodies[h.heavy];
+        double k = (double)(int32_t)(tick - h.s[1].tick) / (double)(int32_t)(h.s[1].tick - h.s[0].tick), at[3];
+        for (int c = 0; c < 3; c++) at[c] = p1.pos[c] + (p1.pos[c] - p0.pos[c]) * k;   // where the bridge puts V
+        cands.push_back({ vid, since, min_dist_x(st, vid, at), true });
     }
     if (cands.empty()) return nullptr;
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.since != b.since ? a.since > b.since : a.vid < b.vid; });
     // ---- budget window (per recipient) ----
     const uint32_t win = tick / (uint32_t)(p.budgetWindow < 1 ? 1 : p.budgetWindow);
     if (!ps.budgetInit || win != ps.budgetWin) { ps.budgetInit = true; ps.budgetWin = win; ps.budgetUsed = 0; }
-    const uint64_t cap = (uint64_t)(p.capKbpsPerPeer < 0 ? 0 : p.capKbpsPerPeer) * 1000 / 8 * (uint64_t)(p.budgetWindow < 1 ? 1 : p.budgetWindow) / 60;
+    const uint64_t cap = budget_cap(p);
     // ---- build the message ----
-    struct Pend { uint32_t vid; bool snap; bool predicted; uint32_t bytes; int32_t age; };
+    struct Pend { uint32_t vid; uint16_t x; bool bridged; uint32_t bytes; int32_t age; };
     std::vector<Pend> pend;
     std::vector<uint8_t> ents;
     uint32_t total = 17;                                  // id + tick + blobLen + blob tick + terminator
@@ -489,19 +531,13 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         if (pr.natTick == tick) { st.cnt.deferredSameTick++; continue; }
         const Src& s = st.srcs[c.vid];
         std::vector<uint8_t> ent;
-        if (!build_entry(s.hist, tick, (uint16_t)g, ent)) {
-            st.cnt.noPrediction++;
-            if (pr.active && !pr.stopPending) { pr.stopPending = true; pr.stopWhy = 2; }   // ends on the next native entry
-            continue;
-        }
-        bool snap = !pr.active;
-        if (snap) ent[7] = 1;
+        if (!build_entry(s.hist, tick, c.x, ent)) { st.cnt.noEntry++; continue; }
         uint32_t sz = (uint32_t)ent.size();
         if (total + sz > kMaxAppendBytes) continue;            // does not fit beside the others: a smaller one still may
         if (ps.budgetUsed + total + sz > cap) { st.cnt.budgetSkips++; continue; }
         ents.insert(ents.end(), ent.begin(), ent.end());
         total += sz;
-        pend.push_back({ c.vid, snap, c.predicted, sz, (int32_t)(tick - s.hist.s[1].tick) });
+        pend.push_back({ c.vid, c.x, c.bridged, sz, (int32_t)(tick - s.hist.s[1].tick) });
     }
     if (pend.empty()) return nullptr;
     // ---- one message: u32 18 | u32 tick | u32 blobLen | u32 tick | entries | u8 0 ----
@@ -521,20 +557,19 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         Pair& pr = ps.pairs[q.vid];
         uint32_t owner = st.srcs[q.vid].extOwner;
         if (owner > 0 && owner <= kMaxExternalOwners) ps.pendingSentOwners.push_back(owner);
-        if (q.snap) { pr.active = true; st.cnt.snapsStart++; st.cnt.pairsStarted++; }
-        pr.stopPending = false;                            // something to send again: the run goes on
         pr.hasAdded = true; pr.lastAdded = tick; pr.added++;
-        st.cnt.entriesAdded++; (q.predicted ? st.cnt.entriesPredicted : st.cnt.entriesReal)++;
+        d_got(pr, tick, q.x, false);
+        st.cnt.entriesAdded++; (q.bridged ? st.cnt.entriesBridged : st.cnt.entriesRelayed)++;
         st.cnt.bytesAdded += q.bytes;
-        if (log) log->push_back(Added{ q.vid, (uint16_t)g, (uint8_t)(q.snap ? 1 : 0), q.predicted, q.bytes, q.age });
+        if (log) log->push_back(Added{ q.vid, q.x, q.bridged, q.bytes, q.age });
     }
     ps.budgetUsed += total;
     st.cnt.msgs++;
     return out;
 }
 
-// Steam refused the frame apply_type8 built for `sid` at `tick`: put its pairs back as they were, so the entries (and a
-// start snap) go out again on the next frame. Counters keep what was built (they count attempts).
+// Steam refused the frame apply_type8 built for `sid` at `tick`: put its pairs back as they were, so the entries go out again on the
+// next frame. Counters keep what was built (they count attempts).
 inline void rollback(State& st, uint64_t sid, uint32_t tick) {
     auto it = st.peers.find(sid);
     if (it == st.peers.end() || !it->second.hasUndo || it->second.undoTick != tick) return;
@@ -560,16 +595,18 @@ inline void sent(State& st, uint64_t sid, uint32_t tick, uint64_t nowMs) {
 // ch15 close / join: the peer's pairs are dropped (a new session starts without our runs).
 inline void reset_peer(State& st, uint64_t sid) { st.peers.erase(sid); }
 
+// Pairs that got an added entry in the last kRelayedTicks (status, vehicles.get).
+inline bool relayed(const Pair& q, uint32_t now) { return q.hasAdded && (int32_t)(now - q.lastAdded) <= kRelayedTicks; }
 inline int active_pairs(const State& st) {
     int n = 0;
-    for (const auto& kv : st.peers) for (const auto& q : kv.second.pairs) if (q.second.active) n++;
+    for (const auto& kv : st.peers) for (const auto& q : kv.second.pairs) if (relayed(q.second, st.lastTick)) n++;
     return n;
 }
 inline bool is_active(const State& st, uint64_t sid, uint32_t vid) {
     auto it = st.peers.find(sid);
     if (it == st.peers.end()) return false;
     auto q = it->second.pairs.find(vid);
-    return q != it->second.pairs.end() && q->second.active;
+    return q != it->second.pairs.end() && relayed(q->second, st.lastTick);
 }
 
 } // namespace relay18

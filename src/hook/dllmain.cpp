@@ -280,13 +280,14 @@ static std::map<uint64_t, T18Dbg> g_t18dbg;                   // under g_cs
 static std::map<uint64_t, T18Dense> g_t18dense;               // under g_cs; dense samples of the armed vehicle, per peer
 static std::map<uint64_t, std::vector<std::string>> g_say;     // under g_cs; IPC `say`: chat lines waiting for an empty heartbeat
 static relay18::State g_r18;                                  // under g_cs; msgType 18 relay (config relay18)
+// Least spacing (ticks) and X of the entries the appearance rules add (was the swhook.ini `gap` knob, removed in 0.3.1).
+constexpr uint16_t kAppearanceGap = 5;
 static std::unique_ptr<pluginloader::Manager> g_plugins;
 // relay18 parameters from the live config (under g_cs). Switched with `relay` (the 0x81 relay does nothing on game
 // v1.15.28+, so one switch serves both). Off still observes the streams (cheap, no bytes change).
 static relay18::Params r18_params() {
     relay18::Params p;
     p.enabled = g_relay;
-    p.gap = config::g_cfg.gap;
     p.budgetWindow = config::g_cfg.budgetWindow; p.capKbpsPerPeer = config::g_cfg.capKbpsPerPeer;
     return p;
 }
@@ -514,7 +515,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
                 uint32_t appearanceCub = 0;
                 appearance::Transaction tx{};
                 uint8_t* edited = appearance::prepare_ch2(g_r18.appearances, sid, ch2Tick, baseFrame, baseCub,
-                                                          (uint16_t)config::g_cfg.gap, n, tx, appearanceCub);
+                                                          kAppearanceGap, n, tx, appearanceCub);
                 appearanceTx = std::move(tx);
                 if (edited) {
                     if (r18ch2) free(r18ch2);
@@ -660,9 +661,9 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
             if (owned) free(owned);
             owned = s5; outp = s5; outcub = nc;
             if (g_r18.cnt.msgs % 500 == 1)
-                logf("== relay: msgs=%llu entries=%llu bytes=%llu started=%llu stopped=%llu active=%d refused=%llu (peer %llu, tick %u) ==\n",
+                logf("== relay: msgs=%llu entries=%llu bytes=%llu relayed=%llu bridged=%llu active=%d refused=%llu (peer %llu, tick %u) ==\n",
                      (unsigned long long)g_r18.cnt.msgs, (unsigned long long)g_r18.cnt.entriesAdded, (unsigned long long)g_r18.cnt.bytesAdded,
-                     (unsigned long long)g_r18.cnt.pairsStarted, (unsigned long long)g_r18.cnt.pairsStopped, relay18::active_pairs(g_r18),
+                     (unsigned long long)g_r18.cnt.entriesRelayed, (unsigned long long)g_r18.cnt.entriesBridged, relay18::active_pairs(g_r18),
                      (unsigned long long)g_r18.cnt.refusedAppends, (unsigned long long)sid, tick);
         }
         LeaveCriticalSection(&g_cs);
@@ -676,7 +677,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
             const uint64_t available = hasAppearance ? relay18::append_budget_available(g_r18, r18_params(), sid, tick) : UINT64_MAX;
             uint32_t nc = 0; appearance::Transaction tx{};
             uint8_t* s7 = appearance::prepare_type8(g_r18.appearances, sid, tick, outp, outcub,
-                r18sent ? (int)relayBaseCub : -1, (uint16_t)config::g_cfg.gap,
+                r18sent ? (int)relayBaseCub : -1, kAppearanceGap,
                 maxAppendBytes, available, (uint32_t)config::g_cfg.budgetWindow, n, tx, nc);
             appearanceTx = std::move(tx);
             if (s7) {
@@ -788,6 +789,8 @@ static int32_t Hooked_Recv(void* self, int32_t ch, SteamNetworkingMessage_t** pp
                     if (w.firstPose >= 0 && w.firstPose + 56 <= blen) {
                         memcpy(&ps.px, body + w.firstPose + 28, 8); memcpy(&ps.py, body + w.firstPose + 36, 8); memcpy(&ps.pz, body + w.firstPose + 44, 8);
                         ps.posMs = now;
+                        const double pp[3] = { ps.px, ps.py, ps.pz };
+                        relay18::on_peer_pos(g_r18, sid, pp);      // the relay's X comes from the peers' distances
                     }
                     for (int i = 0, off = 14; i < w.walked && off < blen; i++) {
                         int L = rec::decode_client_len(body, blen, off); if (L <= 0) break;
@@ -914,15 +917,12 @@ static void write_status(json::JsonW& w) {
         .kv("sends", g_injSends).kv("appended", g_injRecords)
         .kv("rewritten", g_r18.cnt.ch2Rewrites).kv("bytes", g_injBytes).end();
     w.key("relayStats").obj().kvb("on", g_relay).kv("activePairs", relay18::active_pairs(g_r18))
-        .kv("pairsStarted", g_r18.cnt.pairsStarted).kv("pairsStopped", g_r18.cnt.pairsStopped)
-        .kv("snapsStart", g_r18.cnt.snapsStart).kv("snapsStop", g_r18.cnt.snapsStop)
-        .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("entriesReal", g_r18.cnt.entriesReal).kv("entriesPredicted", g_r18.cnt.entriesPredicted)
+        .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("entriesRelayed", g_r18.cnt.entriesRelayed).kv("entriesBridged", g_r18.cnt.entriesBridged)
         .kv("bytesAdded", g_r18.cnt.bytesAdded).kv("msgs", g_r18.cnt.msgs)
         .kv("ch2Rewrites", g_r18.cnt.ch2Rewrites).kv("ch2Frames", g_r18.cnt.ch2Frames)
         .kv("refusedAppends", g_r18.cnt.refusedAppends).kv("budgetSkips", g_r18.cnt.budgetSkips).kv("rollbacks", g_r18.cnt.rollbacks)
-        .kv("noPrediction", g_r18.cnt.noPrediction).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
-        .kv("idleResets", g_r18.cnt.idleResets).kv("removed", g_r18.cnt.removed).kv("nativeEntries", g_r18.cnt.nativeEntries)
-        .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNoData", g_r18.cnt.stopWhy[2]).kv("stopIdle", g_r18.cnt.stopWhy[3]).end();
+        .kv("noEntry", g_r18.cnt.noEntry).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
+        .kv("idleResets", g_r18.cnt.idleResets).kv("removed", g_r18.cnt.removed).kv("nativeEntries", g_r18.cnt.nativeEntries).end();
     const appearance::Counters& ac = g_r18.appearances.counters;
     w.key("appearanceStats").obj()
         .kv("rules", appearance::rule_count(g_r18.appearances))

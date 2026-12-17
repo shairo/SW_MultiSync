@@ -109,8 +109,8 @@ int main(int argc, char** argv) {
     const std::string original = "\xEF\xBB\xBF# hand written\r\nkeyA = 1\nunknown_key = 5\r\nkeyE=1 ; comment\r\nkeyB = 1";
     write_bytes(serverIni, serverOriginal);
     write_bytes(guiIni, original);
-    // The GUI's swhook.ini: a startup-only key (ipcPort) that differs from the DLL's own file, and a body value (gap).
-    write_bytes(guiSwhook, "ipcPort = 28499\r\ngap = 7\r\n");
+    // The GUI's swhook.ini: a startup-only key (ipcPort) that differs from the DLL's own file, and a body value (budgetWindow).
+    write_bytes(guiSwhook, "ipcPort = 28499\r\nbudgetWindow = 7\r\n");
 
     ipcc::Client client;
     if (!start_server(dll, port, client)) { check(false, "the real swhook.dll starts and answers ping"); std::printf("RESULT: FAIL\n"); return 1; }
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
     check(plugin_gui::teach_config_root(client, gui, instance, &busy), "the GUI teaches its folder and the server confirms it");
     check(_wcsicmp(config_dir(client).c_str(), gui.c_str()) == 0, "(a) the server reports the GUI's folder as its settings folder");
     check(dll_value(client, "cfgscreen.keyA") == 1, "(a) after the teaching the DLL reads the GUI's plugins\\cfgscreen.ini");
-    check(dll_value(client, "gap") == 7, "(a) after the teaching the DLL reads the GUI's swhook.ini body values");
+    check(dll_value(client, "budgetWindow") == 7, "(a) after the teaching the DLL reads the GUI's swhook.ini body values");
     check(dll_value(client, "ipcPort") != 28499, "(a) the startup-only key of the GUI's swhook.ini applies at the next start, not now");
     std::string refused = config_root(client, gui + L"\\missing");
     check(!reply_ok(refused) && _wcsicmp(config_dir(client).c_str(), gui.c_str()) == 0,
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
     const std::string guiSwhookText = read_bytes(guiSwhook);
     check(reply_ok(saved) && guiSwhookText.find("ipcPort = 28499") != std::string::npos,
         "config.save keeps the startup-only line of the GUI's swhook.ini");
-    check(guiSwhookText.find("gap = 7") != std::string::npos, "config.save writes the body values into the GUI's swhook.ini");
+    check(guiSwhookText.find("budgetWindow = 7") != std::string::npos, "config.save writes the body values into the GUI's swhook.ini");
     check(read_bytes(serverSwhook) == serverSwhookBefore, "config.save does not write the DLL's own swhook.ini");
 
     // The same change by the DLL (config.set) and by the screen writes the same bytes.
@@ -246,20 +246,20 @@ int main(int argc, char** argv) {
 
     // (d) The GUI reconnects or is opened again: it teaches the same folder again, and the DLL re-reads nothing, so a
     // body value applied but not saved (config.set without config.save) stays.
-    std::string applied = client.cmd("config.set", "\"key\":\"gap\",\"value\":9");
-    check(reply_ok(applied) && dll_value(client, "gap") == 9, "(d) a body value is applied without saving");
+    std::string applied = client.cmd("config.set", "\"key\":\"budgetWindow\",\"value\":9");
+    check(reply_ok(applied) && dll_value(client, "budgetWindow") == 9, "(d) a body value is applied without saving");
     // A save the closed GUI never saw re-read: the file is ahead of the DLL's value until the reopened GUI teaches.
     const double shipBefore = dll_value(client, "cfgscreen.keyC");
     write_bytes(guiIni, shipBefore == 0 ? "keyC = 1\r\n" : "keyC = 0\r\n");
     view.shutdown();
     check(plugin_gui::teach_config_root(client, gui, instance, &busy), "(d) the reopened GUI teaches its folder again");
-    check(dll_value(client, "gap") == 9, "(d) teaching the same folder again keeps the applied, unsaved value");
+    check(dll_value(client, "budgetWindow") == 9, "(d) teaching the same folder again keeps the applied, unsaved value");
     check(dll_value(client, "cfgscreen.keyC") == 1 - shipBefore,
         "(d) teaching the same folder again re-reads the plug-in INI a closed GUI saved without a re-read");
     // Another folder and back: a real change of folder reads that folder's INI files.
     check(plugin_gui::teach_config_root(client, serverDir, instance, &busy), "(d) teaching another folder is confirmed");
     check(plugin_gui::teach_config_root(client, gui, instance, &busy), "(d) teaching the GUI's folder again is confirmed");
-    check(dll_value(client, "gap") == 7, "(d) a change of folder reads the GUI's swhook.ini again");
+    check(dll_value(client, "budgetWindow") == 7, "(d) a change of folder reads the GUI's swhook.ini again");
 
     check(read_bytes(serverIni) == serverIniBefore, "(c) at the end the DLL's own folder's cfgscreen.ini is unchanged");
     check(read_bytes(serverSwhook) == serverSwhookBefore, "(c) at the end the DLL's own swhook.ini is unchanged");

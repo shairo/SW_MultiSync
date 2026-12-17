@@ -528,60 +528,56 @@ void follow_with_stale_far_follower() {
 }
 
 // The relay must not send a fake's real pose: with a rule on F, F is neither appended to the type-8 frame nor rewritten
-// on ch2, while a vehicle without a rule still is. Without the rule F is appended (the setup really makes F due).
+// on ch2, while a vehicle without a rule still is. Recipient B (sid 9) gets F and V far away (X 720); another recipient
+// A (sid 8) gets both a few ticks later with X 5, so the relay has newer samples to add to B (not the bridge).
 void relay_leaves_appearance_vehicles() {
-    auto run = [](bool ruled, bool& fAppended, bool& otherAppended, bool& fRewritten, bool& fActive) {
-        relay18::State st; relay18::Params p; p.enabled = true; const uint64_t sid = 9;
+    auto feed = [](relay18::State& st, const relay18::Params& p, uint64_t sid, uint32_t t, uint16_t gap) {
+        auto f = ch2(t, { entry(50, (double)t, 0, 0, 1, 0, gap), entry(51, (double)t, 5, 0, 1, 0, gap) });
+        auto es = walk_entries(f); uint32_t oc = 0;
+        uint8_t* c = relay18::on_ch2(st, p, sid, f.data(), (uint32_t)f.size(), es.data(), (int)es.size(), oc);
+        bool rewritten = false;
+        if (c) { const rec::Entry18* fe = find_entry(es, 50); rewritten = fe && std::memcmp(c + 8 + fe->off + 5, f.data() + 8 + fe->off + 5, 2) != 0; std::free(c); }
+        return rewritten;
+    };
+    auto t8 = [](relay18::State& st, const relay18::Params& p, uint64_t sid, uint32_t t, std::vector<relay18::Added>& log) {
+        auto f = type8(t); uint32_t nc = 0;
+        uint8_t* c = relay18::apply_type8(st, p, sid, t, f.data(), (uint32_t)f.size(), nc, &log);
+        if (c) { relay18::sent(st, sid, t, 0); std::free(c); }
+    };
+    auto run = [&](bool ruled, bool& fAppended, bool& otherAppended, bool& fRewritten) {
+        relay18::State st; relay18::Params p; p.enabled = true; const uint64_t B = 9, A = 8;
         if (ruled) { st.appearances.rules[50] = appearance::Rule{}; st.appearances.rules[50].ownerSlot = 1; }
-        // F = 50 and V = 51 move, the server sends them to this recipient every 720 ticks (far)
-        for (uint32_t t : { 100u, 105u }) {
-            auto f = ch2(t, { entry(50, (double)t, 0, 0, 1, 0, 720), entry(51, (double)t, 5, 0, 1, 0, 720) });
-            auto es = walk_entries(f); uint32_t oc = 0;
-            uint8_t* c = relay18::on_ch2(st, p, sid, f.data(), (uint32_t)f.size(), es.data(), (int)es.size(), oc);
-            if (c) std::free(c);
-        }
-        auto t8 = type8(140); std::vector<relay18::Added> log; uint32_t nc = 0;
-        uint8_t* c = relay18::apply_type8(st, p, sid, 140, t8.data(), (uint32_t)t8.size(), nc, &log);
-        if (c) { relay18::sent(st, sid, 140, 0); std::free(c); }
+        feed(st, p, B, 100, 720);
+        feed(st, p, A, 105, 5);
+        std::vector<relay18::Added> log; t8(st, p, B, 140, log);
         fAppended = otherAppended = false;
         for (const auto& a : log) { if (a.vid == 50) fAppended = true; if (a.vid == 51) otherAppended = true; }
-        // the next native entry of F: a running pair would have its X rewritten to gap
-        auto f = ch2(150, { entry(50, 150.0, 0, 0, 1, 0, 720), entry(51, 150.0, 5, 0, 1, 0, 720) });
-        auto es = walk_entries(f); uint32_t oc = 0;
-        uint8_t* e = relay18::on_ch2(st, p, sid, f.data(), (uint32_t)f.size(), es.data(), (int)es.size(), oc);
-        fRewritten = false;
-        if (e) { const rec::Entry18* fe = find_entry(es, 50); fRewritten = fe && std::memcmp(e + 8 + fe->off + 5, f.data() + 8 + fe->off + 5, 2) != 0; std::free(e); }
-        fActive = st.peers[sid].pairs[50].active;
+        // the next native entry of F to B: a relayed vehicle's X would be rewritten to the smallest X (5)
+        fRewritten = feed(st, p, B, 150, 720);
     };
-    bool fa, oa, fr, fact;
-    run(false, fa, oa, fr, fact);
-    check("relay appends a far moving vehicle without a rule (setup)", fa && oa && fr && fact);
-    run(true, fa, oa, fr, fact);
+    bool fa, oa, fr;
+    run(false, fa, oa, fr);
+    check("relay appends a far moving vehicle without a rule (setup)", fa && oa && fr);
+    run(true, fa, oa, fr);
     check("relay appends no real pose of a vehicle with an appearance rule", !fa && oa);
-    check("relay leaves the native entries of a ruled vehicle as they are", !fr && !fact);
-    // A rule that comes and goes during a run: the run is left as it was, so its stop snap is still owed afterwards.
+    check("relay leaves the native entries of a ruled vehicle as they are", !fr);
+    // A rule that comes and goes: while it is on, the relay leaves F alone; once it is gone, F is relayed again.
     {
-        relay18::State st; relay18::Params p; p.enabled = true; const uint64_t sid = 9;
-        auto feed = [&](uint32_t t) {
-            auto f = ch2(t, { entry(50, (double)t, 0, 0, 1, 0, 720) });
-            auto es = walk_entries(f); uint32_t oc = 0;
-            uint8_t* c = relay18::on_ch2(st, p, sid, f.data(), (uint32_t)f.size(), es.data(), (int)es.size(), oc);
-            bool rewritten = c != nullptr; if (c) std::free(c); return rewritten;
-        };
-        auto t8 = [&](uint32_t t) {
-            auto f = type8(t); std::vector<relay18::Added> log; uint32_t nc = 0;
-            uint8_t* c = relay18::apply_type8(st, p, sid, t, f.data(), (uint32_t)f.size(), nc, &log);
-            if (c) { relay18::sent(st, sid, t, 0); std::free(c); }
-            return !log.empty();
-        };
-        feed(100); feed(105); const bool started = t8(140) && st.peers[sid].pairs[50].active;
+        relay18::State st; relay18::Params p; p.enabled = true; const uint64_t B = 9, A = 8;
+        feed(st, p, B, 100, 720);
+        feed(st, p, A, 105, 5);
+        std::vector<relay18::Added> log;
+        t8(st, p, B, 140, log);
+        const bool started = !log.empty();
         st.appearances.rules[50] = appearance::Rule{}; st.appearances.rules[50].ownerSlot = 1;
-        const bool quiet = !t8(170) && !feed(175) && st.peers[sid].pairs[50].active;
+        log.clear(); t8(st, p, B, 170, log);
+        const bool quiet = log.empty() && !feed(st, p, B, 175, 720);
         st.appearances.rules.erase(50);
-        p.enabled = false;   // the relay stops: the run still ends with its stop snap on F's next native entry
-        uint64_t stops = st.cnt.pairsStopped; feed(800);
-        check("a rule during a run leaves the run, which still ends with its own stop", started && quiet &&
-              st.cnt.pairsStopped == stops + 1 && !st.peers[sid].pairs[50].active);
+        feed(st, p, A, 180, 5);
+        log.clear(); t8(st, p, B, 185, log);
+        bool relayedAgain = false; for (const auto& a : log) if (a.vid == 50) relayedAgain = true;
+        check("a rule during a relay is left alone; F is relayed again once the rule is gone",
+              started && quiet && relayedAgain);
     }
 }
 

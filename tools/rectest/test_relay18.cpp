@@ -1,9 +1,9 @@
 // test_relay18 — offline check of the msgType 18 relay (src/hook/relay18.h), the same code the DLL runs.
 //   1. synthetic scenarios, run first, always;
 //   2. replay of a .swcap in order (ch2 msgType 18 frames -> on_ch2, type-8 frames -> on_type8 + apply_type8), checking
-//      every edit made on the way, and comparing each (recipient, vehicle) sample stream with and without the relay:
-//      holes longer than kMaxHole ticks are where the client freezes the vehicle.
-// Usage: test_relay18 <file.swcap> [--off] [--gap N] [--dump FILE] [--legacy|--pre1528]
+//      every edit made on the way (client 0x2F frames -> on_peer_pos), and comparing each (recipient, vehicle) sample
+//      stream with and without the relay through a model of the client's D (frozen_ticks).
+// Usage: test_relay18 <file.swcap> [--off] [--dump FILE] [--raw FILE] [--legacy|--pre1528]
 // Build: cl /std:c++17 /O2 /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /Fe:build\test_relay18.exe /Fo:build\ tools\rectest\test_relay18.cpp
 // Exit code: 0 = all checks pass, 2 = a violation (each printed), 1 = usage / I/O error.
 #include <cstdio>
@@ -64,12 +64,12 @@ static std::vector<uint8_t> make_removal(uint32_t tick, uint32_t tag, uint32_t v
     memcpy(&b[20], &tag, 4); memcpy(&b[24], &vid, 4);
     return b;
 }
-static double heavy_x(const std::vector<uint8_t>& ent) { double p[3]; memcpy(p, ent.data() + 12 + 16, 24); return p[0]; }
 
-struct Ev { uint32_t tick, vid; uint16_t x; uint8_t flag; bool predicted; int32_t age; };
+struct Ev { uint32_t tick, vid; uint16_t x; bool bridged; int32_t age; };
 static const uint64_t kB = 100, kA = 200;                 // recipient, source
-static Params base_params() { Params p; p.enabled = true; p.gap = 5; p.budgetWindow = 60; p.capKbpsPerPeer = 2000; return p; }
-static double posx(uint32_t t) { return 0.5 * t; }
+static Params base_params() { Params p; p.enabled = true; p.budgetWindow = 60; p.capKbpsPerPeer = 2000; return p; }
+static void at(State& st, uint64_t sid, double x) { const double p[3] = { x, 10, 0 }; on_peer_pos(st, sid, p); }
+static double posx(uint32_t t) { return 0.01 * t; }      // slow: the distances (and so X) stay put
 
 // Delivers one ch2 frame to `sid`. Returns the rewritten copy (or empty).
 static std::vector<uint8_t> ch2(State& st, const Params& p, uint64_t sid, const std::vector<uint8_t>& f) {
@@ -92,7 +92,7 @@ static void type8(State& st, const Params& p, uint64_t sid, uint32_t t, std::vec
         for (int i = 0; i < w.entries; i++) ents->push_back(std::vector<uint8_t>(m.begin() + me[i].off, m.begin() + me[i].off + me[i].len));
     }
     if (c) free(c);
-    for (const Added& a : log) ev.push_back(Ev{ t, a.vid, a.x, a.flag, a.predicted, a.age });
+    for (const Added& a : log) ev.push_back(Ev{ t, a.vid, a.x, a.bridged, a.age });
 }
 // Longest hole (ticks) in B's sample stream of `vid` between `from` and `to`: native ticks + added ticks.
 static int32_t longest_hole(std::vector<uint32_t> ticks, uint32_t from, uint32_t to) {
@@ -103,111 +103,144 @@ static int32_t longest_hole(std::vector<uint32_t> ticks, uint32_t from, uint32_t
     return m;
 }
 
+// Ticks the client spends frozen, replaying its D from the (tick, X) of the entries it got: D drifts kDRate a tick
+// toward the newest X (D = X on the first), and the vehicle freezes while now - newest > D + kMaxHole.
+static int32_t frozen_ticks(std::vector<std::pair<uint32_t, uint16_t>> got, uint32_t to) {
+    if (got.empty()) return 0;
+    std::sort(got.begin(), got.end());
+    double D = got[0].second; uint16_t X = got[0].second; uint32_t newest = got[0].first; size_t k = 1; int32_t frozen = 0;
+    for (uint32_t t = got[0].first + 1; t <= to; t++) {
+        D += (X - D) * kDRate;
+        while (k < got.size() && got[k].first <= t) { X = got[k].second; newest = got[k].first; k++; }
+        if ((double)(t - newest) > D + kMaxHole) frozen++;
+    }
+    return frozen;
+}
+
 // ---------- synthetic scenarios ----------
-static void scenario_real() {
-    printf("[S1] real samples: A gets V every 5 ticks, B every 85 -> B gets V every 5 ticks, first flag=1, X = gap\n");
+// V sits near x = 0 (drifting 0.01 m/tick unless a scenario moves it). A's player stands at x = 0, B's at x = 3000.
+static rec::Entry18 ent0(const std::vector<uint8_t>& frame) { rec::Entry18 e[4] = {}; rec::walk18(frame.data() + 8, (int)frame.size() - 8, e, 4); return e[0]; }
+static double heavy_x(const std::vector<uint8_t>& ent) { double q[3]; memcpy(q, ent.data() + 12 + 16, 24); return q[0]; }
+static void scenario_relay(bool positions) {
+    printf("[S1%s] A gets V every 5 ticks (X 5), B every 294 -> B also gets A's samples, X 5; B's native X -> 5\n", positions ? "" : "b (no 0x2F)");
     State st; Params p = base_params(); std::vector<Ev> ev; std::vector<uint32_t> natT;
-    for (uint32_t t = 0; t <= 600; t++) {
+    if (positions) { at(st, kA, 0); at(st, kB, 3000); }
+    for (uint32_t t = 0; t <= 900; t++) {
         if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 2, posx(t), 10, 0) }));
-        if (t % 85 == 0) {
-            std::vector<uint8_t> r = ch2(st, p, kB, make_ch2(t, { make_entry(7, 85, 0, 2, posx(t), 10, 0) }));
+        if (t % 294 == 0) {
+            std::vector<uint8_t> r = ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 2, posx(t), 10, 0) }));
             natT.push_back(t);
-            if (t > 100) {
-                rec::Entry18 e[4]; rec::Walk18 w = rec::walk18(r.data() + 8, (int)r.size() - 8, e, 4);
-                check(!r.empty() && w.full && e[0].gap == 5, "running pair: native X rewritten to gap");
-            }
+            if (t > 0) check(!r.empty() && ent0(r).gap == 5 && ent0(r).flag == 0, "native X 294 lowered to 5, no flag");
         }
         type8(st, p, kB, t, ev);
     }
-    check(!ev.empty() && ev[0].flag == 1, "first entry of the run has flag=1");
-    int flags = 0, xbad = 0, pred = 0; for (auto& e : ev) { flags += e.flag; if (e.x != 5) xbad++; if (e.predicted) pred++; }
-    check(flags == 1, "only the first entry has flag=1");
-    check(xbad == 0, "every added entry has X = gap");
-    check(pred == 0, "no prediction while a real source exists");
+    int xbad = 0, br = 0; for (auto& e : ev) { if (e.x != 5) xbad++; if (e.bridged) br++; }
+    check(xbad == 0 && br == 0, "relayed entries carry X 5, nothing bridged");
     std::vector<uint32_t> all = natT; for (auto& e : ev) all.push_back(e.tick);
-    int32_t hole = longest_hole(all, 10, 600);
-    check(hole <= 5, "B's stream has no hole above gap");
+    int32_t hole = longest_hole(all, 10, 900);
+    check(hole <= 5, "B's stream has no hole above 5");
     printf("  entries %zu, longest hole %d\n", ev.size(), hole);
 }
-static void scenario_predict() {
-    printf("[S2] prediction: only B gets V (5 ticks, then every 600) -> a predicted sample before every 30-tick hole\n");
-    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents; std::vector<uint32_t> natT;
-    for (uint32_t t = 0; t <= 2000; t++) {
-        bool nat = t <= 100 ? t % 5 == 0 : (t - 100) % 600 == 0;
-        if (nat) { ch2(st, p, kB, make_ch2(t, { make_entry(7, t <= 100 ? 5 : 600, 0, 1, posx(t), 10, 0) })); natT.push_back(t); }
-        type8(st, p, kB, t, ev, &ents);
-    }
-    int32_t hole = 0; { std::vector<uint32_t> all = natT; for (auto& e : ev) all.push_back(e.tick); hole = longest_hole(all, 0, 2000); }
-    check(hole <= kMaxHole, "no hole above 30 ticks");
-    double worst = 0; int pred = 0;
-    for (size_t i = 0; i < ev.size(); i++) if (ev[i].predicted) { pred++; worst = std::max(worst, fabs(heavy_x(ents[i]) - posx(ev[i].tick))); }
-    check(pred > 0 && worst < 1e-6, "predicted positions follow the motion (linear)");
-    check(ev[0].flag == 1, "the run starts with flag=1");
-    printf("  entries %zu (predicted %d), longest hole %d, worst position error %.6f\n", ev.size(), pred, hole, worst);
-}
-static void scenario_guard() {
-    printf("[S3] guard: no native entry after tick 100 -> predictions end once the newest is 720 ticks old\n");
+static void scenario_min_x() {
+    printf("[S2] A's X 94, B's 294 -> relayed X 94\n");
     State st; Params p = base_params(); std::vector<Ev> ev;
+    for (uint32_t t = 0; t <= 1200; t++) {
+        if (t % 94 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 94, 0, 1, posx(t), 10, 0) }));
+        if (t % 294 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) }));
+        type8(st, p, kB, t, ev);
+    }
+    int xbad = 0; for (auto& e : ev) if (e.x != 94) xbad++;
+    check(ev.size() >= 8 && xbad == 0, "X 94 on every entry");
+}
+static void scenario_equal() {
+    printf("[S3] A and B both get V every 294, 147 ticks apart -> B gets A's samples too, X 294, B's native untouched\n");
+    State st; Params p = base_params(); std::vector<Ev> ev; bool rewritten = false;
     for (uint32_t t = 0; t <= 1500; t++) {
-        if (t <= 100 && t % 5 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 5, 0, 1, posx(t), 10, 0) }));
+        if (t % 294 == 147) ch2(st, p, kA, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) }));
+        if (t % 294 == 0) if (!ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) })).empty()) rewritten = true;
         type8(st, p, kB, t, ev);
     }
-    int32_t maxAge = 0; uint32_t last = 0; for (auto& e : ev) { maxAge = std::max(maxAge, e.age); last = e.tick; }
-    check(maxAge <= kMaxNativeGap, "no entry from a sample older than 720 ticks");
-    check(last <= 100 + kMaxNativeGap, "nothing added after the guard");
-    check(st.cnt.noPrediction > 0, "the due predictions past the guard are counted");
-    printf("  last added tick %u, oldest sample used %d ticks\n", last, maxAge);
+    int bad = 0; for (auto& e : ev) if (e.x != 294 || e.bridged) bad++;
+    check(ev.size() >= 4 && bad == 0, "A's samples added with X 294");
+    check(!rewritten, "B's native entries untouched");
 }
-static void scenario_jump() {
-    printf("[S4] jump: V moves 51 km between two samples (map wrap) -> no prediction across it\n");
+static void scenario_steady_sparse() {
+    printf("[S4] only B gets V, steadily every 294 (D ~ 294) -> nothing added: the client never runs dry\n");
     State st; Params p = base_params(); std::vector<Ev> ev;
-    for (uint32_t t = 0; t <= 400; t++) {
-        if (t <= 100 && t % 5 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 5, 0, 1, t == 100 ? 256000.0 : posx(t), 10, 0) }));
+    at(st, kB, 3000);
+    for (uint32_t t = 0; t <= 2000; t++) {
+        if (t % 294 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 1, 0.5 * t, 10, 0) }));
         type8(st, p, kB, t, ev);
     }
-    int after = 0; for (auto& e : ev) if (e.tick > 100) after++;
-    check(after == 0, "no entry predicted from samples 51 km apart");
-    printf("  entries after the jump %d\n", after);
+    check(ev.empty(), "no bridge while B's own feed keeps D + 30 ahead");
 }
-static void scenario_off() {
-    printf("[S5] relay off: nothing added; V's next native entry gets flag=1 with its own X, the run ends\n");
-    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<uint8_t> stopFrame;
-    for (uint32_t t = 0; t <= 600; t++) {
-        if (t == 300) p.enabled = false;
-        if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 1, posx(t), 10, 0) }));
-        if (t % 85 == 0) {
-            std::vector<uint8_t> r = ch2(st, p, kB, make_ch2(t, { make_entry(7, 85, 0, 1, posx(t), 10, 0) }));
-            if (t == 340) stopFrame = r;
+static void scenario_bridge() {
+    printf("[S5] V recedes from B: X 5 until tick 100, then 300-tick holes -> bridges before each freeze, on the line\n");
+    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+    std::vector<std::pair<uint32_t, uint16_t>> natOnly, got;
+    at(st, kB, -3000);                                            // V (0.5 m/tick away from B) is 3000..3650 m off: X 294..359
+    for (uint32_t t = 0; t <= 1300; t++) {
+        bool nat = t <= 100 ? t % 5 == 0 : (t - 100) % 300 == 0;
+        uint16_t x = t <= 100 ? 5 : 300;
+        if (nat) { ch2(st, p, kB, make_ch2(t, { make_entry(7, x, 0, 1, 0.5 * t, 10, 0) })); natOnly.push_back({ t, x }); got.push_back({ t, x }); }
+        size_t n0 = ev.size();
+        type8(st, p, kB, t, ev, &ents);
+        for (size_t i = n0; i < ev.size(); i++) got.push_back({ t, ev[i].x });
+    }
+    int32_t fNat = frozen_ticks(natOnly, 1300), fRelay = frozen_ticks(got, 1300);
+    double worst = 0; int br = 0, xbad = 0;
+    for (size_t i = 0; i < ev.size(); i++) { if (ev[i].bridged) br++; if (ev[i].x < 290 || ev[i].x > 365) xbad++; worst = std::max(worst, fabs(heavy_x(ents[i]) - 0.5 * ev[i].tick)); }
+    check(fNat > 0 && fRelay == 0, "the client never freezes (it does without the bridges)");
+    check(br == (int)ev.size() && worst < 1e-6, "all bridged, on the vehicle's line");
+    check(xbad == 0, "bridge X = B's interval by its distance (294..359)");
+    printf("  bridges %d at", br); for (auto& e : ev) printf(" %u", e.tick);
+    printf("\n  frozen ticks without -> with: %d -> %d\n", fNat, fRelay);
+}
+static void scenario_guards() {
+    printf("[S6] no bridge: from a sample older than 720 ticks, across a 51 km jump, for a vehicle at rest\n");
+    {
+        State st; Params p = base_params(); std::vector<Ev> ev;
+        for (uint32_t t = 0; t <= 1500; t++) {
+            if (t <= 100 && t % 5 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 5, 0, 1, 0.5 * t, 10, 0) }));
+            type8(st, p, kB, t, ev);
         }
-        type8(st, p, kB, t, ev);
+        int32_t maxAge = 0; for (auto& e : ev) maxAge = std::max(maxAge, e.age);
+        check(!ev.empty() && maxAge <= kMaxNativeGap, "bridges end once the newest real sample is 720 ticks old");
     }
-    int after = 0; for (auto& e : ev) if (e.tick >= 300) after++;
-    check(after == 0, "nothing added while off");
-    rec::Entry18 e[4]; rec::Walk18 w = stopFrame.empty() ? rec::Walk18{ false, 0, 0 } : rec::walk18(stopFrame.data() + 8, (int)stopFrame.size() - 8, e, 4);
-    check(w.full && e[0].flag == 1 && e[0].gap == 85, "stop: next native entry flag=1, X = the server's 85");
-    check(!is_active(st, kB, 7) && st.cnt.stopWhy[1] == 1, "run ended (reason off)");
-}
-static void scenario_close_stop() {
-    printf("[S6] stop without a snap when the server's X is close to gap (<= 2 x gap)\n");
-    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<uint8_t> stopFrame;
-    for (uint32_t t = 0; t <= 300; t++) {
-        if (t == 200) p.enabled = false;
-        if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 1, posx(t), 10, 0) }));
-        if (t % 8 == 3) {
-            std::vector<uint8_t> r = ch2(st, p, kB, make_ch2(t, { make_entry(7, 8, 0, 1, posx(t), 10, 0) }));
-            if (t == 203) stopFrame = r;
-        }
-        type8(st, p, kB, t, ev);
-    }
-    check(stopFrame.empty(), "native X 8 (<= 10): the stop entry goes out untouched");
-    check(!is_active(st, kB, 7), "run ended");
-}
-static void scenario_removal_idle() {
-    printf("[S7] removal (0x2C / 0x38) and idle entries end the pair / run\n");
     {
         State st; Params p = base_params(); std::vector<Ev> ev;
         for (uint32_t t = 0; t <= 400; t++) {
-            if (t <= 100 && t % 5 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 5, 0, 1, posx(t), 10, 0) }));
+            if (t <= 100 && t % 5 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 5, 0, 1, t == 100 ? 256000.0 : 0.5 * t, 10, 0) }));
+            type8(st, p, kB, t, ev);
+        }
+        check(ev.empty(), "no bridge from samples 51 km apart");
+    }
+    {
+        State st; Params p = base_params(); std::vector<Ev> ev;
+        for (uint32_t t = 0; t <= 400; t++) {
+            if (t <= 100 && t % 5 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 5, 0, 1, 12.0, 10, 0) }));
+            type8(st, p, kB, t, ev);
+        }
+        check(ev.empty(), "no bridge for a vehicle at rest");
+    }
+}
+static void scenario_off() {
+    printf("[S7] relay off: nothing added, nothing rewritten\n");
+    State st; Params p = base_params(); p.enabled = false; std::vector<Ev> ev; bool rewritten = false;
+    for (uint32_t t = 0; t <= 900; t++) {
+        if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 1, posx(t), 10, 0) }));
+        if (t % 294 == 0) if (!ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) })).empty()) rewritten = true;
+        type8(st, p, kB, t, ev);
+    }
+    check(ev.empty() && !rewritten, "off: the frames go out as they are");
+}
+static void scenario_removal_idle() {
+    printf("[S8] removal (0x2C / 0x38) and idle entries stop the additions\n");
+    {
+        State st; Params p = base_params(); std::vector<Ev> ev;
+        for (uint32_t t = 0; t <= 400; t++) {
+            if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 1, posx(t), 10, 0) }));
+            if (t == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) }));
             if (t == 150) { std::vector<uint8_t> b = make_removal(t, 0x2C, 7); on_type8(st, kB, b.data(), (int)b.size()); }
             type8(st, p, kB, t, ev);
         }
@@ -218,35 +251,33 @@ static void scenario_removal_idle() {
         State st; Params p = base_params(); std::vector<Ev> ev;
         for (uint32_t t = 0; t <= 400; t++) {
             if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 1, posx(t), 10, 0) }));
-            if (t == 50) ch2(st, p, kB, make_ch2(t, { make_entry(7, 85, 0, 1, posx(t), 10, 0) }));
+            if (t == 50) ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) }));
             if (t == 150) { std::vector<uint8_t> b = make_removal(t, 0x38, 7); on_type8(st, kB, b.data(), (int)b.size()); }
             type8(st, p, kB, t, ev);
         }
-        int after = 0; for (auto& e : ev) if (e.tick > 150 && e.tick < 155) after++;
+        int after = 0; for (auto& e : ev) if (e.tick > 150) after++;
         check(after == 0, "0x38: the pair is gone until the server sends the vehicle to B again");
     }
     {
-        State st; Params p = base_params(); std::vector<Ev> ev; std::vector<uint8_t> idleOut;
+        State st; Params p = base_params(); std::vector<Ev> ev;
         for (uint32_t t = 0; t <= 400; t++) {
             if (t <= 150 && t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 1, posx(t), 10, 0) }));
             if (t == 160) ch2(st, p, kA, make_ch2(t, { make_entry(7, kIdleX, 1, 1, posx(150), 10, 0) }));
-            if (t == 50) ch2(st, p, kB, make_ch2(t, { make_entry(7, 85, 0, 1, posx(t), 10, 0) }));
-            if (t == 170) idleOut = ch2(st, p, kB, make_ch2(t, { make_entry(7, kIdleX, 1, 1, posx(150), 10, 0) }));
+            if (t == 50) ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) }));
             type8(st, p, kB, t, ev);
         }
         int after = 0; for (auto& e : ev) if (e.tick > 160) after++;
         check(after == 0, "idle: nothing added once the vehicle is at rest");
-        check(idleOut.empty() && !is_active(st, kB, 7), "idle entry to B left as it is, run ended");
     }
 }
 static void scenario_caps() {
-    printf("[S8] caps: 4096 B per frame, bandwidth cap\n");
+    printf("[S9] caps: 4096 B per frame, bandwidth cap\n");
     {
         State st; Params p = base_params(); std::vector<Ev> ev;
         for (uint32_t t = 0; t <= 6; t++) {
             if (t % 5 == 0) {
                 std::vector<std::vector<uint8_t>> a, b;
-                for (int i = 0; i < 12; i++) { a.push_back(make_entry(1000 + i, 5, 0, 12, posx(t), 10, i)); if (t == 0) b.push_back(make_entry(1000 + i, 85, 0, 12, posx(t), 10, i)); }
+                for (int i = 0; i < 12; i++) { a.push_back(make_entry(1000 + i, 5, 0, 12, posx(t), 10, i)); if (t == 0) b.push_back(make_entry(1000 + i, 294, 0, 12, posx(t), 10, i)); }
                 ch2(st, p, kA, make_ch2(t, a)); if (t == 0) ch2(st, p, kB, make_ch2(t, b));
             }
             type8(st, p, kB, t, ev);
@@ -259,7 +290,7 @@ static void scenario_caps() {
         State st; Params p = base_params(); p.capKbpsPerPeer = 1; std::vector<Ev> ev;
         for (uint32_t t = 0; t <= 130; t++) {
             if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 2, posx(t), 10, 0) }));
-            if (t == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 85, 0, 2, posx(t), 10, 0) }));
+            if (t == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 294, 0, 2, posx(t), 10, 0) }));
             type8(st, p, kB, t, ev);
         }
         // cap = 1 kbit/s over a 60-tick window = 125 B; one 97 B message per window
@@ -267,37 +298,38 @@ static void scenario_caps() {
     }
 }
 static void scenario_same_tick() {
-    printf("[S9] no entry at the tick of a native entry to the recipient; ch2 rewrite touches X only\n");
+    printf("[S10] no entry at the tick of a native entry to the recipient; ch2 rewrite touches X only\n");
     State st; Params p = base_params(); std::vector<Ev> ev; bool onlyX = true;
     for (uint32_t t = 0; t <= 400; t++) {
         if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 2, posx(t), 10, 0) }));
         if (t % 37 == 0) {
-            std::vector<uint8_t> f = make_ch2(t, { make_entry(7, 37, 0, 2, posx(t), 10, 0), make_entry(8, 37, 0, 2, 1, 2, 3) });
+            std::vector<uint8_t> f = make_ch2(t, { make_entry(7, 294, 0, 2, posx(t), 10, 0), make_entry(8, 294, 0, 2, 1, 2, 3) });
             std::vector<uint8_t> r = ch2(st, p, kB, f);
-            if (!r.empty()) {                                 // both vehicles run (V by A's samples, 8 by prediction): X bytes only
-                rec::Entry18 e[4]; rec::Walk18 w = rec::walk18(f.data() + 8, (int)f.size() - 8, e, 4);
-                for (size_t k = 0; k < f.size(); k++) {
-                    bool inX = false; for (int i = 0; i < w.entries; i++) if (k == 8 + (size_t)e[i].off + 5 || k == 8 + (size_t)e[i].off + 6) inX = true;
-                    if (f[k] != r[k] && !inX) onlyX = false;
-                }
+            if (!r.empty()) {                                 // vehicle 7 has a denser source: its X bytes only
+                rec::Entry18 e[4]; rec::walk18(f.data() + 8, (int)f.size() - 8, e, 4);
+                size_t x0 = 8 + (size_t)e[0].off + 5;
+                for (size_t k = 0; k < f.size(); k++) if (f[k] != r[k] && k != x0 && k != x0 + 1) onlyX = false;
             }
         }
         type8(st, p, kB, t, ev);
     }
     int same = 0; for (auto& e : ev) if (e.tick % 37 == 0) same++;
     check(same == 0, "no added entry at a native entry's tick");
-    check(onlyX, "rewrite changes only the running pair's X bytes");
+    check(onlyX, "rewrite changes only vehicle 7's X bytes");
 }
 static int run_unit_tests() {
-    scenario_real(); scenario_predict(); scenario_guard(); scenario_jump(); scenario_off(); scenario_close_stop();
-    scenario_removal_idle(); scenario_caps(); scenario_same_tick();
+    scenario_relay(true); scenario_relay(false); scenario_min_x(); scenario_equal(); scenario_steady_sparse();
+    scenario_bridge(); scenario_guards(); scenario_off(); scenario_removal_idle(); scenario_caps(); scenario_same_tick();
     printf("unit scenarios: %s\n", g_fail ? "FAILED" : "all ok");
     return g_fail;
 }
 
-// ---------- capture replay ----------
-struct PairStream { std::vector<uint32_t> nat, added; };
+struct PairStream {
+    std::vector<std::pair<uint32_t, uint16_t>> nat, sent;   // (tick, X): the server's own entries / what B got (rewritten + added)
+    uint32_t idleTick = 0;                                  // a stretch at rest ended the stream here (not counted)
+};
 // --dump FILE: one line per edited frame (FNV-1a 64 of every output byte), for byte-identical checks across refactors.
+// --raw FILE: every frame of the replay as it went out (the edited one where edited), for byte-level comparison.
 static FILE* g_dump = nullptr;
 static FILE* g_raw = nullptr;
 static uint64_t fnv64(const uint8_t* q, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= q[i]; h *= 1099511628211ull; } return h; }
@@ -309,12 +341,11 @@ static void write_raw(uint64_t seq, uint64_t sid, int32_t ch, uint32_t tick, con
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: test_relay18 <file.swcap> [--off] [--gap N] [--dump FILE] [--legacy|--pre1528]\n"); return 1; }
-    bool off = false; int gap = 5;
+    if (argc < 2) { printf("usage: test_relay18 <file.swcap> [--off] [--dump FILE] [--raw FILE] [--legacy|--pre1528]\n"); return 1; }
+    bool off = false;
     for (int i = 2; i < argc; i++) {
         rec::era_flag(argv[i]);
         if (!strcmp(argv[i], "--off")) off = true;
-        else if (!strcmp(argv[i], "--gap") && i + 1 < argc) gap = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) g_dump = fopen(argv[++i], "w");
         else if (!strcmp(argv[i], "--raw") && i + 1 < argc) g_raw = fopen(argv[++i], "wb");
     }
@@ -326,12 +357,11 @@ int main(int argc, char** argv) {
     char hdr[7] = {0}; fread(hdr, 1, 6, f);
     if (hdr[0] != 'S' || hdr[5] != 0x02) { printf("not SWCAP v2\n"); fclose(f); return 1; }
 
-    Params p = base_params(); p.enabled = !off; p.gap = gap;
+    Params p = base_params(); p.enabled = !off;
     State st;
-    uint64_t ch2Full = 0, ch2Edited = 0, t8 = 0, t8Edited = 0, addedEnt = 0, addedBytes = 0;
+    uint64_t posUpdates = 0, ch2Full = 0, ch2Edited = 0, t8 = 0, t8Edited = 0, addedEnt = 0, addedBytes = 0;
     uint64_t chkBytesBad = 0, chkPrefixBad = 0, chkMsgBad = 0, chkXBad = 0, chkFlagBad = 0, chkRewriteBad = 0, chkAgeBad = 0, chkSameTick = 0;
     std::map<std::pair<uint64_t, uint32_t>, PairStream> streams;
-    std::map<std::pair<uint64_t, uint32_t>, bool> running;          // test's own view: a flag=1 entry went out, no stop yet
     std::vector<uint8_t> buf;
     for (;;) {
         uint8_t dir; if (fread(&dir, 1, 1, f) != 1) break;
@@ -339,6 +369,13 @@ int main(int argc, char** argv) {
         if (fread(&seq, 8, 1, f) != 1 || fread(&tickMs, 8, 1, f) != 1 || fread(&sid, 8, 1, f) != 1 ||
             fread(&ch, 4, 1, f) != 1 || fread(&flags_, 4, 1, f) != 1 || fread(&orig, 4, 1, f) != 1 || fread(&stored, 4, 1, f) != 1) break;
         buf.resize(stored); if (stored && fread(buf.data(), 1, stored, f) != stored) break;
+        if (dir == 1 && ch == 0 && stored == orig && stored >= 22 && rec::U32(buf.data(), (int)stored, 0) == 0 &&
+            rec::U32(buf.data(), (int)stored, 8) == 1 && rec::U32(buf.data(), (int)stored, 12) == 3) {   // client stream: 0x2F
+            const uint8_t* body = buf.data() + 8; int blen = (int)stored - 8;
+            rec::Walk w = rec::walk_client(body, blen);
+            if (w.firstPose >= 0 && w.firstPose + 56 <= blen) { double pp[3]; memcpy(pp, body + w.firstPose + 28, 24); on_peer_pos(st, sid, pp); posUpdates++; }
+            continue;
+        }
         if (dir != 0 || stored != orig || stored < 28) continue;
         if (*reinterpret_cast<const uint32_t*>(buf.data()) != 0) continue;      // frag == 0 only (as the hook)
         if (rec::U32(buf.data(), (int)stored, 4) != stored - 8) continue;
@@ -349,20 +386,23 @@ int main(int argc, char** argv) {
             if (!w.full || w.entries > kMaxFrameEnt) continue;
             ch2Full++;
             uint32_t ftick = rec::U32(buf.data(), (int)stored, 16);
-            for (int i = 0; i < w.entries; i++) if (usable_sample(es[i])) streams[{ sid, es[i].vehicleId }].nat.push_back(ftick);
             uint32_t nc = 0; uint8_t* c = on_ch2(st, p, sid, buf.data(), stored, es.data(), w.entries, nc);
+            std::vector<rec::Entry18> ed(kMaxFrameEnt);
+            rec::Walk18 we{};
+            if (c) we = rec::walk18(c + 8, (int)nc - 8, ed.data(), kMaxFrameEnt);
+            for (int i = 0; i < w.entries; i++) {
+                auto& ps = streams[{ sid, es[i].vehicleId }];
+                if (!usable_sample(es[i])) { ps.nat.clear(); ps.sent.clear(); continue; }   // at rest: a new stream starts later
+                ps.nat.push_back({ ftick, es[i].gap });
+                ps.sent.push_back({ ftick, c && we.full && i < we.entries ? ed[i].gap : es[i].gap });
+            }
             if (c) {
                 ch2Edited++;
-                std::vector<rec::Entry18> ed(kMaxFrameEnt);
-                rec::Walk18 we = rec::walk18(c + 8, (int)nc - 8, ed.data(), kMaxFrameEnt);
                 bool good = we.full && we.entries == w.entries && nc == stored;
                 for (int i = 0; i < w.entries && good; i++) {
-                    auto key = std::make_pair(sid, es[i].vehicleId);
-                    bool xd = ed[i].gap != es[i].gap, fd = ed[i].flag != es[i].flag;
-                    if (xd && (ed[i].gap != gap_of(p) || !running[key])) good = false;               // X -> gap on a run only
-                    if (fd) { if (ed[i].flag != 1 || !running[key]) good = false; running[key] = false; }   // stop snap ends it
+                    if (ed[i].gap > es[i].gap || ed[i].flag != es[i].flag) good = false;           // X lowered only, flags kept
                     for (int k = es[i].off; k < es[i].off + es[i].len && good; k++) {
-                        bool editable = k == es[i].off + 5 || k == es[i].off + 6 || k == es[i].off + 7;
+                        bool editable = k == es[i].off + 5 || k == es[i].off + 6;
                         if (!editable && buf[8 + k] != c[8 + k]) good = false;
                     }
                 }
@@ -371,7 +411,6 @@ int main(int argc, char** argv) {
                 write_raw(seq, sid, ch, ftick, c, nc);
                 free(c);
             } else write_raw(seq, sid, ch, ftick, buf.data(), stored);
-            for (int i = 0; i < w.entries; i++) running[{ sid, es[i].vehicleId }] = is_active(st, sid, es[i].vehicleId);
             continue;
         }
         // ---- type-8 frame to this recipient: removals, then the append ----
@@ -402,57 +441,47 @@ int main(int argc, char** argv) {
                 const Added& a = log[i];
                 auto key = std::make_pair(sid, a.vid);
                 const rec::Entry18* e = i < (size_t)wm.entries ? &me[i] : nullptr;
-                if (!e || e->gap != gap_of(p) || e->flag != a.flag) chkXBad++;
-                if (a.flag != (running[key] ? 0 : 1)) chkFlagBad++;                          // flag=1 exactly on a run's first entry
+                if (!e || e->gap != a.x || a.x < 5 || a.x > 720) chkXBad++;
+                if (!e || e->flag != 0) chkFlagBad++;                                            // no flags any more
                 if (a.age < 0 || a.age > kMaxNativeGap) chkAgeBad++;
                 auto& s = streams[key];
-                if (!s.nat.empty() && s.nat.back() == tick) chkSameTick++;
-                s.added.push_back(tick);
-                running[key] = true;
+                if (!s.nat.empty() && s.nat.back().first == tick) chkSameTick++;
+                s.sent.push_back({ tick, a.x });
                 addedEnt++;
             }
             free(c);
         }
     }
-    fclose(f);
     if (g_raw) fclose(g_raw);
-    // holes above kMaxHole in each pair's stream, native only vs with the added entries (from its first native entry to
-    // its last one: past that the vehicle left the recipient or the capture ended)
-    uint64_t holesNat = 0, holesRelay = 0, frozeNat = 0, frozeRelay = 0;
+    fclose(f);
+    // ticks the client spends frozen per (recipient, vehicle), by the client model of frozen_ticks(), from its first native
+    // entry to its last one (past that the vehicle left the recipient or the capture ended); streams restart at rest
+    uint64_t frozeNat = 0, frozeRelay = 0, pairsFrozeNat = 0, pairsFrozeRelay = 0;
     for (auto& [key, s] : streams) {
         if (s.nat.size() < 2) continue;
-        uint32_t a = s.nat.front(), b = s.nat.back();
-        auto count = [&](std::vector<uint32_t> t, uint64_t& holes, uint64_t& froze) {
-            std::sort(t.begin(), t.end());
-            for (size_t i = 1; i < t.size(); i++) {
-                if (t[i] < a || t[i] > b) continue;
-                int32_t h = (int32_t)(t[i] - t[i - 1]);
-                if (h > kMaxHole) { holes++; froze += (uint64_t)(h - kMaxHole); }
-            }
-        };
-        count(s.nat, holesNat, frozeNat);
-        std::vector<uint32_t> all = s.nat; all.insert(all.end(), s.added.begin(), s.added.end());
-        count(all, holesRelay, frozeRelay);
+        uint32_t b = s.nat.back().first;
+        std::vector<std::pair<uint32_t, uint16_t>> sent;
+        for (auto& e : s.sent) if (e.first <= b) sent.push_back(e);
+        int32_t fn = frozen_ticks(s.nat, b), fr = frozen_ticks(sent, b);
+        frozeNat += fn; frozeRelay += fr; if (fn) pairsFrozeNat++; if (fr) pairsFrozeRelay++;
     }
-    printf("capture %s: ch2 msgType18 frames (full walk) %llu, type-8 frames %llu, relay %s, gap %d\n", argv[1],
-           (unsigned long long)ch2Full, (unsigned long long)t8, off ? "OFF" : "ON", gap_of(p));
-    printf("  type-8 frames with an added message %llu, entries %llu (real %llu, predicted %llu), bytes %llu\n",
-           (unsigned long long)t8Edited, (unsigned long long)addedEnt, (unsigned long long)st.cnt.entriesReal,
-           (unsigned long long)st.cnt.entriesPredicted, (unsigned long long)addedBytes);
-    printf("  ch2 frames edited %llu (X rewritten %llu), runs started %llu / stopped %llu (snap %llu; off %llu, no data %llu, idle %llu)\n",
-           (unsigned long long)ch2Edited, (unsigned long long)st.cnt.ch2Rewrites, (unsigned long long)st.cnt.pairsStarted,
-           (unsigned long long)st.cnt.pairsStopped, (unsigned long long)st.cnt.snapsStop, (unsigned long long)st.cnt.stopWhy[1],
-           (unsigned long long)st.cnt.stopWhy[2], (unsigned long long)st.cnt.stopWhy[3]);
-    printf("  no prediction possible %llu, budget skips %llu, refused %llu, removed %llu, held for a same-tick native %llu\n",
-           (unsigned long long)st.cnt.noPrediction, (unsigned long long)st.cnt.budgetSkips, (unsigned long long)st.cnt.refusedAppends,
+    printf("capture %s: ch2 msgType18 frames (full walk) %llu, type-8 frames %llu, peer positions %llu, relay %s\n", argv[1],
+           (unsigned long long)ch2Full, (unsigned long long)t8, (unsigned long long)posUpdates, off ? "OFF" : "ON");
+    printf("  type-8 frames with an added message %llu, entries %llu, bytes %llu\n",
+           (unsigned long long)t8Edited, (unsigned long long)addedEnt, (unsigned long long)addedBytes);
+    printf("  relayed %llu, bridged %llu; ch2 frames edited %llu (X lowered %llu)\n",
+           (unsigned long long)st.cnt.entriesRelayed, (unsigned long long)st.cnt.entriesBridged,
+           (unsigned long long)ch2Edited, (unsigned long long)st.cnt.ch2Rewrites);
+    printf("  no entry possible %llu, budget skips %llu, refused %llu, removed %llu, held for a same-tick native %llu\n",
+           (unsigned long long)st.cnt.noEntry, (unsigned long long)st.cnt.budgetSkips, (unsigned long long)st.cnt.refusedAppends,
            (unsigned long long)st.cnt.removed, (unsigned long long)st.cnt.deferredSameTick);
-    printf("  holes > %d ticks (the client freezes): native only %llu (%llu ticks frozen) -> with the relay %llu (%llu ticks)\n",
-           kMaxHole, (unsigned long long)holesNat, (unsigned long long)frozeNat, (unsigned long long)holesRelay, (unsigned long long)frozeRelay);
+    printf("  client frozen (D model): native only %llu ticks in %llu pairs -> with the relay %llu ticks in %llu pairs\n",
+           (unsigned long long)frozeNat, (unsigned long long)pairsFrozeNat, (unsigned long long)frozeRelay, (unsigned long long)pairsFrozeRelay);
     struct Row { const char* name; uint64_t v; } rows[] = {
         { "entry bytes <= 4096 per frame", chkBytesBad }, { "prefix unchanged (bodyLen/count only)", chkPrefixBad },
-        { "message walks, tick = frame tick", chkMsgBad }, { "added X = gap, flag as logged", chkXBad },
-        { "flag=1 exactly on a run's first entry", chkFlagBad }, { "sample used at most 720 ticks old", chkAgeBad },
-        { "no added entry after a same-tick native", chkSameTick }, { "ch2 edit: X -> gap / stop flag on runs only", chkRewriteBad } };
+        { "message walks, tick = frame tick", chkMsgBad }, { "added X = logged source X (5..720), flag", chkXBad },
+        { "added entries carry flag 0", chkFlagBad }, { "sample used at most 720 ticks old", chkAgeBad },
+        { "no added entry after a same-tick native", chkSameTick }, { "ch2 edit: X lowered, nothing else", chkRewriteBad } };
     uint64_t total = 0;
     for (auto& r : rows) { printf("  check %-42s %s (%llu)\n", r.name, r.v ? "FAIL" : "ok", (unsigned long long)r.v); total += r.v; }
     if (g_dump) fclose(g_dump);

@@ -458,11 +458,11 @@ int run_probe_drone_zero(SOCKET s, const std::string& probeIni) {
 int run_plugin_reload_tests(SOCKET s, const std::string& root, const std::string& iniPath) {
     int before = failures;
     const std::string configIni = root + "\\plugins\\configtest.ini";
-    check(ok(call(s, "{\"cmd\":\"config.set\",\"key\":\"gap\",\"value\":7}")), "a main runtime setting is changed in memory");
+    check(ok(call(s, "{\"cmd\":\"config.set\",\"key\":\"budgetWindow\",\"value\":7}")), "a main runtime setting is changed in memory");
     const std::string baseBefore = read_bytes(iniPath);
     check(write_bytes(configIni, "count = 6\r\n"), "write a hand-edited plug-in INI for the single-plug-in reload");
     std::string r = call(s, "{\"cmd\":\"config.reload\",\"plugin\":\"configtest\"}");
-    check(ok(r) && get_config_value(r, "configtest.count", 6) && get_config_value(r, "gap", 7),
+    check(ok(r) && get_config_value(r, "configtest.count", 6) && get_config_value(r, "budgetWindow", 7),
           "config.reload with plugin applies that plug-in's file and keeps the runtime main settings");
     check(read_bytes(iniPath) == baseBefore, "single-plug-in reload does not read or rewrite swhook.ini");
     r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.count\",\"value\":4}");

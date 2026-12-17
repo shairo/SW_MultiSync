@@ -13,7 +13,7 @@
 namespace config {
 
 struct Cfg {
-    int gap = 5, budgetWindow = 60, capKbpsPerPeer = 2000;
+    int budgetWindow = 60, capKbpsPerPeer = 2000;
     int relay = 0, capture = 0, ipcPort = 28215, autoInject = 1, debugUi = 0;
     int pluginsEnabled = 1;
     int log = 1, dumpWalkFail = 0, dumpWalkFailMax = 200;
@@ -25,7 +25,6 @@ struct CfgField {
     const char* help; const char* helpJa;
 };
 inline const CfgField kCfgFields[] = {
-    {"gap", true, &Cfg::gap, nullptr, false, "least spacing of added entries and their X (ticks, 1..30)", "中継で足す位置の最小間隔（tick、1〜30）"},
     {"budgetWindow", true, &Cfg::budgetWindow, nullptr, false, "bandwidth window (ticks)", "通信量の上限を数える区間（tick）"},
     {"capKbpsPerPeer", true, &Cfg::capKbpsPerPeer, nullptr, false, "per-peer relay bandwidth cap (kbit/s)", "1人あたりの中継帯域上限（kbit/s）"},
     {"relay", true, &Cfg::relay, nullptr, true, "1 = relay ON at startup", "1 = 注入時に同期改善を ON"},
@@ -48,7 +47,6 @@ inline bool set_cfg(const char* k, double v) {
     auto ci = [](double x) { return (int)(x + 0.5); };
     const auto* f = find_field(k); if (!f) return false;
     if (f->isInt) g_cfg.*f->ip = ci(v); else g_cfg.*f->dp = v;
-    if (g_cfg.gap < 1) g_cfg.gap = 1; if (g_cfg.gap > 30) g_cfg.gap = 30;
     if (g_cfg.budgetWindow < 1) g_cfg.budgetWindow = 1;
     if (g_cfg.relay) g_cfg.relay = 1; if (g_cfg.capture) g_cfg.capture = 1;
     if (g_cfg.ipcPort < 1 || g_cfg.ipcPort > 65535) g_cfg.ipcPort = 28215;
