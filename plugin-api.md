@@ -130,6 +130,15 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 | 状態の行（`key`・`label`・`value`）と `data` の名前 | `test_pluginhost.cpp` | `status rows: key, label and value keep their names`、`status data: the written field keeps its name and value` |
 | 登録コマンドが引数付きで応答を返す | `test_plugin_dllload.cpp` | `a plug-in command with its arguments replies with its records and fed counts`、`failed plug-in command replies with one error key holding the plug-in's reason` |
 | 設定の読み込み・既定値・日本語の表示名 | `test_plugin_dllload.cpp` | `reload reads prepared plugin settings`、`defaults command resets all plugin settings in one save`、`config field metadata exposes Japanese-only plugin labels` |
+| `get_world_tick`（既知の tick と世代を返す） | `test_pluginhost.cpp` | `get_world_tick: the plug-in reads the known tick and its generation` |
+| `on_config`（初回は各設定の値を受け取る） | `test_pluginhost.cpp` | `on_config: the initial value of each setting reaches the plug-in` |
+| `on_game_pose`（元の msgType 18 の項目） | `test_pluginhost.cpp` | `on_game_pose: the plug-in gets the original pose fields` |
+| `drop_all_external`（外部の源をすべて消す）、消したあとの `put_external` | `test_pluginhost.cpp` | `drop_all_external: every external source is dropped`、`put_external again after the drop: a new source is accepted` |
+| 設定の範囲外の値は拒否し、ファイルと有効値は変えない | `test_plugin_dllload.cpp` | `an out-of-range value is refused and the file and effective value stay unchanged` |
+| GUI の入口 `call_ipc`（応答・重複する項目・未所有のコマンド・同時実行・プラグインが決めた要求 ID） | `test_plugin_gui_host.cpp` | `matching response accepted`、`host attaches instance, id, and version scope`、`duplicate request fields rejected`、`unowned command rejected`、`shared IPC gate rejects a concurrent request`、`plugin supplied request id rejected` |
+| GUI の応答バッファ（`SWPLUGIN_GUI_MAX_REPLY_BYTES` より小さいものは送信前に拒否） | `test_plugin_gui_host.cpp` | `a reply buffer smaller than SWPLUGIN_GUI_MAX_REPLY_BYTES is refused before any request is sent` |
+| `SWPLUGIN_GUI_SNAPSHOT_HOOKED`・`RELAY`（サーバーが応答しているあいだだけ立つ） | `test_plugin_gui_host.cpp` | `a running server sets HOOKED and RELAY on the screens`、`a server that is up but not hooked does not set HOOKED`、`the server coming back sets HOOKED again` |
+| GUI の版の照合（major.minor が同じなら patch の違いは開く） | `test_plugin_gui_host.cpp` | `a newer patch of the same major.minor opens the screen`、`a different product minor version falls back` |
 | GUI の更新要求（`request_refresh`、GUI ABI 側のみ） | `test_plugin_gui_host.cpp` | `exactly one refresh is posted after the question closes` |
 
 `request_refresh` は GUI ABI（`src/pluginapi/swplugin_gui.h`）にだけあり、プラグイン本体の ABI にはありません。上の表のとおり GUI 側の検査で扱います。

@@ -181,6 +181,10 @@ struct Compat {
     int resetCalls = 0; uint32_t resetReason = 0, resetNewTick = 0; uint64_t resetGeneration = 0;
     int removedCalls = 0; uint32_t removedVehicle = 0, removedScope = 0;
     int shutdownCalls = 0;
+    SwWorldTick worldTick{};                   // what get_world_tick returned
+    SwResult worldRc = SWPLUGIN_E_INTERNAL;
+    int gamePoseCalls = 0; uint32_t gpVid = 0, gpTick = 0; uint16_t gpX = 0; uint8_t gpFlag = 9; double gpPx = 0;
+    int configCalls = 0; std::string configKey; uint32_t configReason = 0; double configValue = -1;
 };
 Compat compat;
 std::vector<std::pair<uint32_t, std::string>> hostLogs;
@@ -196,6 +200,14 @@ void SWPLUGIN_CALL reset_compat(void* p, const SwWorldReset* e) {
 }
 void SWPLUGIN_CALL removed_compat(void* p, const SwVehicleRemoved* e) {
     Compat* q = static_cast<Compat*>(p); q->removedCalls++; q->removedVehicle = e->vehicle_id; q->removedScope = e->scope;
+}
+void SWPLUGIN_CALL game_pose_compat(void* p, const SwGamePose* pose) {
+    Compat* q = static_cast<Compat*>(p); q->gamePoseCalls++;
+    q->gpVid = pose->vehicle_id; q->gpTick = pose->tick; q->gpX = pose->x_ticks; q->gpFlag = pose->flag; q->gpPx = pose->position_m[0];
+}
+void SWPLUGIN_CALL config_compat(void* p, const SwConfigChange* c) {
+    Compat* q = static_cast<Compat*>(p); q->configCalls++;
+    q->configKey.assign(c->key.data, c->key.bytes); q->configReason = c->reason; q->configValue = c->value;
 }
 void SWPLUGIN_CALL status_compat(void* p, SwWriteSink* sink) {
     Compat* q = static_cast<Compat*>(p);
@@ -217,6 +229,11 @@ SwResult SWPLUGIN_CALL ipc_compat(void* p, const SwIpcRequest* req) {
     } else if (q->action == "counters") {
         std::memset(&q->counters, 0, sizeof q->counters); q->counters.size = sizeof q->counters;
         rc = h->get_external_counters(ctx, &q->counters);
+    } else if (q->action == "drop_all") {
+        rc = h->drop_all_external(ctx);
+    } else if (q->action == "world_tick") {
+        std::memset(&q->worldTick, 0, sizeof q->worldTick); q->worldTick.size = sizeof q->worldTick;
+        rc = h->get_world_tick(ctx, &q->worldTick); q->worldRc = rc;
     } else if (q->action == "log") {
         SwText m = text("compat log line"); rc = h->log(ctx, SWPLUGIN_LOG_WARNING, &m);
     } else if (q->action == "follow" || q->action == "self_offset" || q->action == "clear") {
@@ -241,9 +258,13 @@ SwResult SWPLUGIN_CALL init_compat(const SwHostApi* h, SwPluginApi* out) {
     if (r != SWPLUGIN_OK) return r;
     SwStatusRow row{}; row.size = sizeof row; row.key = text("state"); row.label = text("状態");
     if ((r = h->register_status_row(h->host_context, &row)) != SWPLUGIN_OK) return r;
+    SwConfigDef cfg{}; cfg.size = sizeof cfg; cfg.type = SWPLUGIN_CFG_I32; cfg.flags = SWPLUGIN_CFG_SHOW;
+    cfg.key = text("level"); cfg.label = text("段階"); cfg.help = text(""); cfg.default_value = 3; cfg.min_value = 0; cfg.max_value = 10;
+    if ((r = h->register_config(h->host_context, &cfg)) != SWPLUGIN_OK) return r;
     SwPluginApi api{}; api.size = sizeof api; api.plugin_context = &compat;
     api.shutdown = shutdown_compat; api.on_tick = tick_compat; api.on_world_reset = reset_compat;
     api.on_vehicle_removed = removed_compat; api.on_ipc = ipc_compat; api.on_status = status_compat;
+    api.on_game_pose = game_pose_compat; api.on_config = config_compat;
     *out = api; return SWPLUGIN_OK;
 }
 
@@ -422,6 +443,12 @@ int main() {
         for (const auto& l : hostLogs) if (l.first == SWPLUGIN_LOG_WARNING && l.second == "compat log line") logged = true;
         check(compat.lastResult == SWPLUGIN_OK && logged, "log: the plug-in's line reaches the host log at its level");
 
+        compat.action = "world_tick"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.worldRc == SWPLUGIN_OK && compat.worldTick.known == 1 && compat.worldTick.tick == 100 && compat.worldTick.generation == 1,
+              "get_world_tick: the plug-in reads the known tick and its generation");
+        check(compat.configCalls >= 1 && compat.configKey == "level" && compat.configReason == SWPLUGIN_CFG_INITIAL && compat.configValue == 3,
+              "on_config: the initial value of each setting reaches the plug-in");
+
         // vehicle 88 (external source), B = sid 321 with its own native sample at tick 100 (X 294)
         observe_native(relay, 321, 88, 100, 294, 0);
         compat.action = "external"; compat.poseTick = 110; compat.poseX = 30; host.ipc("{\"cmd\":\"compat.run\"}");
@@ -459,6 +486,21 @@ int main() {
             free(copy);
         }
         check(flagged && gapOut == 294, "A3 (bytes): B's next native entry of V is flag 1 at its own X");
+
+        // drop_all_external: a fresh source for vehicle 88 (its history was emptied by the drop above), then drop all
+        observe_native(relay, 321, 88, 130, 294, 0);
+        compat.action = "external"; compat.poseTick = 140; compat.poseX = 32; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.lastResult == SWPLUGIN_OK && relay.srcs[88].extTick == 140, "put_external again after the drop: a new source is accepted");
+        compat.action = "drop_all"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.lastResult == SWPLUGIN_OK && relay.srcs[88].extTick == 0 && relay.srcs[88].extOwner == 0,
+              "drop_all_external: every external source is dropped");
+
+        // on_game_pose: the host passes the original msgType 18 fields of a pose (before any relay change)
+        SwGamePose gp{}; gp.size = sizeof gp; gp.vehicle_id = 99; gp.peer_id = 321; gp.tick = 300; gp.x_ticks = 294; gp.body_count = 1;
+        gp.position_m[0] = 1.5; gp.native_q[3] = 1;
+        host.dispatch_game_pose(gp);
+        check(compat.gamePoseCalls == 1 && compat.gpVid == 99 && compat.gpTick == 300 && compat.gpX == 294 && compat.gpFlag == 0 && compat.gpPx == 1.5,
+              "on_game_pose: the plug-in gets the original pose fields");
 
         // set_appearance: FOLLOW, then SELF_OFFSET replaces it; a vehicle under a rule is not relayed; WORLD removal ends it
         compat.action = "follow"; host.ipc("{\"cmd\":\"compat.run\"}");

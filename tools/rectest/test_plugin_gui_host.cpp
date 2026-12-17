@@ -140,6 +140,10 @@ void test_request(ReplyMode mode, const std::wstring& folder, HWND parent, const
             server.request.find("\"expectedPluginVersion\":\"1.2.3\"") != std::string::npos,
             "host attaches instance, id, and version scope");
         check(server.requestCount == 1, "valid GUI request sent once");
+        char smallReply[16]{}; uint32_t smallBytes = 0;
+        check(view.host.call_ipc(view.host.gui_context, &text, smallReply, sizeof smallReply, &smallBytes) == SWPLUGIN_E_INVALID &&
+            server.requestCount == 1 && smallBytes == 0,
+            "a reply buffer smaller than SWPLUGIN_GUI_MAX_REPLY_BYTES is refused before any request is sent");
         std::string duplicate = "{\"cmd\":\"fixture.ping\",\"cmd\":\"fixture.ping\"}";
         SwText duplicateText{ sizeof(SwText), (uint32_t)duplicate.size(), duplicate.data() };
         check(view.host.call_ipc(view.host.gui_context, &duplicateText, reply, sizeof reply, &replyBytes) == SWPLUGIN_E_INVALID,
