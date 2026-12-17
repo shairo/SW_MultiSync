@@ -342,11 +342,15 @@ static void scenario_ext_run() {
             if (t == 588) check(!rB.empty() && ent0(rB).gap == 5 && ent0(rB).flag == 0, "run: B's native entry of V goes out at X 5");
             if (t == 882) {
                 check(!rB.empty() && ent0(rB).gap == 294 && ent0(rB).flag == 1, "stop: B's next native entry of V is flag 1 at its X");
-                // Steam refused that copy: the stop is owed again, so the same native entry carries it again.
-                rollback_ch2(st, kB, 882);
+                // Steam refused that copy (called, EResult != 1): the stop is owed again, so the same native entry carries it.
+                ch2_sent(st, kB, 882, true, 3);
                 std::vector<uint8_t> again = nat294(st, p, kB, 882);
                 check(!again.empty() && ent0(again).flag == 1, "refused copy: the stop is sent again");
-                commit_ch2(st, kB, 882);
+                // The copy never reached Steam (rc 1 but not called): the stop is owed again too.
+                ch2_sent(st, kB, 882, false, 1);
+                std::vector<uint8_t> again2 = nat294(st, p, kB, 882);
+                check(!again2.empty() && ent0(again2).flag == 1, "copy not handed to Steam: the stop is sent again");
+                ch2_sent(st, kB, 882, true, 1);
             }
             // (an empty result = nothing edited: the server's own entry, flag 0, goes out as it is)
             if (t == 1176) check(rB.empty() || ent0(rB).flag == 0, "stop: sent once, the native entry after it is flag 0");

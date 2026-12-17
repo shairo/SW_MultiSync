@@ -184,6 +184,7 @@ struct Compat {
     SwWorldTick worldTick{};                   // what get_world_tick returned
     SwResult worldRc = SWPLUGIN_E_INTERNAL;
     int gamePoseCalls = 0; uint32_t gpVid = 0, gpTick = 0; uint16_t gpX = 0; uint8_t gpFlag = 9; double gpPx = 0;
+    uint64_t gpPeer = 0; uint16_t gpBodies = 0; uint8_t gpIdle = 9; float gpQw = 0;
     int configCalls = 0; std::string configKey; uint32_t configReason = 0; double configValue = -1;
 };
 Compat compat;
@@ -204,6 +205,7 @@ void SWPLUGIN_CALL removed_compat(void* p, const SwVehicleRemoved* e) {
 void SWPLUGIN_CALL game_pose_compat(void* p, const SwGamePose* pose) {
     Compat* q = static_cast<Compat*>(p); q->gamePoseCalls++;
     q->gpVid = pose->vehicle_id; q->gpTick = pose->tick; q->gpX = pose->x_ticks; q->gpFlag = pose->flag; q->gpPx = pose->position_m[0];
+    q->gpPeer = pose->peer_id; q->gpBodies = pose->body_count; q->gpIdle = pose->idle; q->gpQw = pose->native_q[3];
 }
 void SWPLUGIN_CALL config_compat(void* p, const SwConfigChange* c) {
     Compat* q = static_cast<Compat*>(p); q->configCalls++;
@@ -513,6 +515,20 @@ int main() {
         host.dispatch_game_pose(gp);
         check(compat.gamePoseCalls == 1 && compat.gpVid == 99 && compat.gpTick == 300 && compat.gpX == 294 && compat.gpFlag == 0 && compat.gpPx == 1.5,
               "on_game_pose: the plug-in gets the original pose fields");
+
+        // A real ch2 frame through on_ch2_frame (what dllmain.cpp calls): the plug-in gets the fields as the server sent
+        // them, while the copy that goes to B has X lowered to the smallest X another peer got (50).
+        observe_native(relay, 555, 99, 310, 50, 0);
+        std::vector<uint8_t> f320 = wire_ch2(320, wire_entry(99, 294, 0, 2.5));
+        rec::Entry18 e320[4]; rec::Walk18 w320 = rec::walk18(f320.data() + 8, (int)f320.size() - 8, e320, 4);
+        uint32_t c320 = 0; const int callsBefore = compat.gamePoseCalls;
+        uint8_t* copy320 = pluginhost::on_ch2_frame(&host, relay, rp, 321, 320, f320.data(), (uint32_t)f320.size(), e320, w320.entries, c320, true);
+        uint16_t x320 = 0;
+        if (copy320) { rec::Entry18 o[4]; rec::Walk18 wo = rec::walk18(copy320 + 8, (int)c320 - 8, o, 4); if (wo.full && wo.entries == 1) x320 = o[0].gap; free(copy320); }
+        check(w320.full && x320 == 50, "on_ch2_frame: the copy to B carries the relay's X");
+        check(compat.gamePoseCalls == callsBefore + 1 && compat.gpVid == 99 && compat.gpPeer == 321 && compat.gpTick == 320 &&
+              compat.gpX == 294 && compat.gpFlag == 0 && compat.gpIdle == 0 && compat.gpBodies == 1 && compat.gpPx == 2.5 && compat.gpQw == 1.0f,
+              "on_game_pose from a ch2 frame: the server's own X, flag, pose and recipient, not the relay's copy");
 
         // set_appearance: FOLLOW, then SELF_OFFSET replaces it; a vehicle under a rule is not relayed; WORLD removal ends it
         compat.action = "follow"; host.ipc("{\"cmd\":\"compat.run\"}");

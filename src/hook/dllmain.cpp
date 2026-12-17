@@ -501,8 +501,8 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
             const uint32_t ch2Tick = rec::U32(body, blen, 8);
             vehs::on_t18(sid, ch2Tick, body, blen, r18es, rw.entries);
             appearance::observe_templates(g_r18.appearances, sid, ch2Tick, body, blen, r18es, rw.entries);
-            if (g_plugins) g_plugins->host.dispatch_game_poses(sid, ch2Tick, body, blen, r18es, rw.entries);
-            r18ch2 = relay18::on_ch2(g_r18, r18_params(), sid, b, cub, r18es, rw.entries, r18ch2cub, !dense);
+            r18ch2 = pluginhost::on_ch2_frame(g_plugins ? &g_plugins->host : nullptr, g_r18, r18_params(), sid, ch2Tick,
+                                              b, cub, r18es, rw.entries, r18ch2cub, !dense);
             r18ch2Tick = ch2Tick;
             bool appearancePaused = dense;
             auto dbg = g_t18dbg.find(sid);
@@ -738,8 +738,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     EnterCriticalSection(&g_cs);                                   // what Steam made of it (EResult, 1 = OK)
     stats::RcCount& rcc = stats::g_sendRc[rc]; rcc.calls++; rcc.bytes += cub;
     if (r18ch2Sent) {                                              // relay18: a refused ch2 copy takes its run's stop back (it is owed again)
-        if (calledSteam && rc == 1) relay18::commit_ch2(g_r18, sid, r18ch2Tick);
-        else relay18::rollback_ch2(g_r18, sid, r18ch2Tick);
+        relay18::ch2_sent(g_r18, sid, r18ch2Tick, calledSteam, rc);
     }
     if (appearanceTx.valid) {
         const bool accepted = calledSteam && rc == 1;

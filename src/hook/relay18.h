@@ -36,7 +36,7 @@
 //
 // All calls run under the DLL's g_cs.
 //   observe + rewrite : on_ch2()      every ch2 msgType 18 frame that walks fully, to any peer
-//   copy sent / refused: commit_ch2() / rollback_ch2()  (the copy on_ch2 built; a refused copy takes its stop back)
+//   copy sent / refused: ch2_sent()   (Steam's result for the copy on_ch2 built; a refused copy takes its stop back)
 //   peer position     : on_peer_pos() every client 0x2F (world position of the peer's player)
 //   removals          : on_type8()    every fully walked type-8 frame (0x2C gone for that peer, 0x38 despawned)
 //   append            : apply_type8() the type-8 frame of a recipient, appends at most one msgType 18 message
@@ -521,6 +521,13 @@ inline void rollback_ch2(State& st, uint64_t sid, uint32_t tick) {
         if (q != ps.pairs.end()) { q->second.extOn = true; q->second.extEnd = wasEnd; }
     }
     ps.ch2Undo.clear(); ps.hasCh2Undo = false;
+}
+
+// What Steam made of the ch2 copy on_ch2 built: accepted only when Steam was called and returned k_EResultOK (1).
+// Anything else (refused, or not handed to Steam at all) takes the copy's stop back, so the next native entry carries it.
+inline void ch2_sent(State& st, uint64_t sid, uint32_t tick, bool calledSteam, int32_t rc) {
+    if (calledSteam && rc == 1) commit_ch2(st, sid, tick);
+    else rollback_ch2(st, sid, tick);
 }
 
 // The peer's player is at `pos` (client 0x2F).

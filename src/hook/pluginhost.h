@@ -752,4 +752,14 @@ private:
     }
 };
 
+// One fully walked ch2 msgType 18 frame to `peer` (`es`: its entries, walked from frame + 8). The plug-ins get the
+// server's own entries first (on_game_pose: the original X, flag and pose, never the relay's edits), then the relay
+// observes the frame and builds its edited copy. Kept in one function so the order and the source of the poses are tested.
+inline uint8_t* on_ch2_frame(Host* host, relay18::State& st, const relay18::Params& p, uint64_t peer, uint32_t tick,
+                             const uint8_t* frame, uint32_t cub, const rec::Entry18* es, int n, uint32_t& outcub,
+                             bool rewrite) {
+    if (host) host->dispatch_game_poses(peer, tick, frame + 8, (int)cub - 8, es, n);
+    return relay18::on_ch2(st, p, peer, frame, cub, es, n, outcub, rewrite);
+}
+
 } // namespace pluginhost

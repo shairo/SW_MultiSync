@@ -136,6 +136,7 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 | 外部の送り手の残りの項目は flag 0、X 5（バイト） | `test_pluginhost.cpp` | `A2 (bytes): the rest of the run is flag 0 at X 5` |
 | 外部の送り手が消えた後の、受け手の次の自前の項目は flag 1、自分の X（バイト） | `test_pluginhost.cpp` | `A3 (bytes): B's next native entry of V is flag 1 at its own X` |
 | 外部の送り手の走行（X 5、最初 flag 1、停止時 flag 1 は一度だけ） | `test_relay18.cpp` | `run: every added entry of V carries X 5 and is not bridged`、`run: the first added entry is flag 1, the others flag 0`、`stop: B's next native entry of V is flag 1 at its X` |
+| Steam が断った、または Steam に渡らなかった ch2 のコピーの停止は、次の元のエントリでもう一度送る（`ch2_sent`、`dllmain.cpp` が送信の結果で呼ぶ） | `test_relay18.cpp` | `refused copy: the stop is sent again`、`copy not handed to Steam: the stop is sent again`、`stop: sent once, the native entry after it is flag 0` |
 | 送り手が静かな間（held・未供給）はブリッジしない | `test_relay18.cpp` | `held, not fed: no bridged entry for the externally fed vehicle`、`held, not fed: nothing added while the source is quiet` |
 | `on_tick` が時計と世代を受け取る | `test_pluginhost.cpp` | `on_tick: the plug-in gets the tick and its generation` |
 | `on_world_reset` が理由・新 tick・世代を受け取る | `test_pluginhost.cpp` | `on_world_reset: the plug-in gets the reason, the new tick and the generation` |
@@ -146,7 +147,7 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 | 設定の読み込み・既定値・日本語の表示名 | `test_plugin_dllload.cpp` | `reload reads prepared plugin settings`、`defaults command resets all plugin settings in one save`、`config field metadata exposes Japanese-only plugin labels` |
 | `get_world_tick`（既知の tick と世代を返す） | `test_pluginhost.cpp` | `get_world_tick: the plug-in reads the known tick and its generation` |
 | `on_config`（初回は各設定の値を受け取る） | `test_pluginhost.cpp` | `on_config: the initial value of each setting reaches the plug-in` |
-| `on_game_pose`（元の msgType 18 の項目） | `test_pluginhost.cpp` | `on_game_pose: the plug-in gets the original pose fields` |
+| `on_game_pose`（元の msgType 18 の項目。ch2 のフレームからは、中継が書き換える前の X・flag・姿勢・受け手が届く。`dllmain.cpp` は `on_ch2_frame` で、プラグインへ渡してから中継する） | `test_pluginhost.cpp` | `on_game_pose: the plug-in gets the original pose fields`、`on_game_pose from a ch2 frame: the server's own X, flag, pose and recipient, not the relay's copy`、`on_ch2_frame: the copy to B carries the relay's X` |
 | `drop_all_external`（外部の源をすべて消す）、消したあとの `put_external` | `test_pluginhost.cpp` | `drop_all_external: every external source is dropped`、`put_external again after the drop: a new source is accepted` |
 | 設定の範囲外の値は拒否し、ファイルと有効値は変えない | `test_plugin_dllload.cpp` | `an out-of-range value is refused and the file and effective value stay unchanged` |
 | GUI の入口 `call_ipc`（応答・重複する項目・未所有のコマンド・同時実行・プラグインが決めた要求 ID） | `test_plugin_gui_host.cpp` | `matching response accepted`、`host attaches instance, id, and version scope`、`duplicate request fields rejected`、`unowned command rejected`、`shared IPC gate rejects a concurrent request`、`plugin supplied request id rejected` |
