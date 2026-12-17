@@ -351,6 +351,33 @@ static void scenario_ext_near() {
     check(nearAdds == 0, "near: nothing added from the external source while the server's X to B is 5");
     check(farAdds > 0 && firstFlag == 0, "near: once the server's X to B widens, the run starts without flag 1 (D is already about 5)");
 }
+// Steam refuses the copy that carries a run's stop (flag 1 at X 294), and the source is fed again before B's next native
+// entry of V. B's client got neither the stop nor its X: its D is still about 5, so the new run starts without flag 1
+// (flag 1 would make it drop the samples it holds and jump). The refusal must take back the D estimate the stop set.
+static void scenario_ext_refused_stop_reacquire() {
+    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+    at(st, kA, 3000); at(st, kB, 3000);
+    bool stopSeen = false;
+    for (uint32_t t = 0; t <= 1000; t++) {
+        if (t >= 400 && t < 700 && t % 5 == 0) ext_feed(st, t);
+        if (t == 700) drop_external(st, 1, 7);
+        if (t >= 885 && t % 5 == 0) ext_feed(st, t);
+        if (t % 294 == 0) {
+            nat294(st, p, kA, t);
+            std::vector<uint8_t> rB = nat294(st, p, kB, t);
+            if (t == 882) {
+                stopSeen = !rB.empty() && ent0(rB).flag == 1;
+                ch2_sent(st, kB, 882, true, 3);                // refused: nothing of it reached B
+            }
+        }
+        type8(st, p, kB, t, ev, &ents);
+    }
+    check(stopSeen, "refused stop: the stop copy is built (flag 1)");
+    size_t first = ev.size();
+    for (size_t i = 0; i < ev.size(); i++) if (ev[i].vid == 7 && ev[i].tick > 882 && (first == ev.size() || ev[i].tick < ev[first].tick)) first = i;
+    check(first < ev.size(), "refused stop, source again: the new run starts");
+    check(first < ev.size() && ents[first][7] == 0, "refused stop, source again: B's D is still about 5, no flag");
+}
 // A2 + A3 + A4 on the bytes: a run (X 5, its first entry flag 1, native X 5), no bridge, the stop (flag 1 once) on the
 // next native entry after drop_external, and Steam's refusal of that copy takes the stop back.
 static void scenario_ext_run() {
@@ -537,7 +564,7 @@ static void scenario_ext_prune_keeps_stop() {
 static int run_unit_tests() {
     scenario_relay(true); scenario_relay(false); scenario_min_x(); scenario_equal(); scenario_steady_sparse();
     scenario_bridge(); scenario_guards(); scenario_off(); scenario_removal_idle(); scenario_caps(); scenario_same_tick();
-    scenario_ext_near(); scenario_ext_run(); scenario_ext_append_rollback(); scenario_ext_stop_kinds(); scenario_ext_stop_near(); scenario_ext_no_bridge();
+    scenario_ext_near(); scenario_ext_run(); scenario_ext_refused_stop_reacquire(); scenario_ext_append_rollback(); scenario_ext_stop_kinds(); scenario_ext_stop_near(); scenario_ext_no_bridge();
     scenario_ext_reacquire(); scenario_ext_reacquire_kinds(); scenario_ext_prune_keeps_stop();
     printf("unit scenarios: %s\n", g_fail ? "FAILED" : "all ok");
     return g_fail;

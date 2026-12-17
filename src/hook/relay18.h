@@ -141,9 +141,11 @@ struct PeerState {
     // The pairs as they were before the last commit, so a send Steam refuses can be taken back (rollback()).
     std::vector<std::pair<uint32_t, Pair>> undo; uint64_t undoBytes = 0; uint32_t undoTick = 0; bool hasUndo = false;
     std::vector<uint32_t> pendingSentOwners; uint32_t pendingSentTick = 0; bool hasPendingSent = false;
-    // The external-run state on_ch2 changed in the last ch2 copy for this peer: (vid, extEnd before). Taken back when Steam
-    // refuses the copy (rollback_ch2), so the stop it carried is owed again.
-    std::vector<std::pair<uint32_t, bool>> ch2Undo; uint32_t ch2UndoTick = 0; bool hasCh2Undo = false;
+    // The external-run state on_ch2 changed in the last ch2 copy for this peer: extEnd and the D estimate before the copy.
+    // Taken back when Steam refuses the copy (rollback_ch2): the stop it carried is owed again, and the client's D is
+    // still where it was (it got neither the stop nor its X).
+    struct Ch2Undo { uint32_t vid; bool wasEnd; bool hasD; double d; uint16_t dX; uint32_t dTick; };
+    std::vector<Ch2Undo> ch2Undo; uint32_t ch2UndoTick = 0; bool hasCh2Undo = false;
 };
 struct State {
     std::map<uint32_t, Src> srcs;
@@ -452,7 +454,7 @@ inline uint8_t* on_ch2(State& st, const Params& p, uint64_t sid, const uint8_t* 
     PeerState& ps = st.peers[sid];
     std::vector<uint16_t> xs(n);
     std::vector<uint8_t> setFlag(n, 0);
-    std::vector<std::pair<uint32_t, bool>> undo;     // the external-run state this frame changes (see PeerState::ch2Undo)
+    std::vector<PeerState::Ch2Undo> undo;            // the external-run state this frame changes (see PeerState::ch2Undo)
     bool any = false;
     for (int i = 0; i < n; i++) {
         xs[i] = es[i].gap;
@@ -476,7 +478,10 @@ inline uint8_t* on_ch2(State& st, const Params& p, uint64_t sid, const uint8_t* 
             const bool wasEnd = pr->extEnd;
             pr->extOn = false; pr->extEnd = false;
             st.cnt.extStops++;
-            if (xs[i] > 2 * kMinSpacing && es[i].flag == 0) { setFlag[i] = 1; any = true; undo.push_back({ vid, wasEnd }); }
+            if (xs[i] > 2 * kMinSpacing && es[i].flag == 0) {
+                setFlag[i] = 1; any = true;
+                undo.push_back({ vid, wasEnd, pr->hasD, pr->d, pr->dX, pr->dTick });   // D before d_got below
+            }
         }
     }
     uint8_t* s = nullptr;
@@ -491,8 +496,8 @@ inline uint8_t* on_ch2(State& st, const Params& p, uint64_t sid, const uint8_t* 
     }
     if (!s) {                                                  // nothing rewritten: what goes out is the server's own
         for (int i = 0; i < n; i++) { xs[i] = es[i].gap; setFlag[i] = 0; }
-        for (const auto& [vid, wasEnd] : undo) {               // no copy carries the stop: it stays owed
-            Pair& q = ps.pairs[vid]; q.extOn = true; q.extEnd = wasEnd;
+        for (const auto& u : undo) {                           // no copy carries the stop: it stays owed
+            Pair& q = ps.pairs[u.vid]; q.extOn = true; q.extEnd = u.wasEnd;
         }
         undo.clear();
     }
@@ -516,9 +521,12 @@ inline void rollback_ch2(State& st, uint64_t sid, uint32_t tick) {
     auto it = st.peers.find(sid);
     if (it == st.peers.end() || !it->second.hasCh2Undo || it->second.ch2UndoTick != tick) return;
     PeerState& ps = it->second;
-    for (const auto& [vid, wasEnd] : ps.ch2Undo) {
-        auto q = ps.pairs.find(vid);
-        if (q != ps.pairs.end()) { q->second.extOn = true; q->second.extEnd = wasEnd; }
+    for (const auto& u : ps.ch2Undo) {
+        auto q = ps.pairs.find(u.vid);
+        if (q == ps.pairs.end()) continue;
+        Pair& pr = q->second;
+        pr.extOn = true; pr.extEnd = u.wasEnd;
+        pr.hasD = u.hasD; pr.d = u.d; pr.dX = u.dX; pr.dTick = u.dTick;   // the client never got the stop's X
     }
     ps.ch2Undo.clear(); ps.hasCh2Undo = false;
 }
