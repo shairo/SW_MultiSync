@@ -488,7 +488,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     }
     // relay18: every ch2 msgType 18 frame that walks fully is observed (history, natX); the X of active pairs'
     // entries is rewritten on a COPY (r18ch2). Skipped for the rewrite while a debug.t18 dense run is armed for the peer.
-    uint8_t* r18ch2 = nullptr; uint32_t r18ch2cub = 0;
+    uint8_t* r18ch2 = nullptr; uint32_t r18ch2cub = 0, r18ch2Tick = 0;
     appearance::Transaction appearanceTx{};
     if (t18) {
         static rec::Entry18 r18es[relay18::kMaxFrameEnt];             // under g_cs
@@ -503,6 +503,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
             appearance::observe_templates(g_r18.appearances, sid, ch2Tick, body, blen, r18es, rw.entries);
             if (g_plugins) g_plugins->host.dispatch_game_poses(sid, ch2Tick, body, blen, r18es, rw.entries);
             r18ch2 = relay18::on_ch2(g_r18, r18_params(), sid, b, cub, r18es, rw.entries, r18ch2cub, !dense);
+            r18ch2Tick = ch2Tick;
             bool appearancePaused = dense;
             auto dbg = g_t18dbg.find(sid);
             if (dbg != g_t18dbg.end()) {
@@ -589,6 +590,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     // Pick the buffer to deliver: the relay's enlarged COPY, the stage-B demo COPY, or the original.
     // Never the caller's buffer when edited; only ever edited when the message fully decoded.
     const uint8_t* outp = b; uint32_t outcub = cub; uint8_t* owned = nullptr;
+    const bool r18ch2Sent = r18ch2 != nullptr;                     // the copy's run state is committed or taken back below
     if (r18ch2) { owned = r18ch2; outp = r18ch2; outcub = r18ch2cub; }   // relay18: rewritten copy of a ch2 frame (never with inj)
     if (nudge.count > 0) {
         uint32_t nc = 0;
@@ -735,6 +737,10 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     if (owned) free(owned);
     EnterCriticalSection(&g_cs);                                   // what Steam made of it (EResult, 1 = OK)
     stats::RcCount& rcc = stats::g_sendRc[rc]; rcc.calls++; rcc.bytes += cub;
+    if (r18ch2Sent) {                                              // relay18: a refused ch2 copy takes its run's stop back (it is owed again)
+        if (calledSteam && rc == 1) relay18::commit_ch2(g_r18, sid, r18ch2Tick);
+        else relay18::rollback_ch2(g_r18, sid, r18ch2Tick);
+    }
     if (appearanceTx.valid) {
         const bool accepted = calledSteam && rc == 1;
         appearance::commit(g_r18.appearances, appearanceTx, accepted);

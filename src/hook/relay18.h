@@ -23,12 +23,19 @@
 //             Not for a vehicle at rest, nor from a sample older than kMaxNativeGap, nor across a jump.
 //
 // External sources (plug-ins, see pluginhost.h): a plug-in may supply V's world pose (observe_external). That pose becomes
-// the newest real sample of V's history, so relay and bridge use it like a native sample of another peer. The history
-// stays external while the external feed is fresh (kExtFedTicks); a vehicle with no external sample for kExtStaleTicks
-// is dropped. Appearance rules (appearance.h) own their vehicles: the relay neither appends nor rewrites them.
+// the newest real sample of V's history, so relay uses it like a native sample of another peer. The history stays
+// external while the external feed is fresh (kExtFedTicks); a vehicle with no external sample for kExtStaleTicks is
+// dropped. While the source is held (extTick != 0) V's entries to a recipient carry X = kMinSpacing (the source's own
+// cadence), the first one of a run with flag = 1 (D = X at once), there is no bridge or prediction for V, and the
+// recipient's native entries of V go out with X = kMinSpacing too. When the source ends (drop, stale, handback, layout
+// change, idle, relay off, unload) each recipient running on it owes a stop: its next native entry of V gets flag = 1
+// when its X is above 2 * kMinSpacing, so its D goes back to the server's cadence at once. A stop or a run's start is
+// taken back when Steam refuses the frame that carried it (rollback_ch2 / Pair undo), so it is sent again.
+// Appearance rules (appearance.h) own their vehicles: the relay neither appends nor rewrites them.
 //
 // All calls run under the DLL's g_cs.
 //   observe + rewrite : on_ch2()      every ch2 msgType 18 frame that walks fully, to any peer
+//   copy sent / refused: commit_ch2() / rollback_ch2()  (the copy on_ch2 built; a refused copy takes its stop back)
 //   peer position     : on_peer_pos() every client 0x2F (world position of the peer's player)
 //   removals          : on_type8()    every fully walked type-8 frame (0x2C gone for that peer, 0x38 despawned)
 //   append            : apply_type8() the type-8 frame of a recipient, appends at most one msgType 18 message
@@ -96,6 +103,8 @@ struct Counters {
     uint64_t extSamples = 0;       // external poses accepted
     uint64_t extNoTmpl = 0, extIdle = 0, extHeavy = 0, extOld = 0;   // external poses refused, by reason
     uint64_t extDropped = 0, extGone = 0, extStale = 0, extHandback = 0;
+    uint64_t extStarts = 0;        // entries added with flag = 1 from an external source (a run's first)
+    uint64_t extStops = 0;         // native entries that ended a run (flag = 1 when their X is far)
 };
 
 struct ExternalCounters {
@@ -120,6 +129,8 @@ struct Pair {                                                    // one (recipie
     bool hasAdded = false; uint32_t lastAdded = 0;                  // our last added entry
     bool hasD = false; double d = 0; uint16_t dX = 0; uint32_t dTick = 0;   // the client's D as estimated at dTick, drifting to dX
     uint64_t added = 0;
+    bool extOn = false;   // V's entries to this recipient are fed from an external source (X = kMinSpacing, a run's first went out with flag 1)
+    bool extEnd = false;  // that source ended: the recipient's next native entry of V gets flag 1 when its X is above 2 * kMinSpacing
 };
 struct PeerState {
     std::map<uint32_t, Pair> pairs;
@@ -128,6 +139,9 @@ struct PeerState {
     // The pairs as they were before the last commit, so a send Steam refuses can be taken back (rollback()).
     std::vector<std::pair<uint32_t, Pair>> undo; uint64_t undoBytes = 0; uint32_t undoTick = 0; bool hasUndo = false;
     std::vector<uint32_t> pendingSentOwners; uint32_t pendingSentTick = 0; bool hasPendingSent = false;
+    // The external-run state on_ch2 changed in the last ch2 copy for this peer: (vid, extEnd before). Taken back when Steam
+    // refuses the copy (rollback_ch2), so the stop it carried is owed again.
+    std::vector<std::pair<uint32_t, bool>> ch2Undo; uint32_t ch2UndoTick = 0; bool hasCh2Undo = false;
 };
 struct State {
     std::map<uint32_t, Src> srcs;
@@ -141,6 +155,19 @@ struct State {
 
 inline void reset_world(State& st) {
     st.srcs.clear(); st.peers.clear(); st.lastPrune = 0; st.pruneInit = false; st.lastTick = 0;
+}
+
+// V's external source is held: its history is the external one (not yet ended).
+inline bool ext_held(const State& st, uint32_t vid) {
+    auto it = st.srcs.find(vid);
+    return it != st.srcs.end() && it->second.extTick != 0;
+}
+// V's external source ended: every recipient running on it owes a stop (its next native entry of V gets flag 1 when far).
+inline void ext_ended(State& st, uint32_t vid) {
+    for (auto& [sid, ps] : st.peers) {
+        auto it = ps.pairs.find(vid);
+        if (it != ps.pairs.end() && it->second.extOn) it->second.extEnd = true;
+    }
 }
 
 // Appearance additions share the same recipient window as relay18. The hook holds g_cs
@@ -175,7 +202,7 @@ enum ExternalResult { kExternalAccepted, kExternalNoTemplate, kExternalIdle, kEx
                       kExternalOld, kExternalConflict, kExternalInvalidOwner };
 
 // One entry of an appended message, as the test sees it.
-struct Added { uint32_t vid; uint16_t x; bool bridged; uint32_t bytes; int32_t age; };   // age: frame tick - newest real sample
+struct Added { uint32_t vid; uint16_t x; bool bridged; uint32_t bytes; int32_t age; uint8_t flag; };   // age: frame tick - newest real sample
 
 // Tick of the newest sample the recipient has for the pair (native or added).
 inline uint32_t newest_of(const Pair& pr) {
@@ -309,6 +336,7 @@ inline void observe(State& st, uint64_t sid, uint32_t tick, const uint8_t* body,
         }
         if (!usable_sample(e)) {                    // at rest: the motion so far is not to be extrapolated any more
             if (!s.idle) st.cnt.idleResets++;
+            if (s.extTick != 0) ext_ended(st, e.vehicleId);   // an idle entry carries flag 1 itself: no stop snap owed
             s.idle = true; s.hist.n = 0; s.extTick = 0; s.extOwner = 0;
             continue;
         }
@@ -318,11 +346,15 @@ inline void observe(State& st, uint64_t sid, uint32_t tick, const uint8_t* body,
             // only the template's other bodies follow the native stream. A layout change goes back to the native stream.
             if (s.hist.n > 0 && s.hist.bodyCount == e.bodyCount && s.hist.heavy == e.heavy && s.hist.tmpl.size() == (size_t)e.len)
                 patch_template_nonheavy(s.hist.tmpl, body, e);
-            else { s.hist.n = 0; s.extTick = 0; s.extOwner = 0; t18_dense_observe(s.hist, body, e, tick, false); }
+            else {
+                ext_ended(st, e.vehicleId);
+                s.hist.n = 0; s.extTick = 0; s.extOwner = 0; t18_dense_observe(s.hist, body, e, tick, false);
+            }
         } else {
             // Back from an external source: restart from native to avoid mixing source velocities.
             if (s.extTick != 0) {
                 uint32_t owner = s.extOwner;
+                ext_ended(st, e.vehicleId);
                 s.hist.n = 0; s.extTick = 0; s.extOwner = 0; st.cnt.extHandback++;
                 if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].handback++;
             }
@@ -369,11 +401,13 @@ inline void drop_external(State& st, uint32_t owner, uint32_t vid) {
     it->second.hist.n = 0; it->second.extTick = 0; it->second.extOwner = 0;
     st.cnt.extDropped++;
     if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].dropped++;
+    ext_ended(st, vid);
 }
 inline void drop_all_external(State& st, uint32_t owner) {
     for (auto& [vid, s] : st.srcs) if (s.extTick != 0 && s.extOwner == owner) {
         s.hist.n = 0; s.extTick = 0; s.extOwner = 0; st.cnt.extDropped++;
         if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].dropped++;
+        ext_ended(st, vid);
     }
 }
 
@@ -384,7 +418,7 @@ inline void prune(State& st, uint32_t tick) {
     for (auto& [sid, ps] : st.peers)
         for (auto qit = ps.pairs.begin(); qit != ps.pairs.end();) {
             const Pair& q = qit->second;
-            if ((int32_t)(tick - newest_of(q)) > kPruneTicks) qit = ps.pairs.erase(qit);
+            if (!q.extOn && (int32_t)(tick - newest_of(q)) > kPruneTicks) qit = ps.pairs.erase(qit);   // a run owing its stop stays
             else ++qit;
         }
     for (auto sit = st.srcs.begin(); sit != st.srcs.end();) {
@@ -404,6 +438,8 @@ inline bool appearance_owned(const State& st, uint32_t vid) { return st.appearan
 // Observes, then (relay on) edits a COPY: the X of each entry is lowered to the smallest X the server last gave any peer
 // for that vehicle. Poses, flags and lengths stay. Returns the copy (caller frees), or nullptr when nothing changes.
 // Either way the recipient's D estimate takes the X that goes out.
+// The copy edits X (min rewrite; during an external run the source's cadence) and, for a run's stop, flag 1. Not done with
+// rewrite = false (a debug.t18 dense run is armed): then nothing changes, the run stays as it is.
 inline uint8_t* on_ch2(State& st, const Params& p, uint64_t sid, const uint8_t* frame, uint32_t cub,
                        const rec::Entry18* es, int n, uint32_t& outcub, bool rewrite = true) {
     const uint8_t* body = frame + 8; int blen = (int)cub - 8;
@@ -413,27 +449,76 @@ inline uint8_t* on_ch2(State& st, const Params& p, uint64_t sid, const uint8_t* 
     prune(st, tick);
     PeerState& ps = st.peers[sid];
     std::vector<uint16_t> xs(n);
+    std::vector<uint8_t> setFlag(n, 0);
+    std::vector<std::pair<uint32_t, bool>> undo;     // the external-run state this frame changes (see PeerState::ch2Undo)
     bool any = false;
     for (int i = 0; i < n; i++) {
         xs[i] = es[i].gap;
-        if (!p.enabled || !rewrite || !usable_sample(es[i]) || appearance_owned(st, es[i].vehicleId)) continue;
-        uint16_t m = min_nat_x(st, es[i].vehicleId);
-        if (m < es[i].gap) { xs[i] = m; any = true; }
+        const uint32_t vid = es[i].vehicleId;
+        if (!rewrite || appearance_owned(st, vid)) continue;
+        auto pit = ps.pairs.find(vid);
+        Pair* pr = pit != ps.pairs.end() && pit->second.extOn ? &pit->second : nullptr;
+        if (pr && p.enabled && !pr->extEnd && usable_sample(es[i]) && ext_held(st, vid)) {
+            // An external run: the entry carries the source's own cadence (kMinSpacing) and keeps D there.
+            if (es[i].gap > kMinSpacing) { xs[i] = kMinSpacing; any = true; }
+            continue;
+        }
+        if (p.enabled && usable_sample(es[i])) {
+            uint16_t m = min_nat_x(st, vid);
+            if (m < es[i].gap) { xs[i] = m; any = true; }
+        }
+        if (pr) {
+            // The run ends on this entry (relay off, the source ended, or a stop owed): the X that goes out decides.
+            // Far above the source's cadence, D is set to it at once (flag 1), instead of creeping up from kMinSpacing.
+            // Only a stop that a copy carries needs taking back if the copy is refused (rollback_ch2).
+            const bool wasEnd = pr->extEnd;
+            pr->extOn = false; pr->extEnd = false;
+            st.cnt.extStops++;
+            if (xs[i] > 2 * kMinSpacing && es[i].flag == 0) { setFlag[i] = 1; any = true; undo.push_back({ vid, wasEnd }); }
+        }
     }
     uint8_t* s = nullptr;
     if (any && (s = static_cast<uint8_t*>(malloc(cub))) != nullptr) {
         memcpy(s, frame, cub);
-        for (int i = 0; i < n; i++) if (xs[i] != es[i].gap) memcpy(s + 8 + es[i].off + 5, &xs[i], 2);   // X only
+        for (int i = 0; i < n; i++) {                                         // X and flag only
+            if (xs[i] != es[i].gap) memcpy(s + 8 + es[i].off + 5, &xs[i], 2);
+            if (setFlag[i]) s[8 + es[i].off + 7] = 1;
+        }
         rec::Walk18 w = rec::walk18(s + 8, blen);
         if (!w.full || w.entries != n) { free(s); s = nullptr; }
     }
-    if (!s) for (int i = 0; i < n; i++) xs[i] = es[i].gap;    // nothing rewritten: what goes out is the server's own
-    for (int i = 0; i < n; i++) d_got(ps.pairs[es[i].vehicleId], tick, xs[i], es[i].flag == 1);
+    if (!s) {                                                  // nothing rewritten: what goes out is the server's own
+        for (int i = 0; i < n; i++) { xs[i] = es[i].gap; setFlag[i] = 0; }
+        for (const auto& [vid, wasEnd] : undo) {               // no copy carries the stop: it stays owed
+            Pair& q = ps.pairs[vid]; q.extOn = true; q.extEnd = wasEnd;
+        }
+        undo.clear();
+    }
+    ps.ch2Undo = undo; ps.ch2UndoTick = tick; ps.hasCh2Undo = !undo.empty();
+    for (int i = 0; i < n; i++) d_got(ps.pairs[es[i].vehicleId], tick, xs[i], es[i].flag == 1 || setFlag[i]);
     if (!s) return nullptr;
     for (int i = 0; i < n; i++) if (xs[i] != es[i].gap) st.cnt.ch2Rewrites++;
     st.cnt.ch2Frames++;
     outcub = cub;
     return s;
+}
+
+// The ch2 copy on_ch2 built for `sid` at `tick` went to Steam and was accepted (commit), or refused (rollback: the run's
+// stop is owed again, so the next native entry carries it).
+inline void commit_ch2(State& st, uint64_t sid, uint32_t tick) {
+    auto it = st.peers.find(sid);
+    if (it == st.peers.end() || !it->second.hasCh2Undo || it->second.ch2UndoTick != tick) return;
+    it->second.ch2Undo.clear(); it->second.hasCh2Undo = false;
+}
+inline void rollback_ch2(State& st, uint64_t sid, uint32_t tick) {
+    auto it = st.peers.find(sid);
+    if (it == st.peers.end() || !it->second.hasCh2Undo || it->second.ch2UndoTick != tick) return;
+    PeerState& ps = it->second;
+    for (const auto& [vid, wasEnd] : ps.ch2Undo) {
+        auto q = ps.pairs.find(vid);
+        if (q != ps.pairs.end()) { q->second.extOn = true; q->second.extEnd = wasEnd; }
+    }
+    ps.ch2Undo.clear(); ps.hasCh2Undo = false;
 }
 
 // The peer's player is at `pos` (client 0x2F).
@@ -488,6 +573,7 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
             uint32_t owner = sit->second.extOwner;
             sit->second.hist.n = 0; sit->second.extTick = 0; sit->second.extOwner = 0; st.cnt.extStale++;
             if (owner <= kMaxExternalOwners) st.extOwnerCounters[owner].stale++;
+            ext_ended(st, vid);
         }
         if (sit == st.srcs.end() || sit->second.idle || sit->second.hist.n == 0) continue;
         // An external source can keep samples fresh after the server stopped sending to this recipient (0x2C missed):
@@ -502,10 +588,12 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         const T18Dense& h = sit->second.hist;
         int32_t since = (int32_t)(tick - newest_of(pr));
         if (since < kMinSpacing) continue;
+        const bool held = sit->second.extTick != 0;           // an external source feeds V (its X and flag rules apply)
         if ((int32_t)(h.s[1].tick - newest_of(pr)) > 0) {   // relay: a newer sample went to another peer
-            cands.push_back({ vid, since, min_nat_x(st, vid), false });
+            cands.push_back({ vid, since, held ? (uint16_t)kMinSpacing : min_nat_x(st, vid), false });
             continue;
         }
+        if (held) continue;                                  // no bridge for a vehicle the external poses are fed to
         // bridge: the client is about to run past its newest sample
         if (!pr.hasD || since < d_at(pr, tick) + kMaxHole - kBridgeMargin || !moving(h)) continue;
         const T18Pose &p0 = h.s[0].bodies[h.heavy], &p1 = h.s[1].bodies[h.heavy];
@@ -520,7 +608,7 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
     if (!ps.budgetInit || win != ps.budgetWin) { ps.budgetInit = true; ps.budgetWin = win; ps.budgetUsed = 0; }
     const uint64_t cap = budget_cap(p);
     // ---- build the message ----
-    struct Pend { uint32_t vid; uint16_t x; bool bridged; uint32_t bytes; int32_t age; };
+    struct Pend { uint32_t vid; uint16_t x; bool bridged; uint32_t bytes; int32_t age; uint8_t flag; bool ext; };
     std::vector<Pend> pend;
     std::vector<uint8_t> ents;
     uint32_t total = 17;                                  // id + tick + blobLen + blob tick + terminator
@@ -532,12 +620,16 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         const Src& s = st.srcs[c.vid];
         std::vector<uint8_t> ent;
         if (!build_entry(s.hist, tick, c.x, ent)) { st.cnt.noEntry++; continue; }
+        // A run's first entry from an external source is flag 1 (D = its X at once); the rest of the run is flag 0.
+        const bool ext = s.extTick != 0;
+        const uint8_t flag = ext && (!pr.extOn || pr.extEnd) ? 1 : 0;
+        ent[7] = flag;
         uint32_t sz = (uint32_t)ent.size();
         if (total + sz > kMaxAppendBytes) continue;            // does not fit beside the others: a smaller one still may
         if (ps.budgetUsed + total + sz > cap) { st.cnt.budgetSkips++; continue; }
         ents.insert(ents.end(), ent.begin(), ent.end());
         total += sz;
-        pend.push_back({ c.vid, c.x, c.bridged, sz, (int32_t)(tick - s.hist.s[1].tick) });
+        pend.push_back({ c.vid, c.x, c.bridged, sz, (int32_t)(tick - s.hist.s[1].tick), flag, ext });
     }
     if (pend.empty()) return nullptr;
     // ---- one message: u32 18 | u32 tick | u32 blobLen | u32 tick | entries | u8 0 ----
@@ -558,10 +650,11 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
         uint32_t owner = st.srcs[q.vid].extOwner;
         if (owner > 0 && owner <= kMaxExternalOwners) ps.pendingSentOwners.push_back(owner);
         pr.hasAdded = true; pr.lastAdded = tick; pr.added++;
-        d_got(pr, tick, q.x, false);
+        if (q.ext) { if (q.flag) st.cnt.extStarts++; pr.extOn = true; pr.extEnd = false; }
+        d_got(pr, tick, q.x, q.flag == 1);
         st.cnt.entriesAdded++; (q.bridged ? st.cnt.entriesBridged : st.cnt.entriesRelayed)++;
         st.cnt.bytesAdded += q.bytes;
-        if (log) log->push_back(Added{ q.vid, q.x, q.bridged, q.bytes, q.age });
+        if (log) log->push_back(Added{ q.vid, q.x, q.bridged, q.bytes, q.age, q.flag });
     }
     ps.budgetUsed += total;
     st.cnt.msgs++;
