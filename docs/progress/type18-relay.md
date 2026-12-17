@@ -150,7 +150,7 @@
 - **オフラインで確認した前提**(`X` の意味): どのキャプチャでも、エントリの `X` = 同じ受信者・同じ車両の次のエントリまでの実際の tick 差(62: 85→85、63: 5→5、たまに 5→13)。`X` は次の同期までの間隔(ETA)とみてよい。
 - **実機の前提(重要)**: `dense` は、受信者宛てに出るフレームにしか追記できない。E1/E2 のときは受信者宛てフレームが **85 tick ごと**(載っているのは 62 だけ)だった。
   5 tick ごとのフレームには、**受信者の近くに起きている車両**(`flag=0`。エンジンをかけた車両など)が要る(12/12 前半は 63 が起きていて 5 tick ごとだった)。
-- 新しい DLL: `build	18dense\swhook.dll`(ini は `build	18\swhook.ini` の複製。キャプチャ先はこのフォルダの下)。入れ替えは `build\swctl.exe unload` → 管理者で `swctl.exe inject --client D:\IdeaProjects\SW_MultiSync\build\t18dense\swhook.dll`。
+- 新しい DLL: `build\t18dense\swhook.dll`(ini は `build\t18\swhook.ini` の複製。キャプチャ先はこのフォルダの下)。入れ替えは `build\swctl.exe unload` → 管理者で `swctl.exe inject --client D:\IdeaProjects\SW_MultiSync\build\t18dense\swhook.dll`。
 - **未検証**: オフラインで確かめたのは `t18dbg.h` の関数だけ。`dllmain.cpp` 側(`remaining`・期限・ネイティブの X 書き換えと追記の振り分け・後始末)は実機で初めて動く。
   1回目は `ms: 5000` 程度で短く打ち、見た目を聞く前にログの `dense done` 行を見る。`appended` が 0 近く `skipped` が多ければ、5 tick のフレームが出ていない(受信者の近くの車両が起きていない)ので評価しない。`REFUSED` が無いことも見る。
 - 実機の手順案: ① 受信者の近くの車両を起こす ② 遠方(100 m 超)の車両をホストが一定速度でまっすぐ運転 ③ (a) そのまま (b) E3 `gap` X=5 (c) `dense` X=5 を、それぞれ10〜20秒ずつ。受信者に、遠方車両の動き(カクつき・滑らかさ・止まり)を聞く。
