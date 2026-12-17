@@ -166,6 +166,128 @@ void prime_native(relay18::State& relay, uint32_t tick) {
 bool load(pluginhost::Host& host, const pluginhost::Metadata& m, Probe& q) {
     g_candidate = &q; return host.load(m, init_client, L"build\\r1\\pluginhost_missing\\plugin.ini") == SWPLUGIN_OK;
 }
+
+// ---------- compatibility matrix: the plug-in API as the real plug-ins use it (see plugin-api.md, 互換性を守るテスト) ----------
+// One fixture plug-in ("compat") makes each host call and receives each callback the real plug-ins depend on. The test
+// sets `action`, then runs the plug-in's command "compat.run" through the IPC, so each call is made in its real phase.
+struct Compat {
+    const SwHostApi* host = nullptr;
+    uint32_t abiMajor = 0, abiMinor = 0; size_t tableSize = 0; uint64_t caps = 0; void* context = nullptr;
+    std::string action;                        // what the next compat.run does
+    uint32_t poseTick = 0; double poseX = 0;   // the external pose the "external" action puts
+    SwResult lastResult = SWPLUGIN_E_INTERNAL;
+    SwExternalCounters counters{};
+    int tickCalls = 0; uint32_t tickSeen = 0; uint64_t tickGeneration = 0;
+    int resetCalls = 0; uint32_t resetReason = 0, resetNewTick = 0; uint64_t resetGeneration = 0;
+    int removedCalls = 0; uint32_t removedVehicle = 0, removedScope = 0;
+    int shutdownCalls = 0;
+};
+Compat compat;
+std::vector<std::pair<uint32_t, std::string>> hostLogs;
+void host_logger(uint32_t level, const char* msg) { hostLogs.push_back({ level, msg }); }
+
+void SWPLUGIN_CALL shutdown_compat(void* p) { static_cast<Compat*>(p)->shutdownCalls++; }
+void SWPLUGIN_CALL tick_compat(void* p, const SwWorldTick* t) {
+    Compat* q = static_cast<Compat*>(p); q->tickCalls++; q->tickSeen = t->tick; q->tickGeneration = t->generation;
+}
+void SWPLUGIN_CALL reset_compat(void* p, const SwWorldReset* e) {
+    Compat* q = static_cast<Compat*>(p); q->resetCalls++;
+    q->resetReason = e->reason; q->resetNewTick = e->new_tick; q->resetGeneration = e->generation;
+}
+void SWPLUGIN_CALL removed_compat(void* p, const SwVehicleRemoved* e) {
+    Compat* q = static_cast<Compat*>(p); q->removedCalls++; q->removedVehicle = e->vehicle_id; q->removedScope = e->scope;
+}
+void SWPLUGIN_CALL status_compat(void* p, SwWriteSink* sink) {
+    Compat* q = static_cast<Compat*>(p);
+    SwText key = text("state"), value = text("running");
+    q->host->write_row(q->host->host_context, sink, &key, &value);
+    SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_I64; v.i64 = 3;
+    SwText k = text("calls"); q->host->write_field(q->host->host_context, sink, &k, &v);
+}
+SwResult SWPLUGIN_CALL ipc_compat(void* p, const SwIpcRequest* req) {
+    Compat* q = static_cast<Compat*>(p);
+    const SwHostApi* h = q->host; void* ctx = h->host_context;
+    SwResult rc = SWPLUGIN_OK;
+    if (q->action == "external") {
+        SwExternalPose pose{}; pose.size = sizeof pose; pose.vehicle_id = 88; pose.tick = q->poseTick; pose.gap_ticks = 5;
+        pose.position_m[0] = q->poseX; pose.native_q[3] = 1;
+        rc = h->put_external(ctx, &pose);
+    } else if (q->action == "drop") {
+        rc = h->drop_external(ctx, 88);
+    } else if (q->action == "counters") {
+        std::memset(&q->counters, 0, sizeof q->counters); q->counters.size = sizeof q->counters;
+        rc = h->get_external_counters(ctx, &q->counters);
+    } else if (q->action == "log") {
+        SwText m = text("compat log line"); rc = h->log(ctx, SWPLUGIN_LOG_WARNING, &m);
+    } else if (q->action == "follow" || q->action == "self_offset" || q->action == "clear") {
+        SwAppearance a{}; a.size = sizeof a; a.vehicle_id = 707;
+        if (q->action == "clear") a.mode = SWPLUGIN_VIEW_CLEAR;
+        else {
+            a.expires_tick = 3000; a.transform.size = sizeof(SwTransform); a.transform.q_xyzw[3] = 1;
+            if (q->action == "follow") { a.mode = SWPLUGIN_VIEW_FOLLOW; a.target_id = 708; }
+            else { a.mode = SWPLUGIN_VIEW_SELF_OFFSET; a.transform.position_m[0] = 1.0; }
+        }
+        rc = h->set_appearance(ctx, &a);
+    }
+    q->lastResult = rc;
+    SwValue v{}; v.size = sizeof v; v.type = SWPLUGIN_VALUE_I64; v.i64 = rc;
+    SwText k = text("result"); return h->write_field(ctx, req->reply, &k, &v);
+}
+SwResult SWPLUGIN_CALL init_compat(const SwHostApi* h, SwPluginApi* out) {
+    if (!h || !out || out->size < sizeof(SwPluginApi)) return SWPLUGIN_E_ABI;
+    compat.host = h; compat.abiMajor = h->abi_major; compat.abiMinor = h->abi_minor; compat.tableSize = h->size;
+    compat.caps = h->capabilities; compat.context = h->host_context;
+    SwText command = text("compat.run"); SwResult r = h->register_command(h->host_context, &command);
+    if (r != SWPLUGIN_OK) return r;
+    SwStatusRow row{}; row.size = sizeof row; row.key = text("state"); row.label = text("状態");
+    if ((r = h->register_status_row(h->host_context, &row)) != SWPLUGIN_OK) return r;
+    SwPluginApi api{}; api.size = sizeof api; api.plugin_context = &compat;
+    api.shutdown = shutdown_compat; api.on_tick = tick_compat; api.on_world_reset = reset_compat;
+    api.on_vehicle_removed = removed_compat; api.on_ipc = ipc_compat; api.on_status = status_compat;
+    *out = api; return SWPLUGIN_OK;
+}
+
+// Wire builders (rec.h layout), as in tools/rectest/test_relay18.cpp.
+std::vector<uint8_t> wire_entry(uint32_t vid, uint16_t x, uint8_t flag, double px) {
+    std::vector<uint8_t> e(rec::t18_entry_len(1), 0);
+    e[0] = 1; std::memcpy(&e[1], &vid, 4); std::memcpy(&e[5], &x, 2); e[7] = flag;
+    uint16_t bc = 1, h = 0; std::memcpy(&e[8], &bc, 2); std::memcpy(&e[10], &h, 2);
+    float rot[4] = { 0, 0, 0, 1 }; std::memcpy(&e[12], rot, 16);
+    double pos[3] = { px, 0, 0 }; std::memcpy(&e[28], pos, 24);
+    return e;
+}
+std::vector<uint8_t> wire_ch2(uint32_t tick, const std::vector<uint8_t>& ent) {
+    uint32_t blobLen = 4 + (uint32_t)ent.size() + 1, bodyLen = 16 + blobLen, z = 0, one = 1, id = 18;
+    std::vector<uint8_t> f(8 + bodyLen, 0);
+    std::memcpy(&f[0], &z, 4); std::memcpy(&f[4], &bodyLen, 4); std::memcpy(&f[8], &one, 4); std::memcpy(&f[12], &id, 4);
+    std::memcpy(&f[16], &tick, 4); std::memcpy(&f[20], &blobLen, 4); std::memcpy(&f[24], &tick, 4);
+    std::memcpy(&f[28], ent.data(), ent.size());
+    return f;
+}
+std::vector<uint8_t> wire_type8(uint32_t tick) {
+    std::vector<uint8_t> f(20, 0);
+    uint32_t z = 0, bl = 12, one = 1, id = 8;
+    std::memcpy(&f[0], &z, 4); std::memcpy(&f[4], &bl, 4); std::memcpy(&f[8], &one, 4); std::memcpy(&f[12], &id, 4); std::memcpy(&f[16], &tick, 4);
+    return f;
+}
+// The entries relay18 appended to a type-8 frame (bytes of each entry, in order).
+std::vector<std::vector<uint8_t>> appended_entries(const std::vector<uint8_t>& frame, uint8_t* out, uint32_t nc) {
+    std::vector<std::vector<uint8_t>> result;
+    if (!out) return result;
+    std::vector<uint8_t> m(4 + (nc - (uint32_t)frame.size())); uint32_t one = 1; std::memcpy(m.data(), &one, 4);
+    std::memcpy(m.data() + 4, out + frame.size(), nc - frame.size());
+    rec::Entry18 es[16]; rec::Walk18 w = rec::walk18(m.data(), (int)m.size(), es, 16);
+    for (int i = 0; i < w.entries; i++) result.push_back(std::vector<uint8_t>(m.begin() + es[i].off, m.begin() + es[i].off + es[i].len));
+    return result;
+}
+uint16_t entry_x(const std::vector<uint8_t>& e) { uint16_t x = 0; std::memcpy(&x, e.data() + 5, 2); return x; }
+uint32_t entry_vid(const std::vector<uint8_t>& e) { uint32_t v = 0; std::memcpy(&v, e.data() + 1, 4); return v; }
+// A native entry of `vid` from peer `sid` at `tick` (X `x`), observed by relay18 as the server's own.
+void observe_native(relay18::State& relay, uint64_t sid, uint32_t vid, uint32_t tick, uint16_t x, double px) {
+    std::vector<uint8_t> e = wire_entry(vid, x, 0, px);
+    rec::Entry18 ee{ vid, x, 0, 1, 0, 0, (int)e.size() };
+    relay18::observe(relay, sid, tick, e.data(), &ee, 1);
+}
 }
 
 int main() {
@@ -281,6 +403,103 @@ int main() {
         host.shutdown_all();
         check(dependent.shutdownCalls == 1 && provider.shutdownCalls == 1 && independent.shutdownCalls == 1,
               "unload does not call shutdown twice");
+    }
+
+    {
+        // compatibility matrix: each host call and callback the real plug-ins use, made in its phase (see plugin-api.md)
+        compat = Compat{}; hostLogs.clear();
+        relay18::State relay; pluginhost::Host host(relay, host_logger);
+        host.set_world_tick(100, true, 1);
+        relay18::Params rp; rp.enabled = true; rp.budgetWindow = 60; rp.capKbpsPerPeer = 2000;
+        pluginhost::Metadata m = metadata("compat"); m.requiredMinor = 1;
+        check(host.load(m, init_compat, L"build\\r1\\pluginhost_missing\\compat.ini") == SWPLUGIN_OK, "compat: the fixture plug-in loads");
+        check(compat.abiMajor == SWPLUGIN_ABI_MAJOR && compat.abiMinor == SWPLUGIN_ABI_MINOR && compat.tableSize == sizeof(SwHostApi) &&
+              (compat.caps & SWPLUGIN_CAP_EXTERNAL) != 0 && compat.context == static_cast<void*>(&host),
+              "host table at init: ABI version, table size, CAP_EXTERNAL, host context");
+
+        compat.action = "log"; host.ipc("{\"cmd\":\"compat.run\"}");
+        bool logged = false;
+        for (const auto& l : hostLogs) if (l.first == SWPLUGIN_LOG_WARNING && l.second == "compat log line") logged = true;
+        check(compat.lastResult == SWPLUGIN_OK && logged, "log: the plug-in's line reaches the host log at its level");
+
+        // vehicle 88 (external source), B = sid 321 with its own native sample at tick 100 (X 294)
+        observe_native(relay, 321, 88, 100, 294, 0);
+        compat.action = "external"; compat.poseTick = 110; compat.poseX = 30; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.lastResult == SWPLUGIN_OK && relay.srcs[88].extTick == 110,
+              "put_external: the pose becomes the vehicle's newest sample");
+        compat.action = "counters"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.counters.samples == 1 && compat.counters.dropped == 0 && compat.counters.stale == 0,
+              "get_external_counters: the accepted sample is counted");
+
+        // A2 on the bytes B gets: the first entry of the run is flag 1 at X 5, the next one flag 0 at X 5, nothing bridged
+        uint32_t nc = 0;
+        std::vector<uint8_t> f110 = wire_type8(110);
+        uint8_t* c = relay18::apply_type8(relay, rp, 321, 110, f110.data(), (uint32_t)f110.size(), nc);
+        std::vector<std::vector<uint8_t>> added = appended_entries(f110, c, nc); free(c);
+        check(added.size() == 1 && entry_vid(added[0]) == 88 && entry_x(added[0]) == 5 && added[0][7] == 1,
+              "A2 (bytes): the source's first entry to B is flag 1 at X 5");
+        compat.action = "external"; compat.poseTick = 115; compat.poseX = 31; host.ipc("{\"cmd\":\"compat.run\"}");
+        std::vector<uint8_t> f115 = wire_type8(115);
+        c = relay18::apply_type8(relay, rp, 321, 115, f115.data(), (uint32_t)f115.size(), nc);
+        added = appended_entries(f115, c, nc); free(c);
+        check(added.size() == 1 && entry_x(added[0]) == 5 && added[0][7] == 0,
+              "A2 (bytes): the rest of the run is flag 0 at X 5");
+
+        // A3 on the bytes B gets: the source is dropped; B's next native entry of V is flag 1 at its own X (D goes back at once)
+        compat.action = "drop"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.lastResult == SWPLUGIN_OK && relay.srcs[88].extTick == 0, "drop_external: the source's history is gone");
+        std::vector<uint8_t> nat = wire_ch2(120, wire_entry(88, 294, 0, 0));
+        rec::Entry18 es[4]; rec::Walk18 w = rec::walk18(nat.data() + 8, (int)nat.size() - 8, es, 4);
+        uint32_t cub = 0;
+        uint8_t* copy = relay18::on_ch2(relay, rp, 321, nat.data(), (uint32_t)nat.size(), es, w.entries, cub);
+        bool flagged = false; uint16_t gapOut = 0;
+        if (copy) {
+            rec::Entry18 e2[4]; rec::Walk18 w2 = rec::walk18(copy + 8, (int)cub - 8, e2, 4);
+            flagged = w2.full && w2.entries == 1 && e2[0].flag == 1; gapOut = e2[0].gap;
+            free(copy);
+        }
+        check(flagged && gapOut == 294, "A3 (bytes): B's next native entry of V is flag 1 at its own X");
+
+        // set_appearance: FOLLOW, then SELF_OFFSET replaces it; a vehicle under a rule is not relayed; WORLD removal ends it
+        compat.action = "follow"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.lastResult == SWPLUGIN_OK && relay.appearances.rules.count(707) == 1 &&
+              relay.appearances.rules.at(707).mode == SWPLUGIN_VIEW_FOLLOW,
+              "set_appearance FOLLOW: the rule is stored with its mode");
+        compat.action = "self_offset"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.lastResult == SWPLUGIN_OK && relay.appearances.rules.at(707).mode == SWPLUGIN_VIEW_SELF_OFFSET,
+              "set_appearance SELF_OFFSET replaces the rule");
+        observe_native(relay, 321, 707, 150, 294, 0);
+        observe_native(relay, 555, 707, 200, 294, 0.5);
+        std::vector<uint8_t> f210 = wire_type8(210);
+        c = relay18::apply_type8(relay, rp, 321, 210, f210.data(), (uint32_t)f210.size(), nc);
+        int relayed707 = 0; for (const auto& e : appended_entries(f210, c, nc)) if (entry_vid(e) == 707) relayed707++;
+        free(c);
+        check(relayed707 == 0, "a vehicle under an appearance rule is not relayed");
+        SwVehicleRemoved gone{}; gone.size = sizeof gone; gone.vehicle_id = 707; gone.scope = SWPLUGIN_REMOVE_WORLD; gone.tick = 220; gone.peer_id = 321;
+        host.dispatch_removed(gone);
+        check(compat.removedCalls == 1 && compat.removedVehicle == 707 && compat.removedScope == SWPLUGIN_REMOVE_WORLD &&
+              relay.appearances.rules.count(707) == 0,
+              "on_vehicle_removed (WORLD): the plug-in is told and the vehicle's rule ends");
+        compat.action = "self_offset"; host.ipc("{\"cmd\":\"compat.run\"}");
+        compat.action = "clear"; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.lastResult == SWPLUGIN_OK && relay.appearances.rules.count(707) == 0, "set_appearance CLEAR removes the rule");
+
+        // status: the row's key, label and value, and the data field, keep their names
+        json::JsonW js; js.obj(); host.write_status_items(js); js.end();
+        check(js.out.find("\"rows\":[{\"key\":\"state\",\"label\":\"状態\",\"value\":\"running\"}]") != std::string::npos,
+              "status rows: key, label and value keep their names");
+        check(js.out.find("\"data\":{\"calls\":3}") != std::string::npos, "status data: the written field keeps its name and value");
+
+        SwWorldTick tk{}; tk.size = sizeof tk; tk.known = 1; tk.tick = 500; tk.generation = 2;
+        host.dispatch_tick(tk);
+        check(compat.tickCalls == 1 && compat.tickSeen == 500 && compat.tickGeneration == 2,
+              "on_tick: the plug-in gets the tick and its generation");
+        SwWorldReset rs{}; rs.size = sizeof rs; rs.reason = SWPLUGIN_RESET_REWIND; rs.previous_tick = 500; rs.new_tick = 3; rs.generation = 3;
+        host.dispatch_reset(rs);
+        check(compat.resetCalls == 1 && compat.resetReason == SWPLUGIN_RESET_REWIND && compat.resetNewTick == 3 && compat.resetGeneration == 3,
+              "on_world_reset: the plug-in gets the reason, the new tick and the generation");
+        host.shutdown_all();
+        check(compat.shutdownCalls == 1, "shutdown: the fixture is shut down once");
     }
 
     if (failures) { std::printf("RESULT: FAIL (%d checks)\n", failures); return 2; }

@@ -89,3 +89,49 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 ## ABI の互換性
 
 現在のサーバー ABI は **1.1**、GUI ABI は **1.0** です。各 ABI で追加フィールドやコールバックは末尾に加えて、その ABI の minor を上げます。既存フィールドの配置・意味・所有権・呼出段階・順序を変える場合は該当する ABI の major を上げます。削除した値や意味を再利用しないでください。ABI を変更した場合はこの文書と `ipc-protocol.md` など関係するプロトコル文書を同時に更新してください。
+
+## 互換性を守るテスト
+
+本体の検査（`tools/rectest/`）は、プラグインのソースに依存せず、次の項目を実際の段階で呼びます。`test_pluginhost.cpp` の互換用プラグイン（`compat`）が各 API と各コールバックを使い、リレーのバイト列は `test_relay18.cpp` と `test_pluginhost.cpp` で直接見ます。
+
+| 項目 | テストファイル | チェック名（`check` の文字列） |
+|---|---|---|
+| ABI 版・テーブル大きさ・`SWPLUGIN_CAP_EXTERNAL`・`host_context`（初期化時） | `test_pluginhost.cpp` | `host table at init: ABI version, table size, CAP_EXTERNAL, host context` |
+| ABI 1.0 の DLL は `CAP_APPEARANCE` を受け取らない | `test_pluginhost.cpp` | `ABI 1.0 host table hides CAP_APPEARANCE` |
+| ABI 1.0 の `set_appearance` は `SWPLUGIN_E_UNSUPPORTED`（規則は作られない） | `test_pluginhost.cpp` | `ABI 1.0 appearance call keeps the reserved UNSUPPORTED behavior` |
+| ABI 1.1 の DLL は `CAP_APPEARANCE` を受け取り、規則を登録できる | `test_pluginhost.cpp` | `ABI 1.1 owner registers and stores an appearance rule` |
+| 所有者が違う車両の規則は置き換え・解除できない | `test_pluginhost.cpp` | `a different owner cannot replace or clear the rule` |
+| `set_appearance` `FOLLOW` で規則を登録する | `test_pluginhost.cpp` | `set_appearance FOLLOW: the rule is stored with its mode` |
+| `SELF_OFFSET` は既存の `FOLLOW` 規則を置き換える | `test_pluginhost.cpp` | `set_appearance SELF_OFFSET replaces the rule` |
+| 規則のある車両は中継の対象にならない | `test_pluginhost.cpp` | `a vehicle under an appearance rule is not relayed` |
+| `CLEAR` で規則を解除する | `test_pluginhost.cpp` | `set_appearance CLEAR removes the rule` |
+| 依存先が先に初期化される | `test_pluginhost.cpp` | `required dependent initializes after provider` |
+| 宣言した依存のインターフェースを `with_interface` で借りて呼べる（表の内容も届く） | `test_pluginhost.cpp` | `declared interface is borrowed and called during init` |
+| 宣言のない依存先のインターフェースは借りられない | `test_pluginhost.cpp` | `interface lookup without a declared dependency is rejected` |
+| インターフェースの版が合わないと `SWPLUGIN_E_ABI` | `test_pluginhost.cpp` | `interface version mismatch is rejected` |
+| インターフェース訪問中の本体 API 呼び出しは `SWPLUGIN_E_PHASE` | `test_pluginhost.cpp` | `host API reentry from interface visitor is rejected` |
+| 初期化中の外部変更は `SWPLUGIN_E_PHASE` | `test_pluginhost.cpp` | `external mutation during init is rejected` |
+| 状態表の順序（依存先が先） | `test_plugin_dllload.cpp` | `status array lists provider before dependent` |
+| 終了順（依存先は後、依存元が先に終わる） | `test_plugin_dllload.cpp` | `dependent shutdown precedes provider shutdown`、`consumer shutdown precedes provider shutdown` |
+| 依存の版違い・ABI 違いの理由 | `test_plugin_dllload.cpp` | `server ABI mismatch is reported` |
+| `log`（警告が指定の段階でホストのログに届く） | `test_pluginhost.cpp` | `log: the plug-in's line reaches the host log at its level` |
+| `put_external`（取り込まれ、外部の最新標本になる） | `test_pluginhost.cpp` | `put_external: the pose becomes the vehicle's newest sample` |
+| `get_external_counters`（受理数の計上） | `test_pluginhost.cpp` | `get_external_counters: the accepted sample is counted` |
+| `drop_external`（外部の履歴が消える） | `test_pluginhost.cpp` | `drop_external: the source's history is gone` |
+| 外部の送り手の最初の項目は flag 1、X 5 で、ブリッジされない（バイト） | `test_pluginhost.cpp` | `A2 (bytes): the source's first entry to B is flag 1 at X 5` |
+| 外部の送り手の残りの項目は flag 0、X 5（バイト） | `test_pluginhost.cpp` | `A2 (bytes): the rest of the run is flag 0 at X 5` |
+| 外部の送り手が消えた後の、受け手の次の自前の項目は flag 1、自分の X（バイト） | `test_pluginhost.cpp` | `A3 (bytes): B's next native entry of V is flag 1 at its own X` |
+| 外部の送り手の走行（X 5、最初 flag 1、停止時 flag 1 は一度だけ） | `test_relay18.cpp` | `run: every added entry of V carries X 5 and is not bridged`、`run: the first added entry is flag 1, the others flag 0`、`stop: B's next native entry of V is flag 1 at its X` |
+| 送り手が静かな間（held・未供給）はブリッジしない | `test_relay18.cpp` | `held, not fed: no bridged entry for the externally fed vehicle`、`held, not fed: nothing added while the source is quiet` |
+| `on_tick` が時計と世代を受け取る | `test_pluginhost.cpp` | `on_tick: the plug-in gets the tick and its generation` |
+| `on_world_reset` が理由・新 tick・世代を受け取る | `test_pluginhost.cpp` | `on_world_reset: the plug-in gets the reason, the new tick and the generation` |
+| `on_vehicle_removed`（`REMOVE_WORLD`）で規則が終わる | `test_pluginhost.cpp` | `on_vehicle_removed (WORLD): the plug-in is told and the vehicle's rule ends` |
+| `shutdown` は一度だけ呼ばれる | `test_pluginhost.cpp` | `shutdown: the fixture is shut down once` |
+| 状態の行（`key`・`label`・`value`）と `data` の名前 | `test_pluginhost.cpp` | `status rows: key, label and value keep their names`、`status data: the written field keeps its name and value` |
+| 登録コマンドが引数付きで応答を返す | `test_plugin_dllload.cpp` | `a plug-in command with its arguments replies with its records and fed counts`、`failed plug-in command replies with one error key holding the plug-in's reason` |
+| 設定の読み込み・既定値・日本語の表示名 | `test_plugin_dllload.cpp` | `reload reads prepared plugin settings`、`defaults command resets all plugin settings in one save`、`config field metadata exposes Japanese-only plugin labels` |
+| GUI の更新要求（`request_refresh`、GUI ABI 側のみ） | `test_plugin_gui_host.cpp` | `exactly one refresh is posted after the question closes` |
+
+`request_refresh` は GUI ABI（`src/pluginapi/swplugin_gui.h`）にだけあり、プラグイン本体の ABI にはありません。上の表のとおり GUI 側の検査で扱います。
+
+新しい連携機能（API の呼び出し、コールバック、フィールド、登録の種類）を足すときは、この表に行を足し、対応するチェックを同じ変更で書いてください。表のチェック名を変える場合は、この文書も同時に直してください。
