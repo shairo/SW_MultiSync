@@ -726,7 +726,7 @@ inline uint8_t* prepare_type8(State& s, uint64_t sid, uint32_t tick, const uint8
             // gets native entries rarely would otherwise stay where the rule left it until its next native entry.
             // Known trade-off (accepted 2026-12-16): if F moved inside a frame that was only partly walked, this
             // template is older than what the recipient shows, and the release puts F back at the older pose until
-            // F's next native entry corrects it. Idle F rarely moves; see docs/progress/fake-missile.md §8-7.
+            // F's next native entry corrects it. Idle F rarely moves.
             if (!tpl->second.idle || peer->inputGap) continue;
             std::vector<uint8_t> entry = tpl->second.bytes; entry[7] = 1;
             const uint32_t bytes = (uint32_t)entry.size();
