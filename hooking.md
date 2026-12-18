@@ -72,6 +72,20 @@ touch.
   (`src/inject/injector.h`), requesting only the process rights that needs.
 - The DLL is single-instance per process (named mutex). The IPC listener comes up before the Steam
   wait, so the control plane can be tested by loading the DLL into any process.
-- `swctl unload` (IPC `unload`) restores the vtable, waits for in-flight hook calls, joins the
-  IPC/worker threads, closes files and the mutex, then `FreeLibraryAndExitThread`s from its own
-  thread. Dev loop without a server restart: `swctl unload` → `build.bat` → `swctl inject`.
+- The worker reads `swhook.ini` and opens logging before enumerating `plugins\*.dll` beside
+  `swhook.dll`. If `pluginsEnabled=1`, it loads candidates in deterministic filename order using
+  `LoadLibraryExW` with the plug-in directory and Windows system directory as search locations.
+  It calls `swplugin_describe` for every candidate, resolves dependencies, then calls
+  `swplugin_init` in provider-first order. Successful initialization registers IPC commands,
+  settings, callbacks, interfaces and status rows. Settings are read from `plugins\<id>.ini` and
+  initial config callbacks run before the IPC listener starts. A bad candidate is logged and
+  reported with a reason while independent candidates continue. `DllMain` does not enumerate or
+  load plug-ins.
+- `swctl unload` (IPC `unload`) uses the existing development unload path: it restores the vtable,
+  waits for in-flight hook calls, stops IPC and waits for the worker. Once those steps report clean,
+  it calls plug-in `shutdown` in reverse dependency order under `g_cs`, then calls `FreeLibrary` in
+  reverse order outside `g_cs`, closes files and the mutex, and finally runs
+  `FreeLibraryAndExitThread` for `swhook.dll`. The current path still uses its existing fixed delay
+  before draining and has not redesigned IPC shutdown or hook-install races. If draining times out,
+  the host and plug-in DLLs stay mapped. This is a developer aid, not a general-purpose hot-unload
+  guarantee. Dev loop without a server restart: `swctl unload` → `build.bat` → `swctl inject`.

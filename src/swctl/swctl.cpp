@@ -88,6 +88,11 @@ static void print_status(const std::string& r) {
     printf("walk: %.0f/%.0f type8 fully decoded (%.2f%%), %.0f dumped\n", full, t8, t8 ? 100.0 * full / t8 : 0, walk ? N(walk, "dumped") : 0);
     if (inj) printf("inject: %.0f sends, %.0f appended, %.0f rewritten, %s extra\n",
                     N(inj, "sends"), N(inj, "appended"), N(inj, "rewritten"), fmt_bytes(N(inj, "bytes")).c_str());
+    json::for_each_elem(json::find_value(o, "plugins"), [&](const char* m) {
+        std::string name = S(m, "id"); if (name.empty()) name = S(m, "file");
+        printf("PLUGIN %-24s %s%s%s\n", name.c_str(), S(m, "state").c_str(),
+               S(m, "error").empty() ? "" : ": ", S(m, "error").c_str());
+    });
 }
 
 // Rates need two samples: (steamId -> previous counters). Used by `watch`.
@@ -212,7 +217,7 @@ int main(int argc, char** argv) {
         else printf("dll   not reachable on port %d\n", g_port);
         return 0;
     }
-    if (cmd == "unload")   { r = run("unload");       if (r.empty() || !ok_of(r)) return 1; if (!g_json) printf("unload requested; DLL unmaps in ~1 s\n"); return 0; }
+    if (cmd == "unload")   { r = run("unload");       if (r.empty() || !ok_of(r)) return 1; if (!g_json) printf("unload requested; DLL unmaps in ~1 s (up to ~15 s while external-source stops go out)\n"); return 0; }
     if (cmd == "ping")     { r = run("ping");         if (r.empty() || !ok_of(r)) return 1; if (!g_json) printf("ok dll %s\n", S(r.c_str(), "version").c_str()); return 0; }
     if (cmd == "status")   { r = run("status");       if (r.empty() || !ok_of(r)) return 1; if (!g_json) print_status(r); return 0; }
     if (cmd == "peers")    { r = run("peers.get");    if (r.empty() || !ok_of(r)) return 1; if (!g_json) print_peers(r, false); return 0; }
@@ -249,13 +254,24 @@ int main(int argc, char** argv) {
         if (v == "set") {
             if (rest < 3) { usage(); return 1; }
             std::string key = arg(1); double val = atof(arg(2));
-            char extra[256]; snprintf(extra, sizeof extra, "\"key\":\"%s\",\"value\":%g", key.c_str(), val);
-            r = run("config.set", extra); if (r.empty() || !ok_of(r)) return 1;
+            r = run(ipcc::command_name(ipcc::Command::configSet), ipcc::config_value_fields(key, val));
+            if (r.empty() || !ok_of(r)) return 1;
             bool so = false; json::get_bool(r.c_str(), "startupOnly", so);
             if (!g_json) printf("%s = %g%s\n", key.c_str(), N(r.c_str(), "value"), so ? "  (startup-only: takes effect after restart; use 'config save')" : "");
             return 0;
         }
-        if (v == "reload") { r = run("config.reload"); if (r.empty() || !ok_of(r)) return 1; if (!g_json) printf("reloaded %.0f keys\n", N(r.c_str(), "keys")); return 0; }
+        if (v == "reload") {
+            r = run("config.reload"); if (r.empty() || !ok_of(r)) return 1;
+            int bad = 0;   // a plug-in whose file could not be applied keeps its previous values
+            json::for_each_elem(json::find_value(r.c_str(), "pluginResults"), [&](const char* p) {
+                std::string st = S(p, "state"), err = S(p, "error");
+                if (st == "ok" || st == "missing") return;
+                bad++;
+                if (!g_json) fprintf(stderr, "plugin %s: %s%s%s (previous values kept)\n", S(p, "id").c_str(), st.c_str(), err.empty() ? "" : ": ", err.c_str());
+            });
+            if (!g_json) printf("reloaded %.0f keys%s\n", N(r.c_str(), "keys"), bad ? "; some plug-in files were not applied" : "");
+            return bad ? 2 : 0;
+        }
         if (v == "save")   { r = run("config.save");   if (r.empty() || !ok_of(r)) return 1; if (!g_json) printf("saved %s\n", S(r.c_str(), "path").c_str()); return 0; }
         usage(); return 1;
     }

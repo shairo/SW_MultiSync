@@ -1,5 +1,11 @@
 # 変更履歴
 
+## 未リリース
+
+- WebMap と FakeMissile のプラグインを、本体から別のリポジトリ（[SW_MultiSync-WebMap](https://github.com/sk7z-xyz/SW_MultiSync-WebMap)、[SW_MultiSync-FakeMissile](https://github.com/sk7z-xyz/SW_MultiSync-FakeMissile)）に移しました。それぞれの変更履歴は各リポジトリにあります。本体は、プラグインを読み込む仕組み（[plugin-api.md](plugin-api.md)）だけを持ちます。
+- 本家の v0.3.1 の同期改善を取り込みました。プラグインが入れた車両の位置（WebMap など）で動く車両だけは、前と同じく、使い始めるときに表示の遅れをすぐ縮め、やめるときに一度で戻します（そのままでは遠くの車両が何秒も遅れて表示されるため）。
+- 連携プラグインの専用画面は、手元の画面 DLL とサーバー側の DLL の製品版の major.minor が同じなら開きます（patch は違ってよい）。設定の定義がサーバー側と違う場合は、画面からの保存を断ります。
+
 ## v0.3.1
 
 ### 同期改善

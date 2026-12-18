@@ -16,7 +16,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /O2 /LD /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS ^
    /Fe:"%OUT%\swhook.dll" /Fo:"%OUT%\\" ^
    "%ROOT%src\hook\dllmain.cpp" "%OUT%\swhook.res" ^
-   /link kernel32.lib user32.lib ws2_32.lib
+   /link kernel32.lib user32.lib ws2_32.lib ole32.lib
 if errorlevel 1 exit /b 1
 
 echo === inject.exe ===
@@ -44,7 +44,7 @@ cl /nologo /std:c++17 /O2 /EHsc /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS ^
    /Fe:"%OUT%\SWMultiSync.exe" /Fo:"%OUT%\\" ^
    "%ROOT%src\gui\gui.cpp" "%OUT%\gui.res" ^
    /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='asInvoker' uiAccess='false'" ^
-   kernel32.lib user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ws2_32.lib
+   kernel32.lib user32.lib gdi32.lib comctl32.lib shell32.lib advapi32.lib ws2_32.lib ole32.lib
 if errorlevel 1 exit /b 1
 
 copy /y "%OUT%\swhook.dll" "%OUT%\..\swhook.dll" >nul

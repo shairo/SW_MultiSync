@@ -1,4 +1,4 @@
-# swhook 制御コマンド（IPC）リファレンス — プロトコル v2
+# swhook 制御コマンド（IPC）リファレンス — プロトコル v4
 
 `swhook.dll` が受け付けるコマンドと、それぞれが返す内容の一覧です。同梱の GUI（SWMultiSync.exe）と
 `swctl.exe` も、ここにあるコマンドだけで動いています。ほかのツールから操作するときも同じものを使います。
@@ -12,11 +12,13 @@
 - 接続はつなぎっぱなしで使えます。空行は無視します。64 KB を超える行が来ると切断します。
 - `GET ` / `POST ` で始まる接続には HTTP の `501` を返します（将来の HTTP 対応のための予約）。
 - **数値**：カウンターは DLL を読み込んでからの**累計**です。秒あたりの値は、`nowMs`（ミリ秒の時刻）と一緒に2回取って差を取って求めてください。
-- **プロトコル番号**：`ping` の `protocol` です。要求や返事の形が変わると上がります（0.3.0 で 2）。
+- **プロトコル番号**：`ping` の `protocol` です。要求や返事の形が変わると上がります（見え方状態と fake missile 命令、連携プラグインの画面の照合で 4）。
+- **DLL の識別**（4 から）：`status` と `config.get` の返事に `instance`（DLL を読み込むたびに変わる GUID の文字列）が付きます。
+- **画面からの要求**（4 から）：GUI のプラグイン画面は、要求に `id`・`expectedInstance`・`expectedPlugin`・`expectedPluginVersion` の4つを付けます。どれか1つでも付いた要求は、4つがそろい、`expectedInstance` が今の `instance` と同じで、指定のプラグインが active でその版と一致し、コマンドがそのプラグインのもの（`config.set` ならそのプラグインのキーか、`plugin` と `defaults:true` だけ）のときに限って実行します。そうでなければ実行せず `{"ok":false,"id":…,"instance":…,"error":"stale_plugin"}` を返します。実行した返事には `id` と `instance` が付きます。
 
 ```
 → {"cmd":"ping"}
-← {"ok":true,"version":"0.3.1","protocol":2,"pid":21236,"hooked":true}
+← {"ok":true,"version":"0.3.1","protocol":4,"pid":21236,"hooked":true}
 ```
 
 ## コマンド一覧
@@ -32,6 +34,7 @@
 | [`capture.start` / `capture.stop` / `capture.mark`](#capturestart--capturestop--capturemark) | 通信の記録（.swcap） |
 | [`config.get`](#configget) | 設定の値と、項目の説明・初期値 |
 | [`config.set`](#configset) | 設定を1つ変える（すぐ効く） |
+| [`config.root`](#configroot) | 設定を読み書きするフォルダーを変える（GUI が自分のフォルダーを教える） |
 | [`config.reload` / `config.save`](#configreload--configsave) | swhook.ini を読み直す / 書き出す |
 | [`say`](#say) | ゲームのチャットに1行出す |
 | [`unload`](#unload) | DLL を外す（開発用） |
@@ -47,7 +50,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 ```
 → {"cmd":"ping"}
-← {"ok":true,"version":"0.3.1","protocol":2,"pid":21236,"hooked":true}
+← {"ok":true,"version":"0.3.1","protocol":4,"pid":21236,"hooked":true}
 ```
 
 | 項目 | 内容 |
@@ -63,14 +66,14 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 
 ```
 → {"cmd":"status"}
-← {"ok":true,"version":"0.3.1","protocol":2,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
+← {"ok":true,"version":"0.3.1","protocol":4,"pid":21236,"uptimeMs":7375,"nowMs":99054375,
    "hooked":true,"hookError":"","host":"server64","sendResults":{"1":{"calls":460,"bytes":19089}},
    "relay":false,"capturing":false,"captureFile":"","captureBytes":0,
    "logFile":"C:\\...\\captures\\session_20261213_183839.log","walkFailFile":"",
    "ipcPort":28215,"ipcClients":1,"ipcRequests":3,"serverTick":959341,"serverTickMs":99054359,"peerCount":1,"vehicleCount":0,
    "walk":{"type8":460,"full":460,"partial":0,"dumped":0},
    "inject":{"sends":0,"appended":0,"rewritten":0,"bytes":0},
-   "relayStats":{"on":false,"activePairs":0, ...},
+   "relayStats":{"on":false,"activePairs":0, ...},"plugins":[],
    "seq":921,"marks":0,
    "config":{"budgetWindow":60,"capKbpsPerPeer":2000, ...}}
 ```
@@ -99,6 +102,7 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 | `seq` | 横取りした送受信の通し番号 |
 | `marks` | `capture.mark` で打った印の数 |
 | `ipcPort` `ipcClients` `ipcRequests` | 制御ポート、今つながっているツールの数、受けた要求の累計 |
+| `configDir` | この DLL が設定（`swhook.ini` と `plugins\<id>.ini`）を読む・書くフォルダー（末尾の `\` なし）。最初は DLL のあるフォルダーで、GUI が `config.root` で教えると、そのフォルダーに変わります |
 
 **`walk{type8 full partial dumped}`** — ゲームの毎 tick の送信（type-8）を最後まで読み取れた割合です。
 `full / type8` が読み取り率で、100% でないと同期改善は安全のためその送信に手を出しません。
@@ -125,7 +129,11 @@ DLL が応答するか、どのバージョンかを確かめます。2つは同
 | `removed` | 車両が消えて（0x2C / 0x38）捨てた組の数 |
 | `deferredSameTick` | 同じ tick にゲーム自身の位置が出ていたので1 tick 遅らせた数 |
 
+**`appearanceStats{…}`** — プラグインが登録した見え方ルール（[plugin-api.md](plugin-api.md)）と、Steam が受け付けた変更の内訳です。`rules` は現在登録中、`appliedPairs` は受け手別に反映済み、`pendingReleasePairs` は通常姿勢への復帰待ちです。`rewritten`、`appended`、`snaps`、`restored`、`expired` は累計です。`skippedNoTemplate`、`skippedNoTarget`、`skippedBudget`、`skippedLimit`、`sendFailures` は送信できなかった理由別の累計です。`skippedNoTemplate` は、足すべき F のひな形（その受け手が受け取った F の msgType 18 の記録）がなかった回数です。`skippedNotInFrame` は、チャネル 2 のフレームに F が入っていなかったため、そのフレームでは書き換えなかった回数です（眠っている F はほとんど入らないので、よく増えます。異常のしるしではありません）。
+
 **`config{…}`** — 今の設定の値（`config.get` の `config` と同じ）。
+
+**`plugins[]`** は有効化順の項目、その後に失敗・隔離された候補が続く配列です。項目には `file`、取得できた場合は `id`・`name`・`version`・`abiMajor`・`abiMinor`、`state` と `reasonCode` があります。有効項目は登録済み `commands[]`、診断行 `rows:[{key,label,value}]`、プラグイン固有 `data{}`、設定ファイルの `{state,message}`、依存 `dependencies[]` を持ちます。`state` は `active`、`failed`、実行中に隔離した `disabled` です。失敗の機械判定は `reasonCode` を使います。`status.plugins[]` と `stats.get.plugins[]` の形は同じです。プラグインがない場合は空配列です。`data{}` と `rows` の中身は各プラグインの仕様（[plugin-api.md](plugin-api.md) の「公開されているプラグイン」）にあります。
 
 ## `stats.get`
 
@@ -189,7 +197,11 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 | `feeds[]` | この車両の位置が届いている受け手 |
 
 `feeds[]` の中身：`steamId`、`gap`（その人への送信間隔＝距離の目安。16447 は停止中）、`tick`（その人への最後の位置の tick）、
-`relayed`（同期改善で中継中か）。すべての受け手から消えると、車両は一覧から消えます。
+`relayed`（同期改善で中継中か）。見え方規則が関係する場合は `appearanceState` が `pending` / `applied` / `releasing`、確定済みの送信 tick が `appearanceTick` に入ります。すべての受け手から消えると、車両は一覧から消えます。
+
+## プラグインのコマンド
+
+プラグインは IPC のコマンドを登録できます（例: WebMap の `addon.poses`・`addon.kinds`）。登録されたコマンドの形は各プラグインの仕様（[plugin-api.md](plugin-api.md) の「公開されているプラグイン」）にあります。プラグインがないときは通常の unknown-command 応答です。
 
 ## `relay.set`
 
@@ -236,36 +248,69 @@ DLL が見ているプレイヤー（Steam の接続先）の一覧です。
 | `fields[].name` | 項目名 |
 | `fields[].type` | `int` か `double` |
 | `fields[].startupOnly` | `true` の項目は DLL を入れたときにだけ使われます（下の注意） |
-| `fields[].default` | 初期値（ini に書いていないときの値） |
-| `fields[].help` | 説明（英語） |
+| `fields[].default` | 初期値（プラグイン用 ini に書いていないときの値） |
+| `fields[].help` | 日本語の説明 |
+| `fields[].plugin` | プラグインが所有する設定の場合の ID。基底設定では省略 |
+| `fields[].label` | プラグイン設定の日本語表示名 |
+| `fields[].min` `max` `gui` | プラグイン設定の範囲と GUI 表示の有無 |
+
+プラグイン設定の `config` キーは `example.level` のような `<plugin-id>.<key>` です。値は `plugins\<id>.ini` に保存されます。UTF-8（先頭 BOM 可）、無節の `key = value` 形式で、未知の行とコメントは保存時に保たれます。旧ルートキーや `[mod.<id>]` 節は読み込みません。
 
 各項目の意味は [swhook.ini](swhook.ini) のコメントにもあります。
 
 ## `config.set`
 
-設定を1つ変えます。すぐ効きますが、ini には残りません（残すには `config.save`）。
+設定を1つ変えます。本体設定はメモリに反映され、`config.save` で `swhook.ini` に保存します。プラグイン設定は成功した時点で、対象プラグインの ini に即時保存されます。
 
 ```
 → {"cmd":"config.set","key":"capKbpsPerPeer","value":1000}
 ← {"ok":true,"key":"capKbpsPerPeer","value":1000,"startupOnly":false}
+→ {"cmd":"config.set","key":"example.level","value":7}
+← {"ok":true,"key":"example.level","value":7,"startupOnly":false}
+→ {"cmd":"config.set","plugin":"example","defaults":true}
+← {"ok":true,"plugin":"example","config":{"example.enabled":1,"example.level":5,...}}
 ```
 
-- `value` は数値です。範囲外の値は丸められ、返事の `value` に実際に入った値が返ります。
+- `value` は数値です。型・範囲が合わない値は拒否されます。
 - 知らない項目名には `{"ok":false,"error":"unknown key"}`。
-- **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
+- プラグインの全設定を既定値に戻すには `plugin` と `defaults:true` を指定します。
+- プラグインの設定はすぐ `plugins\<id>.ini` に保存されます。保存後の内容が 64 KiB を超える場合は `{"ok":false,"error":"config_too_large"}` を返し、ファイルと実効値を変えません。変えるキー以外の値が、ファイルと実効値で食い違う(手で直して `config.reload` していない)ときは `config_stale` を返し、手で直した内容を上書きしません。`defaults:true` は確認せずに全部を既定に戻します。
+- **`startupOnly` の項目**（`relay` `capture` `ipcPort` `autoInject` `debugUi` `pluginsEnabled`）は、値は変わっても動きは次に DLL を入れるまで変わりません。
   動いている間の同期改善と記録は `relay.set` / `capture.*` で切り替えます。ポートは入れ直しが必要です。
+
+## `config.root`
+
+設定（`swhook.ini` と `plugins\<id>.ini`）を読み書きするフォルダーを変えます。GUI（`SWMultiSync.exe`）が、接続するたびに自分のフォルダーを教えるために使います。
+
+```
+→ {"cmd":"config.root","dir":"C:\\...\\SW_MultiSync"}
+← {"ok":true,"keys":12,"instance":"...","configDir":"C:\\...\\SW_MultiSync","swhookIni":"loaded","startupApplied":false,"pluginResults":[{"id":"example","state":"ok","changed":true}],"config":{...}}
+← {"ok":false,"error":"config_root_invalid","message":"...","configDir":"<今のフォルダー>","instance":"..."}
+```
+
+- `dir` は、存在する絶対パスのフォルダーだけを受け付けます（ドライブ付き、または `\\` で始まる UNC）。それ以外は `config_root_invalid` で断り、設定のフォルダーは変えません。受け付けた場合は正規化したパスを `configDir` に返します。
+- 受け付けたら `config.reload` と同じように、有効な全プラグインの ini と `swhook.ini` を新しいフォルダーから読み直します。ただし `swhook.ini` の `startupOnly` の項目（`relay` `capture` `ipcPort` `autoInject` `debugUi` `pluginsEnabled`）は実行中の値を変えません。次に DLL を入れたときから効きます（`startupApplied:false`）。
+- `swhook.ini` がないフォルダーでは、本体設定は今の値のままです（`swhookIni:"missing"`）。`plugins\<id>.ini` がないプラグインは既定値になります（前のフォルダーの ini は読みません）。
+- 今と同じフォルダーを教えられたとき（GUI のつながり直しや開き直し）は、`swhook.ini` を読み直しません（`swhookIni:"unchanged"`）。`config.set` で変えただけでまだ `config.save` していない本体の値は、そのまま残ります。プラグインの ini は読み直します（プラグインの値はいつも保存されているので失うものがなく、読み直しを待ったまま閉じた GUI の保存も、これで効きます）。
+- 返事の `instance` は、GUI が見た `status` の `instance` と照らして確かめます。
+- GUI は、教えたあとも毎回の `status` の `configDir` を自分のフォルダーと比べます。違えば（別の GUI が教えた）、その GUI は保存と読み直しを断り、同じ接続の間は教え直しません。`configDir` のない古い DLL には `config.root` を送りません。
+- GUI を2つ同時に同じサーバーへつなぐのは、開発のときだけの使い方です。後から起動した GUI、または通信が一度切れてつながり直した GUI が、フォルダーを教え直して自分のものにします。先の GUI は、再起動するまで「別の設定フォルダーを使っています」のままです。確かめた直後（次の `status` まで）に別の GUI がフォルダーを変えると、効かない ini に保存して反映済みと出ることがあります。これらは直しません。
+- DLL を別のフォルダーから入れたとき、`startupOnly` の項目は DLL のフォルダーの `swhook.ini` の値で動き、GUI の起動タブ（GUI のフォルダーの `swhook.ini`）とは食い違います。開発のときだけの配置なので、直しません。
+- 設定のフォルダーは DLL の中だけにあります。DLL を入れ直すと DLL のあるフォルダーに戻ります。GUI は `instance` が変わるたびに、ほかの設定の要求より先にこれを送ります。
+- 起動時と、GUI が教えるまでは、設定は DLL のあるフォルダーから読み、そこへ書きます。
 
 ## `config.reload` / `config.save`
 
 ```
 → {"cmd":"config.reload"}
-← {"ok":true,"keys":15,"config":{...}}
+← {"ok":true,"keys":15,"pluginResults":[{"id":"example","state":"ok","changed":true}],"config":{...}}
 → {"cmd":"config.save"}
 ← {"ok":true,"path":"C:\\...\\swhook.ini"}
 ```
 
-- `config.reload`：swhook.ini を読み直してすぐ反映します。`keys` は読み込んだ項目の数。ファイルがなければ `"error":"swhook.ini not found"`。
-- `config.save`：今の値を swhook.ini に書きます。コメントや並びはそのまま残し、値だけ書き換えます。失敗すると `"error":"write failed"`。
+- `config.reload`：設定のフォルダー（`configDir`）の swhook.ini と有効な全プラグインの ini を読み直します。返事の `pluginResults` に各プラグインの `id,state,changed,error?` が入ります。問題のあるプラグインは直前の実効値を維持し、他の設定とプラグインは反映します(全体の `ok` は真のまま)。`state` が `ok`・`missing` 以外のものが失敗で、`error` に理由が入ります。`swctl config reload` は失敗したプラグインを標準エラーに出し、終了コード 2 を返します。
+- `config.reload` に `"plugin":"<id>"` を付けると、そのプラグインの ini だけを読み直します（`swhook.ini` と他のプラグインには触れません）。返事の形は通常の `config.reload` と同じで、`pluginResults` には対象の1件だけが入ります（`keys` は 0）。未知のプラグインは `{"ok":false,"error":"unknown_plugin"}` を返します。GUI はサーバー起動中、プラグイン設定を保存したあとにこの形で読み直させます。
+- `config.save`：今の本体設定だけを、設定のフォルダーの swhook.ini に書きます。プラグイン設定には触れません。コメントや未知の行は保たれます。`startupOnly` の行は書き換えず、ファイルの値のまま残します（次の起動から効く値を、GUI の起動タブが書いた場合に消さないため）。
 
 ## `say`
 

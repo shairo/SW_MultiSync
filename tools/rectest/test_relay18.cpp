@@ -3,7 +3,7 @@
 //   2. replay of a .swcap in order (ch2 msgType 18 frames -> on_ch2, type-8 frames -> on_type8 + apply_type8), checking
 //      every edit made on the way (client 0x2F frames -> on_peer_pos), and comparing each (recipient, vehicle) sample
 //      stream with and without the relay through a model of the client's D (frozen_ticks).
-// Usage: test_relay18 <file.swcap> [--off] [--legacy|--pre1528]
+// Usage: test_relay18 <file.swcap> [--off] [--dump FILE] [--raw FILE] [--legacy|--pre1528]
 // Build: cl /std:c++17 /O2 /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /Fe:build\test_relay18.exe /Fo:build\ tools\rectest\test_relay18.cpp
 // Exit code: 0 = all checks pass, 2 = a violation (each printed), 1 = usage / I/O error.
 #include <cstdio>
@@ -317,24 +317,283 @@ static void scenario_same_tick() {
     check(same == 0, "no added entry at a native entry's tick");
     check(onlyX, "rewrite changes only vehicle 7's X bytes");
 }
+// ---------- external source runs (plug-in put_external): silent when they pass, so the capture output stays the same ----------
+// V = vehicle 7, 3000 m from A and from B (X 294 for both); the plug-in (owner 1) feeds V's poses at posx(t).
+static uint16_t ent_x(const std::vector<uint8_t>& e) { uint16_t x; memcpy(&x, e.data() + 5, 2); return x; }
+static void ext_feed(State& st, uint32_t t) {
+    const double pos[3] = { posx(t), 10, 0 }; const float rot[4] = { 0, 0, 0, 1 };
+    observe_external(st, 1, 7, t, pos, rot, 5);
+}
+static std::vector<uint8_t> nat294(State& st, const Params& p, uint64_t sid, uint32_t t) {   // a native entry of V at X 294
+    return ch2(st, p, sid, make_ch2(t, { make_entry(7, 294, 0, 1, posx(t), 10, 0) }));
+}
+// A recipient the server already feeds at the finest cadence (X 5) gets nothing from an external source, even while the
+// source is fed every tick and the frame goes out before the native entry of the tick (as in a real session: 114641 on
+// 2026-12-18 got an added pose beside every native one, the same tick, and shook). Once the server's X to it widens,
+// the run starts at X 5 without flag 1: the client's D is already about 5, and flag 1 would make it drop the samples it
+// holds (the trail split on 2026-12-18 04:41, gone without it at 04:44).
+static void scenario_ext_near() {
+    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+    at(st, kB, 10);
+    const uint32_t TW = 400;                                    // the server's X to B widens from 5 to 30 here
+    for (uint32_t t = 0; t <= 700; t++) {
+        if (t >= 100) ext_feed(st, t);
+        type8(st, p, kB, t, ev, &ents);                        // the type-8 frame of the tick goes out first
+        if (t < TW ? t % 5 == 0 : t % 30 == 0)
+            ch2(st, p, kB, make_ch2(t, { make_entry(7, (uint16_t)(t < TW ? 5 : 30), 0, 1, posx(t), 10, 0) }));
+    }
+    int nearAdds = 0, farAdds = 0, firstFlag = -1;
+    for (size_t i = 0; i < ev.size(); i++) {
+        if (ev[i].vid != 7) continue;
+        if (ev[i].tick < TW) nearAdds++;
+        else { if (farAdds == 0 && i < ents.size()) firstFlag = ents[i][7]; farAdds++; }
+    }
+    check(nearAdds == 0, "near: nothing added from the external source while the server's X to B is 5");
+    check(farAdds > 0 && firstFlag == 0, "near: once the server's X to B widens, the run starts without flag 1 (D is already about 5)");
+}
+// Steam refuses the copy that carries a run's stop (flag 1 at X 294), and the source is fed again before B's next native
+// entry of V. B's client got neither the stop nor its X: its D is still about 5, so the new run starts without flag 1
+// (flag 1 would make it drop the samples it holds and jump). The refusal must take back the D estimate the stop set.
+static void scenario_ext_refused_stop_reacquire() {
+    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+    at(st, kA, 3000); at(st, kB, 3000);
+    bool stopSeen = false;
+    for (uint32_t t = 0; t <= 1000; t++) {
+        if (t >= 400 && t < 700 && t % 5 == 0) ext_feed(st, t);
+        if (t == 700) drop_external(st, 1, 7);
+        if (t >= 885 && t % 5 == 0) ext_feed(st, t);
+        if (t % 294 == 0) {
+            nat294(st, p, kA, t);
+            std::vector<uint8_t> rB = nat294(st, p, kB, t);
+            if (t == 882) {
+                stopSeen = !rB.empty() && ent0(rB).flag == 1;
+                ch2_sent(st, kB, 882, true, 3);                // refused: nothing of it reached B
+            }
+        }
+        type8(st, p, kB, t, ev, &ents);
+    }
+    check(stopSeen, "refused stop: the stop copy is built (flag 1)");
+    size_t first = ev.size();
+    for (size_t i = 0; i < ev.size(); i++) if (ev[i].vid == 7 && ev[i].tick > 882 && (first == ev.size() || ev[i].tick < ev[first].tick)) first = i;
+    check(first < ev.size(), "refused stop, source again: the new run starts");
+    check(first < ev.size() && ents[first][7] == 0, "refused stop, source again: B's D is still about 5, no flag");
+}
+// A2 + A3 + A4 on the bytes: a run (X 5, its first entry flag 1, native X 5), no bridge, the stop (flag 1 once) on the
+// next native entry after drop_external, and Steam's refusal of that copy takes the stop back.
+static void scenario_ext_run() {
+    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+    at(st, kA, 3000); at(st, kB, 3000);
+    const uint32_t T0 = 400, T1 = 700;
+    for (uint32_t t = 0; t <= 1300; t++) {
+        if (t >= T0 && t < T1 && t % 5 == 0) ext_feed(st, t);
+        if (t == T1) drop_external(st, 1, 7);
+        if (t % 294 == 0) {
+            nat294(st, p, kA, t);
+            std::vector<uint8_t> rB = nat294(st, p, kB, t);
+            if (t == 588) check(!rB.empty() && ent0(rB).gap == 5 && ent0(rB).flag == 0, "run: B's native entry of V goes out at X 5");
+            if (t == 882) {
+                check(!rB.empty() && ent0(rB).gap == 294 && ent0(rB).flag == 1, "stop: B's next native entry of V is flag 1 at its X");
+                // Steam refused that copy (called, EResult != 1): the stop is owed again, so the same native entry carries it.
+                ch2_sent(st, kB, 882, true, 3);
+                std::vector<uint8_t> again = nat294(st, p, kB, 882);
+                check(!again.empty() && ent0(again).flag == 1, "refused copy: the stop is sent again");
+                // The copy never reached Steam (rc 1 but not called): the stop is owed again too.
+                ch2_sent(st, kB, 882, false, 1);
+                std::vector<uint8_t> again2 = nat294(st, p, kB, 882);
+                check(!again2.empty() && ent0(again2).flag == 1, "copy not handed to Steam: the stop is sent again");
+                ch2_sent(st, kB, 882, true, 1);
+            }
+            // (an empty result = nothing edited: the server's own entry, flag 0, goes out as it is)
+            if (t == 1176) check(rB.empty() || ent0(rB).flag == 0, "stop: sent once, the native entry after it is flag 0");
+        }
+        type8(st, p, kB, t, ev, &ents);
+    }
+    // A2 on the added entries of the run: X 5, no bridge, the first one flag 1, the rest flag 0.
+    int run = 0, xbad = 0, br = 0, flagBad = 0; uint32_t firstTick = 0; bool haveFirst = false;
+    for (size_t i = 0; i < ev.size(); i++) {
+        if (ev[i].tick < T0 || ev[i].tick >= T1) continue;
+        run++;
+        if (ev[i].x != 5 || ev[i].bridged) xbad++;
+        if (!haveFirst || ev[i].tick < firstTick) { firstTick = ev[i].tick; haveFirst = true; }
+    }
+    for (size_t i = 0; i < ev.size(); i++) {
+        if (ev[i].tick < T0 || ev[i].tick >= T1) continue;
+        const bool first = ev[i].tick == firstTick;
+        if (ents[i][7] != (first ? 1 : 0)) flagBad++;
+        if (ent_x(ents[i]) != 5) xbad++;
+        if (ev[i].bridged) br++;
+    }
+    check(run >= 20, "run: entries are added while the plug-in feeds V");
+    check(xbad == 0, "run: every added entry of V carries X 5 and is not bridged");
+    check(flagBad == 0, "run: the first added entry is flag 1, the others flag 0");
+    check(br == 0, "run: no bridge for an externally fed vehicle");
+    // After the drop and before B's next native entry: nothing is added (the dropped history is empty).
+    int gap = 0; for (const Ev& e : ev) if (e.tick >= T1 && e.tick < 882) gap++;
+    check(gap == 0, "stop: nothing added from the dropped source");
+}
+// A2 at its boundary: Steam refuses the append that carried a run's first entry; the next try starts the run again (flag 1).
+static void scenario_ext_append_rollback() {
+    State st; Params p = base_params();
+    at(st, kA, 3000); at(st, kB, 3000);
+    nat294(st, p, kA, 0); nat294(st, p, kB, 0);
+    ext_feed(st, 400);
+    std::vector<uint8_t> f = make_type8(400); std::vector<Added> log1, log2; uint32_t nc = 0;
+    uint8_t* c = apply_type8(st, p, kB, 400, f.data(), (uint32_t)f.size(), nc, &log1);
+    check(c != nullptr && !log1.empty() && log1[0].flag == 1 && log1[0].x == 5, "append: the run's first entry is flag 1 at X 5");
+    free(c);
+    rollback(st, kB, 400);                                        // refused by Steam: the run has not started
+    c = apply_type8(st, p, kB, 400, f.data(), (uint32_t)f.size(), nc, &log2);
+    check(c != nullptr && !log2.empty() && log2[0].flag == 1, "refused append: the next try is flag 1 again");
+    free(c);
+}
+// The other ways a source ends (stale, handback, drop_all_external, relay off): each owes B's next native entry of V a flag 1.
+static void scenario_ext_stop_kinds() {
+    for (int how = 0; how < 4; how++) {
+        State st; Params p = base_params(); std::vector<Ev> ev;
+        at(st, kA, 3000); at(st, kB, 3000);
+        nat294(st, p, kA, 0); nat294(st, p, kB, 0);
+        bool started = false;
+        for (uint32_t t = 400; t <= 500; t++) { ext_feed(st, t); type8(st, p, kB, t, ev); }
+        for (const Ev& e : ev) if (e.vid == 7) started = true;
+        check(started, "stop kinds: the run started");
+        const uint32_t t = 588;
+        if (how == 0) { for (uint32_t u = 501; u <= 600; u++) type8(st, p, kB, u, ev); }   // stale: no sample for 60+ ticks
+        if (how == 1) nat294(st, p, kA, t);                                               // handback: A's native, no source fed for 30+
+        if (how == 2) drop_all_external(st, 1);
+        if (how == 3) { p.enabled = false; type8(st, p, kB, 550, ev); }                    // relay off: nothing added
+        if (how == 3) { int late = 0; for (const Ev& e : ev) if (e.tick > 500) late++; check(late == 0, "relay off: nothing added after the switch"); }
+        const std::vector<uint8_t> rB = nat294(st, p, kB, t);
+        check(!rB.empty() && ent0(rB).flag == 1 && ent0(rB).gap == 294, "stop kinds: B's next native entry of V carries the stop (flag 1)");
+    }
+}
+
+// A4: the source went quiet (held, not fed for 30+ ticks): the bridge would be due for B (moving V, B's newest old), but a
+// vehicle the external poses are fed to is not bridged. Its history ends with the stale drop at 405 + 60.
+static void scenario_ext_no_bridge() {
+    State st; Params p = base_params(); std::vector<Ev> ev;
+    at(st, kA, 3000); at(st, kB, 3000);
+    nat294(st, p, kA, 0); nat294(st, p, kB, 0);
+    for (uint32_t t = 400; t <= 464; t++) {
+        if (t == 400 || t == 405) ext_feed(st, t);
+        type8(st, p, kB, t, ev);
+    }
+    int late = 0, br = 0; for (const Ev& e : ev) if (e.vid == 7 && e.tick > 405) { late++; if (e.bridged) br++; }
+    check(br == 0, "held, not fed: no bridged entry for the externally fed vehicle");
+    check(late == 0, "held, not fed: nothing added while the source is quiet");
+}
+
+// A run that ends with no flag needed (relay off, B's next native X 5): when the relay comes back while the source still
+// feeds V, the run starts again with flag 1.
+static void scenario_ext_stop_near() {
+    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+    at(st, kA, 3000); at(st, kB, 3000);
+    nat294(st, p, kA, 0); nat294(st, p, kB, 0);
+    for (uint32_t t = 400; t <= 600; t++) {
+        if (t == 550) p.enabled = false;
+        if (t == 589) p.enabled = true;
+        ext_feed(st, t);
+        if (t == 588) ch2(st, p, kB, make_ch2(588, { make_entry(7, 5, 0, 1, posx(588), 10, 0) }));   // ends the run: X 5, no flag
+        type8(st, p, kB, t, ev, &ents);
+    }
+    // the first entry after B's native at 588 (the run's stop) must start a run again. B's client never got the stop,
+    // so its D is still about 5: flag 0 (flag 1 would make it drop its samples and jump)
+    size_t first = ev.size();
+    for (size_t i = 0; i < ev.size(); i++) if (ev[i].vid == 7 && ev[i].tick > 588 && (first == ev.size() || ev[i].tick < ev[first].tick)) first = i;
+    check(first < ev.size(), "relay back on while the source feeds V: the run starts again");
+    check(first < ev.size() && ents[first][7] == 0, "relay back on while the source feeds V: D is about 5, no flag");
+}
+
+// The source is dropped at 700, then fed again from 710 (a native of A came first, which gives the history back): the
+// run that starts again is a new run, flag 1 at X 5 (the drop owed the stop).
+static void scenario_ext_reacquire() {
+    State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+    at(st, kA, 3000); at(st, kB, 3000);
+    nat294(st, p, kA, 0); nat294(st, p, kB, 0);
+    for (uint32_t t = 400; t <= 720; t++) {
+        if (t >= 400 && t <= 700 && t % 5 == 0) ext_feed(st, t);
+        if (t == 700) drop_external(st, 1, 7);
+        if (t == 705) nat294(st, p, kA, t);
+        if (t >= 710 && t % 5 == 0) ext_feed(st, t);
+        type8(st, p, kB, t, ev, &ents);
+    }
+    size_t first = ev.size();
+    for (size_t i = 0; i < ev.size(); i++) if (ev[i].vid == 7 && ev[i].x == 5 && ev[i].tick >= 705 && (first == ev.size() || ev[i].tick < ev[first].tick)) first = i;
+    check(first < ev.size(), "re-acquired source: the new run starts");
+    check(first < ev.size() && ents[first][7] == 0, "re-acquired source: D is about 5, no flag");
+}
+
+// The same, for the other ways the source ends: stale (no sample for 60+ ticks), handback (a native of A, no source fed for
+// 30+), idle (a native at rest). The source is fed again from 610.
+static void scenario_ext_reacquire_kinds() {
+    for (int how = 0; how < 3; how++) {
+        State st; Params p = base_params(); std::vector<Ev> ev; std::vector<std::vector<uint8_t>> ents;
+        at(st, kA, 3000); at(st, kB, 3000);
+        nat294(st, p, kA, 0); nat294(st, p, kB, 0);
+        for (uint32_t t = 400; t <= 620; t++) {
+            if (t <= 500) ext_feed(st, t);
+            if (t == 550 && how == 2) ch2(st, p, kA, make_ch2(550, { make_entry(7, 16447, 0, 1, posx(550), 10, 0) }));
+            if (t == 588 && how == 1) nat294(st, p, kA, t);
+            if (t == 600) nat294(st, p, kA, t);
+            if (t >= 610 && t % 5 == 0) ext_feed(st, t);
+            if (how == 1 && t > 500 && t < 588) continue;      // no type-8 frame before the handback (else the stale check ends it)
+            type8(st, p, kB, t, ev, &ents);
+        }
+        size_t first = ev.size();
+        for (size_t i = 0; i < ev.size(); i++) if (ev[i].vid == 7 && ev[i].x == 5 && ev[i].tick >= 600 && (first == ev.size() || ev[i].tick < ev[first].tick)) first = i;
+        check(first < ev.size(), "re-acquired after stale / handback / idle: the new run starts");
+        // B's D: the run left it at 5, then B gets V's relayed natives at X 294 (from 600; with handback also from 588),
+        // which pull D up at 0.1 % a tick. At 610 it is about 7.9 (stale, idle): no flag. With handback it is about 11,
+        // above 2 * kMinSpacing: flag 1 brings it back to 5 at once.
+        check(first < ev.size() && ents[first][7] == (how == 1 ? 1 : 0),
+              "re-acquired after stale / handback / idle: flag 1 only when B's D has crept above 10");
+    }
+}
+
+// A run that owes its stop is not pruned (the prune runs once a minute): B's next native after a long quiet time still gets flag 1.
+static void scenario_ext_prune_keeps_stop() {
+    State st; Params p = base_params(); std::vector<Ev> ev;
+    at(st, kA, 3000); at(st, kB, 3000);
+    nat294(st, p, kA, 0); nat294(st, p, kB, 0);
+    for (uint32_t t = 400; t <= 500; t++) { ext_feed(st, t); type8(st, p, kB, t, ev); }
+    drop_external(st, 1, 7);                                    // the stop is owed; nothing else happens for a long time
+    nat294(st, p, kA, 4500);                                    // A's frame runs the prune; B's own frame would refresh its pair first
+    const std::vector<uint8_t> r = nat294(st, p, kB, 4500);
+    check(!r.empty() && ent0(r).flag == 1, "a stop owed survives the prune: flag 1 on B's next native");
+}
+
 static int run_unit_tests() {
     scenario_relay(true); scenario_relay(false); scenario_min_x(); scenario_equal(); scenario_steady_sparse();
     scenario_bridge(); scenario_guards(); scenario_off(); scenario_removal_idle(); scenario_caps(); scenario_same_tick();
+    scenario_ext_near(); scenario_ext_run(); scenario_ext_refused_stop_reacquire(); scenario_ext_append_rollback(); scenario_ext_stop_kinds(); scenario_ext_stop_near(); scenario_ext_no_bridge();
+    scenario_ext_reacquire(); scenario_ext_reacquire_kinds(); scenario_ext_prune_keeps_stop();
     printf("unit scenarios: %s\n", g_fail ? "FAILED" : "all ok");
     return g_fail;
 }
 
-// ---------- capture replay ----------
 struct PairStream {
     std::vector<std::pair<uint32_t, uint16_t>> nat, sent;   // (tick, X): the server's own entries / what B got (rewritten + added)
     uint32_t idleTick = 0;                                  // a stretch at rest ended the stream here (not counted)
 };
+// --dump FILE: one line per edited frame (FNV-1a 64 of every output byte), for byte-identical checks across refactors.
+// --raw FILE: every frame of the replay as it went out (the edited one where edited), for byte-level comparison.
+static FILE* g_dump = nullptr;
+static FILE* g_raw = nullptr;
+static uint64_t fnv64(const uint8_t* q, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= q[i]; h *= 1099511628211ull; } return h; }
+static void write_raw(uint64_t seq, uint64_t sid, int32_t ch, uint32_t tick, const uint8_t* bytes, uint32_t length) {
+    if (!g_raw) return;
+    fwrite(&seq, sizeof seq, 1, g_raw); fwrite(&sid, sizeof sid, 1, g_raw); fwrite(&ch, sizeof ch, 1, g_raw);
+    fwrite(&tick, sizeof tick, 1, g_raw); fwrite(&length, sizeof length, 1, g_raw);
+    if (length) fwrite(bytes, 1, length, g_raw);
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: test_relay18 <file.swcap> [--off] [--legacy|--pre1528]\n"); return 1; }
+    if (argc < 2) { printf("usage: test_relay18 <file.swcap> [--off] [--dump FILE] [--raw FILE] [--legacy|--pre1528]\n"); return 1; }
     bool off = false;
     for (int i = 2; i < argc; i++) {
         rec::era_flag(argv[i]);
         if (!strcmp(argv[i], "--off")) off = true;
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) g_dump = fopen(argv[++i], "w");
+        else if (!strcmp(argv[i], "--raw") && i + 1 < argc) g_raw = fopen(argv[++i], "wb");
     }
     int unit = run_unit_tests();
     if (unit) { printf("RESULT: FAIL (unit)\n"); return 2; }
@@ -394,8 +653,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!good) chkRewriteBad++;
+                if (g_dump) fprintf(g_dump, "R %llu %u %u %016llx\n", (unsigned long long)sid, ftick, nc, (unsigned long long)fnv64(c, nc));
+                write_raw(seq, sid, ch, ftick, c, nc);
                 free(c);
-            }
+            } else write_raw(seq, sid, ch, ftick, buf.data(), stored);
             continue;
         }
         // ---- type-8 frame to this recipient: removals, then the append ----
@@ -405,8 +666,10 @@ int main(int argc, char** argv) {
             if (rec::walk(buf.data() + 8, (int)stored - 8).full) on_type8(st, sid, buf.data() + 8, (int)stored - 8);
             std::vector<Added> log; uint32_t nc = 0;
             uint8_t* c = apply_type8(st, p, sid, tick, buf.data(), stored, nc, &log);
-            if (!c) continue;
+            if (!c) { write_raw(seq, sid, ch, tick, buf.data(), stored); continue; }
             t8Edited++;
+            if (g_dump) fprintf(g_dump, "A %llu %u %u %016llx\n", (unsigned long long)sid, tick, nc, (unsigned long long)fnv64(c, nc));
+            write_raw(seq, sid, ch, tick, c, nc);
             bool prefOk = nc > stored && rec::U32(c, (int)nc, 0) == 0 && rec::U32(c, (int)nc, 4) == nc - 8 &&
                           rec::U32(c, (int)nc, 8) == rec::U32(buf.data(), (int)stored, 8) + 1 &&
                           memcmp(c + 12, buf.data() + 12, stored - 12) == 0;
@@ -435,6 +698,7 @@ int main(int argc, char** argv) {
             free(c);
         }
     }
+    if (g_raw) fclose(g_raw);
     fclose(f);
     // ticks the client spends frozen per (recipient, vehicle), by the client model of frozen_ticks(), from its first native
     // entry to its last one (past that the vehicle left the recipient or the capture ended); streams restart at rest
@@ -466,6 +730,7 @@ int main(int argc, char** argv) {
         { "no added entry after a same-tick native", chkSameTick }, { "ch2 edit: X lowered, nothing else", chkRewriteBad } };
     uint64_t total = 0;
     for (auto& r : rows) { printf("  check %-42s %s (%llu)\n", r.name, r.v ? "FAIL" : "ok", (unsigned long long)r.v); total += r.v; }
+    if (g_dump) fclose(g_dump);
     if (total) { printf("RESULT: FAIL (%llu violations)\n", (unsigned long long)total); return 2; }
     printf("RESULT: ok\n");
     return 0;
