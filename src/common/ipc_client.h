@@ -7,7 +7,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <string>
-#include "json.h"
+#include "ipc_command.h"
 #pragma comment(lib, "ws2_32.lib")
 
 namespace ipcc {
@@ -57,10 +57,57 @@ struct Client {
             buf.append(tmp, (size_t)r);
         }
     }
+
+    // One bounded request/response for the in-process GUI plug-in ABI. The deadline covers both
+    // directions and the socket is discarded on every transport error, so callers never retry a
+    // request whose result may be unknown.
+    std::string call_for(const std::string& requestJson, int timeoutMs, size_t maxReplyBytes) {
+        if (!connected()) { lastError = "not connected"; return ""; }
+        if (timeoutMs <= 0 || requestJson.size() > 65536 ||
+            requestJson.find('\n') != std::string::npos || requestJson.find('\r') != std::string::npos) {
+            lastError = "invalid request or timeout"; close(); return "";
+        }
+        const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeoutMs;
+        u_long nonblocking = 1;
+        if (ioctlsocket(s, FIONBIO, &nonblocking) != 0) { lastError = "could not set nonblocking mode"; close(); return ""; }
+        auto wait_socket = [&](bool write) -> bool {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) { lastError = "request timeout"; return false; }
+            ULONGLONG left = deadline - now;
+            timeval tv{ (long)(left / 1000), (long)((left % 1000) * 1000) };
+            fd_set set; FD_ZERO(&set); FD_SET(s, &set);
+            int ready = select(0, write ? nullptr : &set, write ? &set : nullptr, nullptr, &tv);
+            if (ready <= 0) { lastError = ready == 0 ? "request timeout" : "socket wait failed"; return false; }
+            return true;
+        };
+        std::string line = requestJson + "\n";
+        const char* out = line.data(); size_t left = line.size();
+        while (left) {
+            if (!wait_socket(true)) { close(); return ""; }
+            int sent = send(s, out, (int)(left > 0x7fffffff ? 0x7fffffff : left), 0);
+            if (sent > 0) { out += sent; left -= (size_t)sent; continue; }
+            if (sent == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
+            lastError = "send failed"; close(); return "";
+        }
+        for (;;) {
+            size_t nl = buf.find('\n');
+            if (nl != std::string::npos) {
+                if (nl > maxReplyBytes) { lastError = "reply too large"; close(); return ""; }
+                std::string result = buf.substr(0, nl); buf.erase(0, nl + 1);
+                nonblocking = 0; ioctlsocket(s, FIONBIO, &nonblocking);
+                return result;
+            }
+            if (buf.size() > maxReplyBytes) { lastError = "reply too large"; close(); return ""; }
+            if (!wait_socket(false)) { close(); return ""; }
+            char temp[8192]; int received = recv(s, temp, sizeof temp, 0);
+            if (received > 0) { buf.append(temp, (size_t)received); continue; }
+            if (received == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
+            lastError = received == 0 ? "connection closed" : "recv failed"; close(); return "";
+        }
+    }
     // Convenience: {"cmd":"x"} with optional extra raw fields ("\"key\":\"v\"").
     std::string cmd(const char* name, const std::string& extra = "") {
-        std::string req = std::string("{\"cmd\":\"") + name + "\"" + (extra.empty() ? "" : "," + extra) + "}";
-        return call(req);
+        return call(make_request(name, extra));
     }
 };
 

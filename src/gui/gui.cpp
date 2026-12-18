@@ -12,11 +12,16 @@
 #include "../inject/injector.h"
 #include "../common/version.h"
 #include "../hook/config.h"     // header-only: Cfg table + ini load/save, used for the startup tab
+#include "ui_dispatch.h"
+#include "plugin_gui_host.h"
+#include "link_state.h"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
+#include <cmath>
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -30,7 +35,14 @@ static HWND g_wnd;
 static HFONT g_font, g_fontBig;
 static double g_s = 1.0;                 // DPI scale
 static int  S(int v) { return (int)(v * g_s + 0.5); }
+static std::map<HWND, RECT> g_logicalRects;
+static std::map<HWND, std::vector<int>> g_logicalColumns;
 static ipcc::Client g_c;
+static bool g_ipcBusy = false, g_uiInputDispatch = false, g_pluginRefreshPending = false;
+static bool g_pluginSnapshotReady = false;
+static plugin_gui::PollGate g_pollGate;   // the poll and the plug-in refresh wait while a plug-in's question is open
+static UINT g_pluginRefreshMessage = WM_APP + 73;
+static UINT g_pluginDisconnectMessage = WM_APP + 74;
 static int  g_port = 28215;
 static bool g_autoInject = true;
 // Auto-inject fires at most once per server process: after we (or anyone) got the DLL into a pid,
@@ -43,7 +55,14 @@ static std::wstring g_lastErr;
 
 // last polled snapshot (raw JSON kept; parsed on render)
 static std::string g_status, g_peersJson, g_vehJson, g_cfgJson;
+static std::string g_instance;
 static bool g_dllUp = false, g_hooked = false, g_relay = false, g_capturing = false;
+static bool g_rootForeign = false;           // the server reports a settings folder other than this GUI's (another GUI taught it)
+static bool g_rootUnsupported = false;       // the injected DLL predates config.root (its status has no configDir)
+static std::string g_rootedInstance;        // the server instance that confirmed this GUI's folder as its settings folder (config.root)
+static plugin_gui::PendingStore g_pendingSaves;   // settings saved to an INI that the server has not confirmed yet
+static plugin_gui::RetryBackoff g_retryBackoff;   // waits between the retries of g_pendingSaves while connected
+static std::string g_retryInstance;                 // the server instance the retry has seen (retry_is_new)
 static bool g_showVeh = false;      // vehicle table is a debug aid (can be hundreds of rows): off unless toggled
 static std::wstring g_lastCap;      // most recent capture file path: stays shown after stop so it can be copied
 static std::string g_dllVersion;
@@ -69,14 +88,18 @@ enum {
     // settings tab
     ID_CFG_LV, ID_CFG_NAME, ID_CFG_EDIT, ID_CFG_APPLY, ID_CFG_HELP, ID_CFG_SAVE, ID_CFG_RELOAD, ID_CFG_NOTE, ID_CFG_DEFAULT,
     // startup tab (edits swhook.ini directly; no DLL needed)
-    ID_ST_NOTE, ID_ST_DLL, ID_ST_PORT_LBL, ID_ST_PORT, ID_ST_RELAY, ID_ST_SAVE, ID_ST_INI,
+    ID_ST_NOTE, ID_ST_DLL, ID_ST_PORT_LBL, ID_ST_PORT, ID_ST_RELAY, ID_ST_PLUGINS, ID_ST_SAVE, ID_ST_INI,
     // log tab
     ID_LOGPKT_CHK, ID_DUMPWF_CHK, ID_CAP_AUTO, ID_DUMPMAX_LBL, ID_DUMPMAX, ID_DUMPMAX_APPLY, ID_CAP_TXT, ID_CAP_START, ID_CAP_STOP, ID_CAP_MARK, ID_CAP_COPY, ID_OPEN_DIR, ID_LOG_TXT, ID_LOG_NOTE,
+    // Generic plug-in page
+    ID_PLUGIN_TABS, ID_PLUGIN_AREA, ID_PLUGIN_EMPTY,
+    ID_PLUGIN_STATE, ID_PLUGIN_ROWS, ID_PLUGIN_LV, ID_PLUGIN_NAME, ID_PLUGIN_EDIT, ID_PLUGIN_APPLY, ID_PLUGIN_HELP, ID_PLUGIN_NOTE,
     // startup tab: developer switch; debug tab (shown only with debugUi=1 in swhook.ini)
     ID_ST_DEBUG, ID_DBG_NOTE, ID_DBG_LV, ID_DBG_LBL, ID_DBG_HOLD_LBL, ID_DBG_HOLD_MS, ID_DBG_HOLD, ID_DBG_RELEASE, ID_DBG_NUDGE_LBL, ID_DBG_NUDGE_TP, ID_DBG_NUDGE_TILE, ID_DBG_NUDGE_UNLOAD, ID_DBG_NUDGE_RELOAD, ID_DBG_DLL_UNLOAD, ID_DBG_RESULT, ID_DBG_HELP,
 };
-static const int kTabs = 5;                  // the last page is the debug tab, present in the tab control only when g_debugUi
-static const int kDebugTab = 4;
+static const int kTabs = 6;                  // the last page is the debug tab, present in the tab control only when g_debugUi
+static const int kPluginTab = 4;
+static const int kDebugTab = 5;
 static bool g_debugUi = false;
 static std::vector<HWND> g_tabCtl[kTabs];    // controls per tab page
 static HWND g_tab;
@@ -84,18 +107,26 @@ static HWND H(int id) { return GetDlgItem(g_wnd, id); }
 
 static HWND mk(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, int tab = -1, DWORD ex = 0) {
     HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), g_wnd, (HMENU)(INT_PTR)id, g_hi, nullptr);
+    if (c) g_logicalRects[c] = RECT{ x, y, x + w, y + h };
     SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
     if (tab >= 0) g_tabCtl[tab].push_back(c);
     return c;
 }
 static void set(int id, const std::wstring& t) {
-    wchar_t cur[1024]; GetWindowTextW(H(id), cur, 1024);
-    if (t != cur) SetWindowTextW(H(id), t.c_str());     // avoid flicker on unchanged text
+    HWND h = H(id); if (!h) return;
+    std::wstring cur((size_t)GetWindowTextLengthW(h) + 1, L'\0');
+    cur.resize((size_t)GetWindowTextW(h, &cur[0], (int)cur.size()));
+    if (t == cur) return;                                // avoid flicker on unchanged text (any length)
+    wchar_t cls[16]{}; GetClassNameW(h, cls, 16);
+    const bool edit = _wcsicmp(cls, L"Edit") == 0 && (GetWindowLongPtrW(h, GWL_STYLE) & ES_MULTILINE);
+    const LRESULT top = edit ? SendMessageW(h, EM_GETFIRSTVISIBLELINE, 0, 0) : 0;
+    SetWindowTextW(h, t.c_str());
+    if (edit && top > 0) SendMessageW(h, EM_LINESCROLL, 0, top);   // a 1 s refresh keeps the reader's scroll position
 }
 static std::wstring W(const std::string& s) {          // UTF-8 -> UTF-16
     int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(n ? n - 1 : 0, 0);
-    if (n) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    std::wstring w(n ? n : 0, 0);
+    if (n) { MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n); w.resize((size_t)n - 1); }
     return w;
 }
 static std::wstring fmtw(const wchar_t* f, ...) {
@@ -122,8 +153,9 @@ static void lv_set(HWND lv, int r, int c, const wchar_t* t) {
 }
 static void lv_cols(HWND lv, const std::vector<std::pair<const wchar_t*, int>>& cols) {
     ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    std::vector<int>& logical = g_logicalColumns[lv];
     int i = 0;
-    for (auto& c : cols) { LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH; col.pszText = (LPWSTR)c.first; col.cx = S(c.second); SendMessageW(lv, LVM_INSERTCOLUMNW, i++, (LPARAM)&col); }
+    for (auto& c : cols) { logical.push_back(c.second); LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH; col.pszText = (LPWSTR)c.first; col.cx = S(c.second); SendMessageW(lv, LVM_INSERTCOLUMNW, i++, (LPARAM)&col); }
 }
 // Rewrite all rows in place (keeps selection/scroll stable): grow/shrink to n rows, set each cell.
 static void lv_fill(HWND lv, const std::vector<std::vector<std::wstring>>& rows) {
@@ -140,11 +172,16 @@ static void lv_fill(HWND lv, const std::vector<std::vector<std::wstring>>& rows)
 
 // ---------------------------------------------------------------- IPC
 static std::string ipc(const char* cmd, const std::string& extra = "") {
-    if (!g_c.connected() && !g_c.connect(g_port, 300)) return "";
-    std::string r = g_c.cmd(cmd, extra);
+    if (g_ipcBusy) return "";
+    g_ipcBusy = true;
+    std::string r;
+    if (!g_c.connected()) g_c.connect(g_port, 300);
+    if (g_c.connected()) r = g_c.cmd(cmd, extra);
+    g_ipcBusy = false;
     return r;
 }
 static bool ipc_ok(const std::string& r) { return !r.empty() && B(r.c_str(), "ok"); }
+static void poll();
 
 // Settings + log tab data source. The DLL reads swhook.ini at injection, so while it is not
 // running the ini IS the pending configuration: we show it and write edits straight back to it.
@@ -217,6 +254,7 @@ static void startup_load() {
     g_autoInject = config::g_cfg.autoInject != 0;
     CheckDlgButton(g_wnd, ID_AUTO_CHK, g_autoInject ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_wnd, ID_ST_DEBUG, config::g_cfg.debugUi ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_wnd, ID_ST_PLUGINS, config::g_cfg.pluginsEnabled ? BST_CHECKED : BST_UNCHECKED);
     set_debug_ui(config::g_cfg.debugUi != 0);
     CheckDlgButton(g_wnd, ID_ST_RELAY, config::g_cfg.relay ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_wnd, ID_CAP_AUTO, config::g_cfg.capture ? BST_CHECKED : BST_UNCHECKED);
@@ -231,6 +269,7 @@ static void startup_save() {
     wchar_t pw[16]; GetWindowTextW(H(ID_ST_PORT), pw, 16);
     config::set_cfg("ipcPort", _wtoi(pw));
     config::set_cfg("relay",      IsDlgButtonChecked(g_wnd, ID_ST_RELAY) == BST_CHECKED ? 1 : 0);
+    config::set_cfg("pluginsEnabled", IsDlgButtonChecked(g_wnd, ID_ST_PLUGINS) == BST_CHECKED ? 1 : 0);
     bool ok = config::save_config_file(g_iniPath);
     if (!ok) { MessageBoxW(g_wnd, L"swhook.ini の保存に失敗しました。", L"SWMultiSync", MB_ICONWARNING); return; }
     bool portChanged = config::g_cfg.ipcPort != g_port;
@@ -285,12 +324,441 @@ static void render_chips() {
     row_sel(1, !live ? -1 : g_capturing ? 1 : 0);
 }
 
+static bool g_pluginFilling = false;                              // render_plugin_tab is setting the check boxes
+struct PluginPage {
+    std::string key, id, file, name, version, state, itemJson, guiIssue;
+    bool attempted = false;
+    plugin_gui::LoadState loadState = plugin_gui::LoadState::no_view;
+    plugin_gui::PluginView view;
+};
+static std::vector<std::unique_ptr<PluginPage>> g_pluginPages;
+static PluginPage* g_selectedPlugin = nullptr;
+static std::string g_selectedPluginKey;
+// Plug-ins while the server (DLL) is not running: the DLLs are read once per stop, the INI files on every poll.
+static std::vector<plugin_gui::SettingsInfo> g_offlineSettings;
+static bool g_offlineScanned = false;
+static std::string g_offlineItems;                  // the "plugins" array shown while the DLL is not running
+static bool plugin_usable(const PluginPage& page) { return page.state == "active" || page.state == "offline"; }
+
+static std::wstring gui_exe_dir() {
+    std::wstring path(32768, L'\0'); DWORD n = GetModuleFileNameW(nullptr, &path[0], (DWORD)path.size());
+    if (!n || n >= path.size()) return L".";
+    path.resize(n); size_t slash = path.find_last_of(L"\\/"); if (slash != std::wstring::npos) path.resize(slash);
+    return path;
+}
+static std::wstring offline_folder() { return gui_exe_dir() + L"\\plugins"; }
+// This GUI's folder is the server's settings folder once the server confirmed it (config.root) for the instance it reports.
+// Until then the plug-in screens stay off and nothing is saved (the server would read another INI).
+static std::wstring gui_settings_folder() { return plugin_gui::full_path(gui_exe_dir()); }
+static bool server_rooted() { return g_dllUp && !g_instance.empty() && g_rootedInstance == g_instance && !g_rootForeign; }
+// Why the server is not using this GUI's folder, for the refusals and the plug-in tab.
+static const wchar_t* unrooted_reason() {
+    if (g_rootUnsupported) return L"注入されている DLL が古く、設定フォルダーを受け付けません。サーバーを再起動して、この版の DLL を注入してください。";
+    if (g_rootForeign) return L"サーバーは別の設定フォルダーを使っています（別の SWMultiSync から教えられました）。この画面からは保存・読み直しできません。";
+    return L"サーバーに設定フォルダーを教えている途中のため、今は保存・読み直しできません。少し待ってから操作してください。";
+}
+static std::wstring server_plugins_folder() { return server_rooted() ? offline_folder() : std::wstring(); }
+// The body settings that write the file (save, reload) wait for the same confirmation.
+static bool unrooted_refused() {
+    if (!g_dllUp || server_rooted()) return false;
+    MessageBoxW(g_wnd, unrooted_reason(), L"SWMultiSync", MB_ICONWARNING);
+    return true;
+}
+// The unconfirmed save of a plug-in, if it is for the INI this GUI reads now (the server's folder, or the screen's own).
+static const plugin_gui::PendingSave* pending_for(const std::string& id) {
+    auto it = g_pendingSaves.find(id);
+    if (it == g_pendingSaves.end()) return nullptr;
+    return it->second.iniPath == plugin_gui::ini_path(offline_folder(), id) ? &it->second : nullptr;
+}
+static void refresh_offline_plugins(bool rescan) {
+    if (rescan || !g_offlineScanned) { g_offlineSettings = plugin_gui::scan_settings(offline_folder()); g_offlineScanned = true; }
+    plugin_gui::OfflineView view = plugin_gui::offline_view(offline_folder(), g_offlineSettings);
+    g_offlineItems = view.items; g_cfgJson = view.config;
+}
+static void plugin_gui_log(void*, uint32_t level, const std::string& message) {
+    std::wstring line = L"[plugin GUI " + std::to_wstring(level) + L"] " + W(message) + L"\r\n";
+    OutputDebugStringW(line.c_str());
+}
+static std::string json_value_text(const char* value) {
+    if (!value) return {};
+    size_t n = 0; if (!json::value_span(value, strlen(value), n)) return {};
+    return std::string(value, n);
+}
+static std::string plugin_identity(const std::string& file, const std::string& id) { return file + "\n" + id; }
+static std::string plugin_config_snapshot(const std::string& id) {
+    std::vector<json::ObjectField> top;
+    if (!json::scan_object(g_cfgJson, top)) return {};
+    const std::string* cfgRaw = json::object_value(top, "config");
+    const std::string* fieldsRaw = json::object_value(top, "fields");
+    if (!cfgRaw || !fieldsRaw) return {};
+    std::vector<json::ObjectField> values;
+    if (!json::scan_object(*cfgRaw, values)) return {};
+    json::JsonW out; out.obj().key("config").obj();
+    json::for_each_elem(fieldsRaw->c_str(), [&](const char* rawField) {
+        std::string field = json_value_text(rawField), owner, name;
+        if (field.empty() || !json::get_str(field.c_str(), "plugin", owner) || owner != id ||
+            !json::get_str(field.c_str(), "name", name)) return;
+        const std::string* rawValue = json::object_value(values, name.c_str());
+        if (!rawValue) return;
+        const plugin_gui::PendingSave* saved = pending_for(id);
+        const std::string local = name.substr(id.size() + 1);
+        if (saved && saved->values.count(local)) out.kv(name.c_str(), saved->values.at(local));   // saved, not yet applied
+        else out.key(name.c_str()).raw(*rawValue);
+    });
+    out.end().key("fields").arr();
+    json::for_each_elem(fieldsRaw->c_str(), [&](const char* rawField) {
+        std::string field = json_value_text(rawField), owner;
+        if (!field.empty() && json::get_str(field.c_str(), "plugin", owner) && owner == id) out.raw(field);
+    });
+    out.end().end(); return out.out;
+}
+static SwPluginGuiLayout plugin_gui_layout() {
+    RECT r{}; GetClientRect(H(ID_PLUGIN_AREA), &r);
+    SwPluginGuiLayout layout{}; layout.size = sizeof layout;
+    layout.dpi = GetDpiForWindow(g_wnd); layout.width_px = r.right - r.left; layout.height_px = r.bottom - r.top;
+    layout.font = g_font; layout.heading_font = g_fontBig; return layout;
+}
+static void position_plugin_children() {
+    if (!g_tab || !H(ID_PLUGIN_TABS) || !H(ID_PLUGIN_AREA)) return;
+    RECT outer{}; GetClientRect(g_tab, &outer); TabCtrl_AdjustRect(g_tab, FALSE, &outer);
+    POINT corners[2] = { { outer.left, outer.top }, { outer.right, outer.bottom } };
+    MapWindowPoints(g_tab, g_wnd, corners, 2);
+    const int pageWidth = corners[1].x - corners[0].x, pageHeight = corners[1].y - corners[0].y;
+    const int inset = S(8), tabHeight = S(32);
+    const int tabsX = corners[0].x + inset, tabsY = corners[0].y + inset;
+    const int tabsWidth = pageWidth - inset * 2;
+    SetWindowPos(H(ID_PLUGIN_TABS), nullptr, tabsX, tabsY, tabsWidth, tabHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT content{ 0, 0, tabsWidth, pageHeight - inset * 2 };
+    TabCtrl_AdjustRect(H(ID_PLUGIN_TABS), FALSE, &content);
+    int x = tabsX + content.left;
+    int y = tabsY + content.top;
+    int width = content.right - content.left;
+    int height = tabsY + content.bottom - y - inset;
+    SetWindowPos(H(ID_PLUGIN_AREA), nullptr, x, y, max(0, width), max(0, height), SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static SwPluginGuiSnapshot plugin_snapshot(PluginPage& page, const std::string& cfgJson) {
+    SwPluginGuiSnapshot snapshot{}; snapshot.size = sizeof snapshot;
+    snapshot.flags = link_state::snapshot_flags(link_state::Flags{ g_dllUp, g_hooked, g_relay, g_capturing });
+    snapshot.plugin_status_json = SwText{ sizeof(SwText), (uint32_t)page.itemJson.size(), page.itemJson.data() };
+    snapshot.plugin_config_json = SwText{ sizeof(SwText), (uint32_t)cfgJson.size(), cfgJson.data() };
+    return snapshot;
+}
+static void hide_plugin_views() {
+    for (auto& page : g_pluginPages) page->view.set_visible(false);
+}
+static void close_plugin_pages() {
+    hide_plugin_views();
+    for (auto& page : g_pluginPages) page->view.shutdown();
+    g_pluginPages.clear(); g_selectedPlugin = nullptr; g_selectedPluginKey.clear();
+}
+static void show_generic_controls(bool visible) {
+    const int ids[] = { ID_PLUGIN_STATE, ID_PLUGIN_ROWS, ID_PLUGIN_LV, ID_PLUGIN_NAME,
+        ID_PLUGIN_EDIT, ID_PLUGIN_APPLY, ID_PLUGIN_HELP };
+    for (int id : ids) ShowWindow(H(id), visible ? SW_SHOW : SW_HIDE);
+}
+
+static std::wstring plugin_reason_text(const char* item) {
+    std::string state = Sx(item, "state"), reason = Sx(item, "reasonCode");
+    std::string result = state == "active" ? "有効" : state == "failed" ? "読み込み失敗" :
+        state == "disabled" ? "実行中に無効化" : state == "offline" ? "サーバー未起動（設定のみ変更できます）" : "状態不明";
+    const std::map<std::string, std::string> reasons = {
+        {"config_table_mismatch", "設定の表が宣言と一致しません"},
+        {"load_failed", "DLL を読み込めません"}, {"missing_export", "必須の公開関数がありません"},
+        {"invalid_metadata", "プラグインの宣言が不正です"}, {"abi_mismatch", "ABI 版が対応していません"},
+        {"unsupported_capability", "必要な機能に対応していません"}, {"duplicate_id", "プラグイン ID が重複しています"},
+        {"missing_dependency", "必須の依存先が見つかりません"}, {"dependency_version", "依存先の版が不足しています"},
+        {"dependency_failed", "依存先を有効にできません"}, {"dependency_cycle", "依存関係が循環しています"},
+        {"optional_cycle", "任意の依存関係が循環しています"}, {"init_failed", "初期化に失敗しました"},
+        {"callback_failed", "プラグインの処理が失敗しました"}, {"host_conflict", "登録名が重複しています"},
+        {"plugin_limit", "同時に有効化できる数の上限に達しました"}
+    };
+    auto it = reasons.find(reason);
+    if (it != reasons.end()) result += "：" + it->second;
+    std::string dependencyId = Sx(item, "reasonDependency"), minimumVersion;
+    json::for_each_elem(json::find_value(item, "dependencies"), [&](const char* dependency) {
+        if (Sx(dependency, "id") == dependencyId) minimumVersion = Sx(dependency, "minimumVersion");
+    });
+    if (!dependencyId.empty()) {
+        result += "（依存先 " + dependencyId;
+        if (reason == "dependency_version" && !minimumVersion.empty()) result += "、必要な版 " + minimumVersion + " 以上";
+        result += "）";
+    }
+    if (reason == "dependency_cycle") {
+        std::string cycle;
+        json::for_each_elem(json::find_value(item, "cycle"), [&](const char* value) {
+            std::string id; if (json::get_str((std::string("{\"v\":") + value + "}").c_str(), "v", id)) {
+                if (!cycle.empty()) cycle += " → "; cycle += id;
+            }
+        });
+        if (!cycle.empty()) result += "（" + cycle + "）";
+    }
+    return W(result);
+}
+
+static std::map<std::wstring, std::wstring> g_pluginHelp;   // setting key (without the plug-in prefix) -> help text
+static void render_plugin_page(PluginPage& page, bool editable) {
+    const char* item = page.itemJson.c_str();
+    std::wstring stateText = L"読み込み: " + plugin_reason_text(item);
+    const char* fileState = json::find_value(item, "configFile");
+    std::string configState = Sx(fileState, "state"), configMessage = Sx(fileState, "message");
+    if (configState == "missing") configMessage = "設定ファイルはまだありません。変更時に作成します。";
+    if (!configState.empty() && configState != "ok") {
+        if (configMessage.empty()) configMessage = "設定ファイルの状態を確認してください。";
+        stateText += L"\r\n設定ファイル: " + W(configMessage);
+    }
+    if (!page.guiIssue.empty()) stateText += L"\r\n専用画面: " + W(page.guiIssue);
+    set(ID_PLUGIN_STATE, stateText);
+    std::wstring rowText;
+    json::for_each_elem(json::find_value(item, "rows"), [&](const char* row) {
+        std::string label = Sx(row, "label"), value = Sx(row, "value");
+        if (!rowText.empty()) rowText += L"\r\n";
+        rowText += W(label + ": " + value);
+    });
+    json::for_each_elem(json::find_value(item, "dependencies"), [&](const char* dependency) {
+        std::string id = Sx(dependency, "id"), minimum = Sx(dependency, "minimumVersion");
+        std::string actual = Sx(dependency, "actualVersion"), reason = Sx(dependency, "reasonCode");
+        bool optional = B(dependency, "optional"), resolved = B(dependency, "resolved");
+        if (!rowText.empty()) rowText += L"\r\n";
+        std::string line = std::string(optional ? "使えると便利なプラグイン: " : "必要なプラグイン: ") + id;
+        if (!minimum.empty()) line += " " + minimum + " 以上";
+        if (resolved) {
+            line += "・利用可能"; if (!actual.empty()) line += "（" + actual + "）";
+        } else {
+            const std::map<std::string, std::string> dependencyReasons = {
+                {"missing_dependency", "見つかりません"}, {"dependency_version", "版が不足しています"},
+                {"dependency_failed", "初期化できません"}, {"dependency_cycle", "循環しています"}
+            };
+            auto why = dependencyReasons.find(reason);
+            line += "・" + (why == dependencyReasons.end() ? "解決できません" : why->second);
+            if (!actual.empty()) line += "（実際の版 " + actual + "）";
+        }
+        rowText += W(line);
+    });
+    set(ID_PLUGIN_ROWS, rowText);
+
+    std::vector<std::vector<std::wstring>> rows;
+    const char* fields = json::find_value(g_cfgJson.c_str(), "fields");
+    const char* cfg = json::find_value(g_cfgJson.c_str(), "config");
+    const std::string prefix = page.id + ".";
+    json::for_each_elem(fields, [&](const char* field) {
+        if (Sx(field, "plugin") != page.id) return;
+        bool gui = false; json::get_bool(field, "gui", gui); if (!gui) return;
+        std::string key = Sx(field, "name"); double value = 0;
+        if (key.compare(0, prefix.size(), prefix) != 0 || !json::get_num(cfg, key.c_str(), value)) return;
+        std::string type = Sx(field, "type"), label = Sx(field, "label");
+        char number[64]; snprintf(number, sizeof number, "%g", value);
+        rows.push_back({ W(key.substr(prefix.size())), W(number), W(type), W(label) });
+        g_pluginHelp[W(key.substr(prefix.size()))] = W(Sx(field, "help"));
+    });
+    HWND lv = H(ID_PLUGIN_LV);
+    g_pluginFilling = true;
+    lv_fill(lv, rows);
+    for (int row = 0; row < (int)rows.size(); ++row) {
+        UINT want = rows[row][2] == L"bool" ? INDEXTOSTATEIMAGEMASK(rows[row][1] != L"0" ? 2 : 1) : INDEXTOSTATEIMAGEMASK(0);
+        if ((ListView_GetItemState(lv, row, LVIS_STATEIMAGEMASK) & LVIS_STATEIMAGEMASK) != want)
+            ListView_SetItemState(lv, row, want, LVIS_STATEIMAGEMASK);
+    }
+    g_pluginFilling = false;
+    EnableWindow(lv, editable);
+    EnableWindow(H(ID_PLUGIN_EDIT), editable);
+    EnableWindow(H(ID_PLUGIN_APPLY), editable);
+    if (!editable || rows.empty()) {
+        SetWindowTextW(H(ID_PLUGIN_NAME), L"（設定を選択）"); SetWindowTextW(H(ID_PLUGIN_EDIT), L"");
+        set(ID_PLUGIN_HELP, rows.empty() ? L"表示できる設定項目はありません。" : L"このプラグインの設定は現在変更できません。");
+    } else {
+        // editable again: drop the "cannot change" note left by an earlier render (a row's own help stays)
+        wchar_t name[128]; GetWindowTextW(H(ID_PLUGIN_NAME), name, 128);
+        if (name[0] == L'（') set(ID_PLUGIN_HELP, L"");
+    }
+}
+
+static std::string scoped_plugin_config(const PluginPage& page, const std::string& localKey, double value) {
+    if (!g_pluginSnapshotReady || !g_uiInputDispatch || g_ipcBusy || !g_c.connected() || page.state != "active" || page.id.empty()) return {};
+    const std::string key = page.id + "." + localKey;
+    bool owned = false;
+    json::for_each_elem(json::find_value(g_cfgJson.c_str(), "fields"), [&](const char* field) {
+        if (Sx(field, "plugin") == page.id && Sx(field, "name") == key) {
+            bool gui = false; json::get_bool(field, "gui", gui); owned = gui;
+        }
+    });
+    if (!owned || !std::isfinite(value)) return {};
+    std::string request = ipcc::make_request(ipcc::Command::configSet, ipcc::config_value_fields(key, value));
+    std::vector<json::ObjectField> fields;
+    if (!json::scan_object(request, fields) || fields.size() != 3) return {};
+    static uint64_t requestNo = 0;
+    const std::string requestId = g_instance + "-gui-" + std::to_string(++requestNo);
+    std::string scoped = ipcc::with_scope(request, fields, { requestId, g_instance, page.id, page.version });
+    g_ipcBusy = true;
+    std::string reply = g_c.call_for(scoped, 200, SWPLUGIN_GUI_MAX_REPLY_BYTES);
+    g_ipcBusy = false;
+    if (!ipcc::matches_scope_reply(reply, requestId, g_instance)) {
+        g_c.close(); return "transport";
+    }
+    return reply;
+}
+
+// Server not running: the same INI save the DLL makes (pluginconfig.h), with no reload.
+static void offline_apply(const PluginPage& page, const std::string& localKey, double value) {
+    const plugin_gui::SettingsInfo* info = nullptr;
+    for (const auto& s : g_offlineSettings) if (s.reasonCode.empty() && s.id == page.id) info = &s;
+    if (!info) { MessageBoxW(g_wnd, L"この設定を変更できません。状態を再取得してください。", L"SWMultiSync", MB_ICONWARNING); return; }
+    plugin_gui::ConfigTarget target;
+    target.iniPath = plugin_gui::ini_path(offline_folder(), page.id); target.plugin = page.id; target.pending = &g_pendingSaves;
+    target.fields = plugin_gui::fields_of(info->specs);
+    target.running = plugin_gui::snapshot_values(g_cfgJson, page.id, info->specs);
+    std::string reply = plugin_gui::save_config(target, false, page.id + "." + localKey, value);
+    if (!ipc_ok(reply)) MessageBoxW(g_wnd, (L"設定に失敗しました: " + W(Sx(reply.c_str(), "message"))).c_str(), L"SWMultiSync", MB_ICONWARNING);
+    refresh_offline_plugins(false);
+}
+
+static void apply_plugin_value(const std::string& key, double value) {
+    if (!g_selectedPlugin || !plugin_usable(*g_selectedPlugin)) return;
+    if (!g_dllUp) { offline_apply(*g_selectedPlugin, key, value); poll(); return; }
+    if (!g_pluginSnapshotReady) return;
+    // A saved setting the server has not applied yet: the server re-reads it first, so its stale check accepts this change.
+    if (pending_for(g_selectedPlugin->id)) {
+        plugin_gui::retry_pending(g_pendingSaves, g_c, g_instance, offline_folder(), &g_ipcBusy);
+        if (pending_for(g_selectedPlugin->id)) {
+            MessageBoxW(g_wnd, L"保存済みの設定がサーバーにまだ反映されていません。反映されてから変更してください。", L"SWMultiSync", MB_ICONWARNING);
+            poll(); return;
+        }
+    }
+    std::string reply = scoped_plugin_config(*g_selectedPlugin, key, value);
+    if (reply == "transport") {
+        MessageBoxW(g_wnd, L"変更結果を確認できませんでした。接続を再取得しています。", L"SWMultiSync", MB_ICONWARNING);
+        poll(); return;
+    }
+    if (reply.empty()) {
+        MessageBoxW(g_wnd, L"この設定を変更できません。状態を再取得してください。", L"SWMultiSync", MB_ICONWARNING);
+        return;
+    }
+    if (!ipc_ok(reply)) {
+        std::string error = Sx(reply.c_str(), "error");
+        MessageBoxW(g_wnd, (L"設定に失敗しました: " + W(error)).c_str(), L"SWMultiSync", MB_ICONWARNING);
+    }
+    poll();
+}
+
+static void render_plugin_tab() {
+    const bool topVisible = g_wnd && TabCtrl_GetCurSel(g_tab) == kPluginTab;
+    const char* pluginArray = g_dllUp ? json::find_value(g_status.c_str(), "plugins") : (g_offlineItems.empty() ? nullptr : g_offlineItems.c_str());
+    std::vector<std::unique_ptr<PluginPage>> incoming;
+    json::for_each_elem(pluginArray, [&](const char* rawItem) {
+        std::string item = json_value_text(rawItem);
+        if (item.empty()) return;
+        auto page = std::make_unique<PluginPage>(); page->itemJson = item;
+        page->id = Sx(item.c_str(), "id"); page->file = Sx(item.c_str(), "file");
+        page->name = Sx(item.c_str(), "name"); page->version = Sx(item.c_str(), "version"); page->state = Sx(item.c_str(), "state");
+        page->key = plugin_identity(page->file, page->id); incoming.push_back(std::move(page));
+    });
+    bool listChanged = incoming.size() != g_pluginPages.size();
+    if (!listChanged) for (size_t i = 0; i < incoming.size(); ++i) if (incoming[i]->key != g_pluginPages[i]->key || incoming[i]->name != g_pluginPages[i]->name) { listChanged = true; break; }
+    if (listChanged) {
+        std::string keep = g_selectedPluginKey;
+        close_plugin_pages();
+        SendMessageW(H(ID_PLUGIN_TABS), TCM_DELETEALLITEMS, 0, 0);
+        for (auto& page : incoming) {
+            TCITEMW item{}; item.mask = TCIF_TEXT;
+            std::wstring label = W(page->name.empty() ? (page->id.empty() ? page->file : page->id) : page->name);
+            item.pszText = (LPWSTR)label.c_str();
+            SendMessageW(H(ID_PLUGIN_TABS), TCM_INSERTITEMW, (WPARAM)g_pluginPages.size(), (LPARAM)&item);
+            g_pluginPages.push_back(std::move(page));
+        }
+        int selected = 0;
+        if (!keep.empty()) for (size_t i = 0; i < g_pluginPages.size(); ++i) if (g_pluginPages[i]->key == keep) { selected = (int)i; break; }
+        if (g_pluginPages.empty()) selected = -1;
+        TabCtrl_SetCurSel(H(ID_PLUGIN_TABS), selected);
+        g_selectedPluginKey = selected >= 0 ? g_pluginPages[(size_t)selected]->key : std::string();
+    } else {
+        for (size_t i = 0; i < incoming.size(); ++i) {
+            PluginPage& old = *g_pluginPages[i]; PluginPage& fresh = *incoming[i];
+            if (old.version != fresh.version || plugin_usable(old) != plugin_usable(fresh)) {
+                old.view.set_visible(false); old.view.shutdown(); old.attempted = false; old.guiIssue.clear();
+            }
+            old.name = fresh.name; old.version = fresh.version; old.state = fresh.state; old.itemJson = fresh.itemJson;
+        }
+        int selected = (int)SendMessageW(H(ID_PLUGIN_TABS), TCM_GETCURSEL, 0, 0);
+        if (selected >= 0 && selected < (int)g_pluginPages.size()) g_selectedPluginKey = g_pluginPages[(size_t)selected]->key;
+    }
+    int selected = (int)SendMessageW(H(ID_PLUGIN_TABS), TCM_GETCURSEL, 0, 0);
+    g_selectedPlugin = selected >= 0 && selected < (int)g_pluginPages.size() ? g_pluginPages[(size_t)selected].get() : nullptr;
+
+    const char* cfg = json::find_value(g_status.c_str(), "config");
+    bool pluginsEnabled = true; if (cfg) json::get_bool(cfg, "pluginsEnabled", pluginsEnabled);
+    // Server not running: the plug-ins of the plugins folder are shown with their saved settings (offline).
+    const bool pageAvailable = !g_dllUp || g_pluginSnapshotReady;
+    std::wstring emptyText;
+    if (!g_dllUp) emptyText = g_pluginPages.empty() ? L"手元の plugins フォルダーに連携プラグインはありません。" : L"";
+    else if (!g_pluginSnapshotReady && g_instance.empty())   // DLL older than IPC protocol 4: no "instance" to scope requests
+        emptyText = L"注入されている DLL が古いため、連携プラグインの画面を使えません。サーバーを再起動して、この版の DLL を注入してください。";
+    else if (!server_rooted()) emptyText = (g_rootUnsupported || g_rootForeign) ? std::wstring(unrooted_reason())
+        : std::wstring(L"サーバーに設定フォルダーを教えられていないため、連携プラグインの画面を使えません。次の接続で再試行します。");
+    else if (!g_pluginSnapshotReady) emptyText = L"状態を取得できません。設定と診断の操作を停止しています。";
+    else if (!pluginsEnabled && g_pluginPages.empty()) emptyText = L"起動設定で連携プラグインの読み込みが無効です。";
+    else if (g_pluginPages.empty()) emptyText = L"読み込まれた連携プラグインはありません。";
+    set(ID_PLUGIN_EMPTY, emptyText);
+    bool showEmpty = !g_selectedPlugin || !pageAvailable;
+    ShowWindow(H(ID_PLUGIN_EMPTY), topVisible && showEmpty ? SW_SHOW : SW_HIDE);
+    ShowWindow(H(ID_PLUGIN_TABS), topVisible && !g_pluginPages.empty() ? SW_SHOW : SW_HIDE);
+    ShowWindow(H(ID_PLUGIN_AREA), topVisible && !showEmpty ? SW_SHOW : SW_HIDE);
+
+    for (auto& owned : g_pluginPages) {
+        PluginPage& page = *owned;
+        bool justCreated = false;
+        if (!pageAvailable || !plugin_usable(page)) {
+            page.view.set_connected(false); page.view.set_visible(false);
+        }
+        if (pageAvailable && plugin_usable(page)) {
+            std::string configSnapshot = plugin_config_snapshot(page.id);
+            if (!configSnapshot.empty()) {
+                SwPluginGuiSnapshot snapshot = plugin_snapshot(page, configSnapshot);
+                if (!page.attempted && topVisible && &page == g_selectedPlugin) {
+                    page.attempted = true;
+                    page.view.configure(&g_c, g_wnd, &g_ipcBusy, &g_uiInputDispatch,
+                        &g_pluginRefreshPending, g_pluginRefreshMessage, nullptr, plugin_gui_log, &g_pollGate);
+                    page.view.set_pending_store(&g_pendingSaves);
+                    page.loadState = page.view.load(gui_exe_dir() + L"\\plugins", page.itemJson);
+                    if (page.loadState == plugin_gui::LoadState::failed) page.guiIssue = page.view.error;
+                    if (page.loadState == plugin_gui::LoadState::ready) {
+                        page.view.set_snapshot(page.itemJson, configSnapshot, g_instance, server_plugins_folder());
+                        if (!page.view.create_view(H(ID_PLUGIN_AREA), plugin_gui_layout(), snapshot)) {
+                            page.guiIssue = page.view.error; page.view.shutdown(); page.loadState = plugin_gui::LoadState::failed;
+                        } else justCreated = true;
+                    }
+                }
+                if (page.view.is_created()) {
+                    bool instanceChanged = page.view.instance != g_instance;
+                    if (instanceChanged && page.view.is_connected()) page.view.set_connected(false);
+                    page.view.set_snapshot(page.itemJson, configSnapshot, g_instance, server_plugins_folder());
+                    if (!page.view.is_connected()) page.view.set_connected(true);
+                    if (!justCreated && !page.view.update(snapshot, g_instance) && !page.view.error.empty()) {
+                        page.guiIssue = page.view.error; page.view.shutdown(); page.loadState = plugin_gui::LoadState::failed;
+                    }
+                    if (page.view.is_created()) {
+                        page.view.set_visible(topVisible && &page == g_selectedPlugin);
+                        if (!page.view.error.empty()) {
+                            page.guiIssue = page.view.error; page.view.shutdown(); page.loadState = plugin_gui::LoadState::failed;
+                        }
+                    }
+                }
+            } else {
+                page.view.set_connected(false); page.view.set_visible(false);
+            }
+        }
+    }
+    bool customView = pageAvailable && g_selectedPlugin && plugin_usable(*g_selectedPlugin) && g_selectedPlugin->view.is_created();
+    show_generic_controls(topVisible && !showEmpty && !customView);
+    if (!topVisible || showEmpty || !g_selectedPlugin) { lv_fill(H(ID_PLUGIN_LV), {}); return; }
+    render_plugin_page(*g_selectedPlugin, pageAvailable && g_selectedPlugin && plugin_usable(*g_selectedPlugin) && !customView);
+}
+
 static void render_status() {
     const char* o = g_status.c_str();
     bool up = g_dllUp;
     render_chips();
     EnableWindow(H(ID_RELAY_BTN), up && g_hooked);
     set(ID_RELAY_BTN, !up ? L"同期改善を開始" : g_relay ? L"同期改善を停止" : L"同期改善を開始");
+    render_plugin_tab();
     if (!up) { set(ID_TRAFFIC_TXT, L"通信量: —"); set(ID_WALK_TXT, L"解析率: —"); return; }
     const char* walk = json::find_value(o, "walk"); const char* inj = json::find_value(o, "inject");
     double t8 = walk ? N(walk, "type8") : 0, full = walk ? N(walk, "full") : 0;
@@ -446,17 +914,44 @@ static void poll() {
     if (!pid) { g_c.close(); g_port = config::g_cfg.ipcPort; }   // server gone: next DLL will use the ini's port
     std::string st = pid ? ipc("status") : "";
     bool wasUp = g_dllUp;
-    g_dllUp = ipc_ok(st);
+    const link_state::Flags flags = link_state::from_status(ipc_ok(st), st);
+    g_dllUp = flags.dllUp; g_hooked = flags.hooked; g_relay = flags.relay; g_capturing = flags.capturing;
     if (g_dllUp) {
         g_status = st;
-        g_hooked = B(st.c_str(), "hooked"); g_relay = B(st.c_str(), "relay"); g_capturing = B(st.c_str(), "capturing");
+        const std::string statusInstance = Sx(st.c_str(), "instance");
         g_dllVersion = Sx(st.c_str(), "version");
+        // Before any other settings request: tell the server this GUI's folder (config.root), once per server instance.
+        // Until it confirms, the plug-in screens stay off and nothing is saved (server_rooted).
+        bool taughtNow = false;
+        const link_state::Root root = link_state::root_state(statusInstance, Sx(st.c_str(), "configDir"), g_rootedInstance,
+                                                             gui_settings_folder());
+        g_rootUnsupported = root.unsupported;
+        g_rootForeign = root.foreign;
+        if (root.teach) {
+            g_rootedInstance.clear();
+            taughtNow = plugin_gui::teach_config_root(g_c, gui_settings_folder(), statusInstance, &g_ipcBusy);
+            if (taughtNow) g_rootedInstance = statusInstance;
+        }
+        const bool rooted = !statusInstance.empty() && g_rootedInstance == statusInstance && !g_rootForeign;
+        // Saved settings the server has not confirmed are re-read: at once for a server instance not seen before (once it
+        // knows its folder), and otherwise on a growing wait (g_retryBackoff) after a failed round.
+        plugin_gui::retry_connected(g_pendingSaves, g_c, statusInstance, offline_folder(), &g_ipcBusy, rooted,
+                                    plugin_gui::retry_is_new(g_retryInstance, statusInstance, rooted),
+                                    g_retryBackoff, GetTickCount64());
+        std::string cf = ipc("config.get");
+        const std::string configInstance = Sx(cf.c_str(), "instance");
+        g_instance = statusInstance;
+        g_pluginSnapshotReady = rooted && statusInstance == configInstance && ipc_ok(cf);
+        if (g_pluginSnapshotReady) g_cfgJson = cf; else g_cfgJson.clear();
         std::string p = ipc("peers.get"); if (ipc_ok(p)) g_peersJson = p;
         if (g_showVeh) { std::string v = ipc("vehicles.get"); if (ipc_ok(v)) g_vehJson = v; }
         if (!wasUp) refresh_config();          // came up: switch the settings view to live values
     } else {
+        g_pluginSnapshotReady = false; g_instance.clear(); g_cfgJson.clear(); g_rootedInstance.clear();
+        g_rootForeign = g_rootUnsupported = false;
         g_status.clear(); g_peersJson.clear(); g_vehJson.clear(); g_prevPeer.clear(); g_prevMs = 0; g_rateSend = g_rateInj = 0;
         if (wasUp) refresh_config();           // went down: fall back to the ini view
+        refresh_offline_plugins(wasUp);        // plug-ins and their INI files without the server (DLLs rescanned on the stop)
     }
     render_header(); render_peers(); render_vehicles(); render_status(); render_log(); render_debug();
 }
@@ -464,6 +959,8 @@ static void poll() {
 // ---------------------------------------------------------------- UI build
 static void show_tab(int t) {
     for (int i = 0; i < kTabs; i++) for (HWND c : g_tabCtl[i]) ShowWindow(c, i == t ? SW_SHOW : SW_HIDE);
+    if (t != kPluginTab) hide_plugin_views();
+    else render_plugin_tab();
 }
 // Developer switch (swhook.ini debugUi): add or remove the debug page from the tab control. It is
 // always the last page, so the page indices of the normal tabs never move.
@@ -484,7 +981,7 @@ static void set_debug_ui(bool on) {
 static void build_ui() {
     // header
     g_tab = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, 12, 10, 888, 610, ID_TAB);
-    const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・キャプチャ" };
+    const wchar_t* names[] = { L"状態", L"設定", L"起動・注入", L"ログ・キャプチャ", L"連携プラグイン" };
     for (int i = 0; i < kTabs - 1; i++) { TCITEMW it{}; it.mask = TCIF_TEXT; it.pszText = (LPWSTR)names[i]; SendMessageW(g_tab, TCM_INSERTITEMW, i, (LPARAM)&it); }
     const int X = 24, Y = 42, WID = 864;   // page area
 
@@ -540,6 +1037,27 @@ static void build_ui() {
     mk(L"STATIC", L"", 0, X, Y + 138, WID, 18, ID_ST_DLL, 2);
     mk(L"STATIC", L"", 0, X, Y + 158, WID, 18, ID_ST_INI, 2);
     mk(L"BUTTON", L"開発者向け「デバッグ」タブを表示する (debugUi) — 通信遮断・テレポート等の実験操作。通常利用では OFF", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 200, WID, 22, ID_ST_DEBUG, 2);
+    mk(L"BUTTON", L"起動時に plugins\\ の連携プラグインを読み込む (pluginsEnabled)", WS_TABSTOP | BS_AUTOCHECKBOX, X, Y + 230, WID, 22, ID_ST_PLUGINS, 2);
+
+    // --- plug-in sub-tabs and a shared page host. The generic view remains visible when a DLL
+    // has no GUI entry, fails the local match, or is disabled/isolated.
+    mk(L"STATIC", L"", WS_CLIPCHILDREN, X, Y + 34, WID, 460, ID_PLUGIN_AREA, kPluginTab, WS_EX_CONTROLPARENT);
+    // The main tab control (WS_CLIPSIBLINGS, created first) sits above its later siblings, and this
+    // strip clips itself against it, so without HWND_TOP the sub-tabs are never drawn.
+    HWND subTabs = mk(L"SysTabControl32", L"", WS_TABSTOP | WS_CLIPSIBLINGS, X, Y, WID, 32, ID_PLUGIN_TABS, kPluginTab);
+    SetWindowPos(subTabs, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 40, WID, 58, ID_PLUGIN_STATE, kPluginTab);
+    // Status rows: 7 lines show at once; the ABI allows 16 rows plus 16 dependencies, so the rest scroll.
+    mk(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, X, Y + 100, WID, 136, ID_PLUGIN_ROWS, kPluginTab);
+    HWND ml = mk(L"SysListView32", L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, X, Y + 242, WID, 148, ID_PLUGIN_LV, kPluginTab, WS_EX_CLIENTEDGE);
+    lv_cols(ml, { {L"設定キー", 220}, {L"値", 100}, {L"型", 80}, {L"説明", 440} });
+    // bool settings get a check box (click = config.set); the others keep the edit box below
+    ListView_SetExtendedListViewStyle(ml, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES);
+    mk(L"STATIC", L"（設定を選択）", 0, X, Y + 398, 220, 22, ID_PLUGIN_NAME, kPluginTab);
+    mk(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, X + 228, Y + 395, 150, 24, ID_PLUGIN_EDIT, kPluginTab, WS_EX_CLIENTEDGE);
+    mk(L"BUTTON", L"適用", WS_TABSTOP | BS_PUSHBUTTON, X + 388, Y + 394, 80, 26, ID_PLUGIN_APPLY, kPluginTab);
+    mk(L"STATIC", L"", SS_EDITCONTROL | SS_LEFT, X, Y + 428, WID, 44, ID_PLUGIN_HELP, kPluginTab);
+    mk(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE, X, Y + 216, WID, 36, ID_PLUGIN_EMPTY, kPluginTab);
 
     // --- debug tab (developer only; the page always exists, its tab item only while debugUi=1)
     mk(L"STATIC", L"フリーズ調査用の実験操作です。実プレイヤーの受信内容を変えるので、了解を得た相手にだけ使ってください。操作はすべて captures\\*.log に記録されます。",
@@ -575,6 +1093,7 @@ static void build_ui() {
     mk(L"BUTTON", L"captures フォルダを開く", WS_TABSTOP | BS_PUSHBUTTON, X, Y + 208, 180, 26, ID_OPEN_DIR, 3);
     mk(L"STATIC", L"上のログ設定は稼働中すぐ効き、「設定」タブの「iniに保存」で次回以降にも残ります。不具合報告のときは captures フォルダ内の .log（と必要なら .swcap）を送ってください。",
        0, X, Y + 248, WID, 36, ID_LOG_NOTE, 3);
+    position_plugin_children();
     show_tab(0);
 }
 
@@ -588,6 +1107,15 @@ static void on_command(int id) {
         else if (r == injector::Failed) MessageBoxW(g_wnd, (L"注入に失敗しました:\n" + W(err)).c_str(), L"SWMultiSync", MB_ICONERROR);
         poll(); break; }
     case ID_RELAY_BTN: ipc("relay.set", g_relay ? "\"enabled\":false" : "\"enabled\":true"); poll(); break;
+    case ID_PLUGIN_APPLY: {
+        wchar_t key[128], value[64]; GetWindowTextW(H(ID_PLUGIN_NAME), key, 128); GetWindowTextW(H(ID_PLUGIN_EDIT), value, 64);
+        if (key[0] && value[0] && key[0] != L'（') {
+            wchar_t* end = nullptr; double parsed = wcstod(value, &end);
+            if (!end || *end || !std::isfinite(parsed)) { MessageBoxW(g_wnd, L"数値を入力してください。", L"SWMultiSync", MB_ICONWARNING); break; }
+            char localKey[128]; WideCharToMultiByte(CP_UTF8, 0, key, -1, localKey, sizeof localKey, nullptr, nullptr);
+            apply_plugin_value(localKey, parsed);
+        }
+        break; }
     case ID_VEH_CHK: g_showVeh = IsDlgButtonChecked(g_wnd, ID_VEH_CHK) == BST_CHECKED; g_vehJson.clear(); poll(); break;
     case ID_CFG_APPLY: {
         wchar_t name[64], val[64]; GetWindowTextW(H(ID_CFG_NAME), name, 64); GetWindowTextW(H(ID_CFG_EDIT), val, 64);
@@ -599,9 +1127,9 @@ static void on_command(int id) {
         char n8[64]; WideCharToMultiByte(CP_UTF8, 0, name, -1, n8, 64, nullptr, nullptr);
         if (const config::CfgField* f = config::find_field(n8)) { char d[64]; config::fmt_default(*f, d, sizeof d); SetWindowTextW(H(ID_CFG_EDIT), W(d).c_str()); }
         break; }
-    case ID_CFG_SAVE: { std::string r = ipc("config.save");
+    case ID_CFG_SAVE: { if (unrooted_refused()) break; std::string r = ipc("config.save");
         MessageBoxW(g_wnd, ipc_ok(r) ? (L"保存しました:\n" + W(Sx(r.c_str(), "path"))).c_str() : L"保存に失敗しました。", L"SWMultiSync", ipc_ok(r) ? MB_ICONINFORMATION : MB_ICONWARNING); break; }
-    case ID_CFG_RELOAD: ipc("config.reload"); refresh_config(); break;
+    case ID_CFG_RELOAD: if (unrooted_refused()) break; ipc("config.reload"); refresh_config(); break;
     case ID_AUTO_CHK: g_autoInject = IsDlgButtonChecked(g_wnd, ID_AUTO_CHK) == BST_CHECKED; ini_set("autoInject", g_autoInject ? 1 : 0); break;
     case ID_CAP_AUTO: ini_set("capture", IsDlgButtonChecked(g_wnd, ID_CAP_AUTO) == BST_CHECKED ? 1 : 0); break;
     case ID_ST_SAVE: startup_save(); break;
@@ -636,6 +1164,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {
         NMHDR* n = (NMHDR*)lp;
         if (n->idFrom == ID_TAB && n->code == TCN_SELCHANGE) show_tab(TabCtrl_GetCurSel(g_tab));
+        if (n->idFrom == ID_PLUGIN_TABS && n->code == TCN_SELCHANGE) {
+            int selected = (int)SendMessageW(H(ID_PLUGIN_TABS), TCM_GETCURSEL, 0, 0);
+            if (selected >= 0 && selected < (int)g_pluginPages.size())
+                g_selectedPluginKey = g_pluginPages[(size_t)selected]->key;
+            // a row picked on the previous plug-in's page must not carry over to this one
+            SetWindowTextW(H(ID_PLUGIN_NAME), L"（設定を選択）"); SetWindowTextW(H(ID_PLUGIN_EDIT), L""); set(ID_PLUGIN_HELP, L"");
+            render_plugin_tab();
+        }
         if (n->idFrom == ID_DBG_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) render_debug();
         if (n->idFrom == ID_CFG_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) {
             int i = ListView_GetNextItem(n->hwndFrom, -1, LVNI_SELECTED);
@@ -646,8 +1182,75 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 SetWindowTextW(H(ID_CFG_HELP), (std::wstring(help) + L"（初期値 " + def + L"）").c_str());
             }
         }
+        if (n->idFrom == ID_PLUGIN_LV && n->code == LVN_ITEMCHANGED && !g_pluginFilling) {   // a bool's check box clicked
+            const NMLISTVIEW* lvn = reinterpret_cast<const NMLISTVIEW*>(lp);
+            UINT was = lvn->uOldState & LVIS_STATEIMAGEMASK, now = lvn->uNewState & LVIS_STATEIMAGEMASK;
+            if ((lvn->uChanged & LVIF_STATE) && lvn->iItem >= 0 && was && now && was != now) {
+                wchar_t key[128], type[64];
+                lv_get(n->hwndFrom, lvn->iItem, 0, key, 128); lv_get(n->hwndFrom, lvn->iItem, 2, type, 64);
+                if (!wcscmp(type, L"bool")) {
+                    char k8[256]; WideCharToMultiByte(CP_UTF8, 0, key, -1, k8, sizeof k8, nullptr, nullptr);
+                    apply_plugin_value(k8, now == INDEXTOSTATEIMAGEMASK(2) ? 1 : 0);
+                }
+            }
+        }
+        if (n->idFrom == ID_PLUGIN_LV && (n->code == LVN_ITEMCHANGED || n->code == NM_CLICK)) {
+            int i = ListView_GetNextItem(n->hwndFrom, -1, LVNI_SELECTED);
+            if (i >= 0) {
+                wchar_t key[128], val[64], type[64], help[512];
+                lv_get(n->hwndFrom, i, 0, key, 128); lv_get(n->hwndFrom, i, 1, val, 64);
+                lv_get(n->hwndFrom, i, 2, type, 64); lv_get(n->hwndFrom, i, 3, help, 512);
+                SetWindowTextW(H(ID_PLUGIN_NAME), key); SetWindowTextW(H(ID_PLUGIN_EDIT), val);
+                auto h = g_pluginHelp.find(key);   // the plug-in's own description, as its own screen shows it
+                std::wstring text = std::wstring(help) + L"（" + type + L"）";
+                if (h != g_pluginHelp.end() && !h->second.empty()) text += L"\r\n" + h->second;
+                set(ID_PLUGIN_HELP, text);
+            }
+        }
         return 0; }
-    case WM_TIMER: poll(); return 0;
+    case WM_TIMER: if (!g_pollGate.allow()) return 0; poll(); return 0;   // a plug-in's question is open: no poll now
+    case WM_APP + 73:
+        g_pluginRefreshPending = false;
+        if (!g_pollGate.allow()) return 0;   // skipped; PluginView::do_confirm posts one refresh when the question closes
+        if (wp) for (auto& page : g_pluginPages) if (page->view.needs_disconnect()) page->view.set_connected(false);
+        poll(); return 0;
+    case WM_SIZE:
+        position_plugin_children();
+        for (auto& page : g_pluginPages) if (page->view.is_created()) page->view.resize(plugin_gui_layout());
+        return 0;
+    case WM_DPICHANGED: {
+        const double oldScale = g_s;
+        (void)oldScale;
+        g_s = (double)HIWORD(wp) / 96.0;
+        RECT* suggested = reinterpret_cast<RECT*>(lp);
+        SetWindowPos(h, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+            suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        NONCLIENTMETRICSW metrics{ sizeof metrics };
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof metrics, &metrics, 0);
+        metrics.lfMessageFont.lfHeight = -S(13);
+        HFONT newFont = CreateFontIndirectW(&metrics.lfMessageFont);
+        metrics.lfMessageFont.lfHeight = -S(16); metrics.lfMessageFont.lfWeight = FW_BOLD;
+        HFONT newBig = CreateFontIndirectW(&metrics.lfMessageFont);
+        HFONT oldFont = g_font, oldBig = g_fontBig; g_font = newFont; g_fontBig = newBig;
+        for (const auto& entry : g_logicalRects) {
+            const RECT& r = entry.second;
+            SetWindowPos(entry.first, nullptr, S(r.left), S(r.top), S(r.right - r.left), S(r.bottom - r.top),
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            SendMessageW(entry.first, WM_SETFONT, (WPARAM)g_font, TRUE);
+        }
+        SendMessageW(H(ID_RELAY_BTN), WM_SETFONT, (WPARAM)g_fontBig, TRUE);
+        for (const auto& entry : g_logicalColumns) {
+            for (int i = 0; i < (int)entry.second.size(); ++i)
+                ListView_SetColumnWidth(entry.first, i, S(entry.second[(size_t)i]));
+        }
+        position_plugin_children();
+        for (auto& page : g_pluginPages) if (page->view.is_created()) page->view.resize(plugin_gui_layout());
+        if (oldFont) DeleteObject(oldFont); if (oldBig) DeleteObject(oldBig);
+        InvalidateRect(h, nullptr, TRUE); return 0;
+    }
+    case WM_CLOSE:
+        if (g_pollGate.hold_close()) return 0;   // a plug-in's question is open: closed once it is answered
+        KillTimer(h, ID_TIMER); close_plugin_pages(); DestroyWindow(h); return 0;
     case WM_CTLCOLORSTATIC: {
         auto it = g_chip.find(GetDlgCtrlID((HWND)lp));
         if (it != g_chip.end()) {
@@ -657,6 +1260,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (!br[0]) for (int i = 0; i < 4; i++) br[i] = CreateSolidBrush(bg[i]);
             SetBkColor((HDC)wp, bg[it->second]); SetTextColor((HDC)wp, fg[it->second]);
             return (LRESULT)br[it->second];
+        }
+        if (GetDlgCtrlID((HWND)lp) == ID_PLUGIN_ROWS) {   // read-only scrolling edit: opaque, or scrolled lines smear
+            SetBkColor((HDC)wp, GetSysColor(COLOR_WINDOW)); return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
         }
         SetBkMode((HDC)wp, TRANSPARENT); return (LRESULT)GetSysColorBrush(COLOR_WINDOW); }
     case WM_DESTROY: KillTimer(h, ID_TIMER); PostQuitMessage(0); return 0;
@@ -696,6 +1302,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     SetTimer(g_wnd, ID_TIMER, 1000, nullptr);
     ShowWindow(g_wnd, SW_SHOW);
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) { if (!IsDialogMessageW(g_wnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        ui_dispatch::dispatch(g_wnd, msg, g_uiInputDispatch);
+    }
     return 0;
 }

@@ -7,15 +7,20 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <objbase.h>
 #include <cstdio>
 #include <cstdint>
 #include <cstdarg>
 #include <cstring>
 #include <string>
+#include <memory>
+#include <mutex>
+#include <algorithm>
 
 #include <vector>
 #include "../common/version.h"
 #include "../common/json.h"
+#include "../common/ipc_command.h"
 #include "../common/u8path.h"
 #include "steam_min.h"
 #include "rec.h"
@@ -25,6 +30,7 @@
 #include "tiles.h"
 #include "t18dbg.h"
 #include "relay18.h"
+#include "pluginloader.h"
 #include "ipc.h"
 
 // Base directory = the folder swhook.dll lives in (resolved at load from the DLL's own path), so the
@@ -39,6 +45,13 @@ static const char* BaseDir() {
     if (g_hmod) strncpy_s(g_base, u8path::module_dir(g_hmod).c_str(), _TRUNCATE);
     if (!g_base[0]) strcpy_s(g_base, ".\\");   // last-resort: current dir
     return g_base;
+}
+static std::wstring BaseDirW() {
+    wchar_t path[32768] = {};
+    DWORD n = g_hmod ? GetModuleFileNameW(g_hmod, path, (DWORD)(sizeof(path) / sizeof(path[0]))) : 0;
+    if (!n || n >= sizeof(path) / sizeof(path[0])) return L".";
+    wchar_t* slash = wcsrchr(path, L'\\'); if (slash) slash[1] = 0;
+    return path;
 }
 // Build "<basedir><suffix>" into caller buffer. suffix uses '\' separators.
 static const char* BasePath(char* buf, size_t n, const char* suffix) {
@@ -55,6 +68,22 @@ static uint64_t g_seq = 0;               // global, ordered across send+recv
 static uint64_t g_capBytes = 0;
 static uint64_t g_markCount = 0;         // marker ordinal
 static uint64_t g_startMs = 0;           // GetTickCount64 at Worker start
+static std::string g_instance;            // GUID unique to this DLL lifetime
+static std::string new_instance_id() {
+    GUID guid{}; wchar_t wide[40]{};
+    if (CoCreateGuid(&guid) == S_OK && StringFromGUID2(guid, wide, _countof(wide))) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+        std::string value(n > 0 ? (size_t)n : 0, '\0');
+        if (n > 0) { WideCharToMultiByte(CP_UTF8, 0, wide, -1, &value[0], n, nullptr, nullptr); value.resize((size_t)n - 1); }
+        return value;
+    }
+    LARGE_INTEGER qpc{}; QueryPerformanceCounter(&qpc);
+    char fallback[80]; _snprintf_s(fallback, _TRUNCATE, "{%08lx-%04lx-%04lx-%04lx-%012llx}",
+        (unsigned long)GetCurrentProcessId(), (unsigned long)(GetTickCount64() >> 32),
+        (unsigned long)GetTickCount64() & 0xffff, (unsigned long)(qpc.QuadPart >> 48),
+        (unsigned long long)qpc.QuadPart);
+    return fallback;
+}
 static volatile bool g_capturing = true; // gate: capture.start / capture.stop
 static volatile bool g_hooked = false;   // vtable slots swapped
 static std::string g_hookError;          // why hooking failed (empty = ok / pending)
@@ -130,6 +159,10 @@ static void logf(const char* fmt, ...) {
     va_list ap; va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap);
 }
 static void logflush() { if (g_log) fflush(g_log); }
+static void plugin_log(uint32_t level, const char* message) {
+    logf("== PLUGIN %s: %s ==\n", level == SWPLUGIN_LOG_ERROR ? "ERROR" : level == SWPLUGIN_LOG_WARNING ? "WARN" : "INFO", message ? message : "");
+    logflush();
+}
 
 static uint64_t peer_id(const SteamNetworkingIdentity* id) {
     return (id && id->m_eType == kIdentityType_SteamID) ? id->m_steamID64 : 0;
@@ -155,6 +188,8 @@ static void learn_name(uint64_t sid, stats::Peer& ps, const std::string& nm, con
     ps.name = nm;
 }
 static uint32_t g_worldTick = 0;                     // highest type=8 world tick sent to anyone
+static bool g_worldTickKnown = false;
+static uint64_t g_worldGeneration = 1;
 static uint64_t g_worldTickMs = 0;   // GetTickCount64 when g_worldTick last advanced (status serverTickMs)
 struct ChatLine { std::string text; uint32_t tick; };  // tick = g_worldTick when the line arrived
 static std::map<uint64_t, ChatLine> g_chatPending;   // sid -> its last chat line, awaiting the 0x01 echo
@@ -246,6 +281,9 @@ static std::map<uint64_t, T18Dbg> g_t18dbg;                   // under g_cs
 static std::map<uint64_t, T18Dense> g_t18dense;               // under g_cs; dense samples of the armed vehicle, per peer
 static std::map<uint64_t, std::vector<std::string>> g_say;     // under g_cs; IPC `say`: chat lines waiting for an empty heartbeat
 static relay18::State g_r18;                                  // under g_cs; msgType 18 relay (config relay18)
+// Least spacing (ticks) and X of the entries the appearance rules add (was the swhook.ini `gap` knob, removed in 0.3.1).
+constexpr uint16_t kAppearanceGap = 5;
+static std::unique_ptr<pluginloader::Manager> g_plugins;
 // relay18 parameters from the live config (under g_cs). Switched with `relay` (the 0x81 relay does nothing on game
 // v1.15.28+, so one switch serves both). Off still observes the streams (cheap, no bytes change).
 static relay18::Params r18_params() {
@@ -298,7 +336,8 @@ static void hold_end(std::map<uint64_t, Hold>::iterator it, const char* why) {
 }
 // Final delivery of one send: drop it (held peer) or pass it to the original.
 static int32_t deliver(void* self, const SteamNetworkingIdentity* id, uint64_t sid,
-                       const void* data, uint32_t cub, int32_t flags, int32_t ch) {
+                       const void* data, uint32_t cub, int32_t flags, int32_t ch, bool* calledSteam = nullptr) {
+    if (calledSteam) *calledSteam = false;
     EnterCriticalSection(&g_cs);
     auto it = g_hold.find(sid);
     if (id && it != g_hold.end()) {
@@ -310,6 +349,7 @@ static int32_t deliver(void* self, const SteamNetworkingIdentity* id, uint64_t s
         }
     }
     LeaveCriticalSection(&g_cs);
+    if (calledSteam) *calledSteam = true;
     return g_origSend(self, id, data, cub, flags, ch);
 }
 // Append `n` records (already laid out back to back in `recs`) to a type=8 message: patch the
@@ -341,18 +381,55 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     stats::Peer& ps = stats::touch(sid, GetTickCount64());
     // ch15 1-byte control: 0x01 session open, 0x02 close. Close marks the peer disconnected; any later
     // traffic re-marks it (stats::touch), so a rejoin shows up naturally.
-    if (ch == 15 && cub == 1 && b[0] == 0x02) { ps.connected = false; tiles::reset(sid, GetTickCount64()); relay18::reset_peer(g_r18, sid); vehs::reset_peer(sid); }
+    if (ch == 15 && cub == 1 && (b[0] == 0x01 || b[0] == 0x02)) {
+        if (b[0] == 0x02) ps.connected = false;
+        tiles::reset(sid, GetTickCount64()); relay18::reset_peer(g_r18, sid);
+        appearance::reset_peer(g_r18.appearances, sid); vehs::reset_peer(sid);
+    }
     bool full = false;
     if (type8) {
         ps.type8++;
         if (tick > ps.lastTick) ps.lastTick = tick;
-        if (tick > g_worldTick) { g_worldTick = tick; g_worldTickMs = GetTickCount64(); }
+        const int32_t worldDelta = g_worldTickKnown ? (int32_t)(tick - g_worldTick) : 1;
+        if (!g_worldTickKnown || worldDelta > 0) {
+            const uint32_t previousTick = g_worldTick;
+            const bool wrapped = g_worldTickKnown && tick < g_worldTick;
+            if (wrapped) {
+                ++g_worldGeneration;
+                relay18::reset_world(g_r18);
+                if (g_plugins) {
+                    SwWorldReset reset{}; reset.size = sizeof reset; reset.reason = SWPLUGIN_RESET_WRAP;
+                    reset.previous_tick = previousTick; reset.new_tick = tick; reset.generation = g_worldGeneration;
+                    g_plugins->host.dispatch_reset(reset);
+                } else appearance::reset_world(g_r18.appearances, g_worldGeneration);
+            }
+            g_worldTickKnown = true; g_worldTick = tick; g_worldTickMs = GetTickCount64();
+            if (g_plugins) {
+                SwWorldTick event{}; event.size = sizeof event; event.known = 1; event.tick = tick; event.generation = g_worldGeneration;
+                g_plugins->host.dispatch_tick(event);
+            } else appearance::expire(g_r18.appearances, tick, g_worldGeneration);
+        }
         rec::Walk w = selftest(body, blen);
         full = w.full;
         if (full) ps.walkFull++; else { ps.walkPartial++; tiles::on_gap(sid, GetTickCount64()); dump_walkfail(0, n, sid, ch, flags, w, data, cub); }
+        if (!full) appearance::note_partial(g_r18.appearances, sid);
         if (full) {
             vehs::on_type8(sid, body, blen);                          // spawn groups, removals (vehicles.get)
             relay18::on_type8(g_r18, sid, body, blen);                // removals end the relay's pairs
+            if (g_plugins) {
+                for (int i = 0, off = 20, cnt = (int)rec::U32(body, blen, 16); i < cnt && off < blen; ++i) {
+                    uint32_t tag = rec::server_tag(rec::U32(body, blen, off));
+                    int L = rec::decode_len(body, blen, off); if (L <= 0) break;
+                    if (tag == 0x2C || tag == 0x38) {
+                        SwVehicleRemoved removed{}; removed.size = sizeof removed;
+                        removed.vehicle_id = rec::U32(body, blen, off + 4);
+                        removed.scope = tag == 0x2C ? SWPLUGIN_REMOVE_PEER : SWPLUGIN_REMOVE_WORLD;
+                        removed.tick = tick; removed.peer_id = sid;
+                        g_plugins->host.dispatch_removed(removed);
+                    }
+                    off += L;
+                }
+            }
             for (int i = 0, off = 20, cnt = (int)rec::U32(body, blen, 16); i < cnt && off < blen; i++) {
                 int L = rec::decode_len(body, blen, off); if (L <= 0) break;
                 if (rec::U32(body, blen, off) == 0x45) {   // tile load: i32 x · i32 z · u8 purchased
@@ -412,23 +489,51 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     }
     // relay18: every ch2 msgType 18 frame that walks fully is observed (history, natX); the X of active pairs'
     // entries is rewritten on a COPY (r18ch2). Skipped for the rewrite while a debug.t18 dense run is armed for the peer.
-    uint8_t* r18ch2 = nullptr; uint32_t r18ch2cub = 0;
+    uint8_t* r18ch2 = nullptr; uint32_t r18ch2cub = 0, r18ch2Tick = 0;
+    appearance::Transaction appearanceTx{};
     if (t18) {
         static rec::Entry18 r18es[relay18::kMaxFrameEnt];             // under g_cs
         rec::Walk18 rw = rec::walk18(body, blen, r18es, relay18::kMaxFrameEnt);
+        if (!rw.full || rw.entries > relay18::kMaxFrameEnt)   // not observed in full (partial, or past the entry array):
+            appearance::note_partial(g_r18.appearances, sid);   // cancel the held idle poses (as for type-8)
         if (rw.full && rw.entries <= relay18::kMaxFrameEnt) {
             bool dense = false;
             for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
-            vehs::on_t18(sid, *reinterpret_cast<const uint32_t*>(body + 8), body, blen, r18es, rw.entries);
-            r18ch2 = relay18::on_ch2(g_r18, r18_params(), sid, b, cub, r18es, rw.entries, r18ch2cub, !dense);
+            const uint32_t ch2Tick = rec::U32(body, blen, 8);
+            vehs::on_t18(sid, ch2Tick, body, blen, r18es, rw.entries);
+            appearance::observe_templates(g_r18.appearances, sid, ch2Tick, body, blen, r18es, rw.entries);
+            r18ch2 = pluginhost::on_ch2_frame(g_plugins ? &g_plugins->host : nullptr, g_r18, r18_params(), sid, ch2Tick,
+                                              b, cub, r18es, rw.entries, r18ch2cub, !dense);
+            r18ch2Tick = ch2Tick;
+            bool appearancePaused = dense;
+            auto dbg = g_t18dbg.find(sid);
+            if (dbg != g_t18dbg.end()) {
+                if (dbg->second.kind == "dense" || dbg->second.kind == "dense8") appearancePaused = true;
+                else for (int i = 0; i < rw.entries; ++i) if (r18es[i].vehicleId == dbg->second.vid) { appearancePaused = true; break; }
+            }
+            if (!appearancePaused) {
+                const uint8_t* baseFrame = r18ch2 ? r18ch2 : b;
+                const uint32_t baseCub = r18ch2 ? r18ch2cub : cub;
+                uint32_t appearanceCub = 0;
+                appearance::Transaction tx{};
+                uint8_t* edited = appearance::prepare_ch2(g_r18.appearances, sid, ch2Tick, baseFrame, baseCub,
+                                                          kAppearanceGap, n, tx, appearanceCub);
+                appearanceTx = std::move(tx);
+                if (edited) {
+                    if (r18ch2) free(r18ch2);
+                    r18ch2 = edited; r18ch2cub = appearanceCub;
+                }
+            }
         }
     }
     // relay18 type-8: decided here, applied after the buffer is picked (below). Not while a dense debug run is armed.
     bool r18type8 = false;
+    bool appearanceType8Paused = false;
     if (type8) {
         bool dense = false;
         for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
         r18type8 = !dense && g_relay;                              // off: runs end on their next native entry (on_ch2)
+        appearanceType8Paused = g_t18dbg.find(sid) != g_t18dbg.end();
     }
     // debug.t18: pick the armed edit if this frame carries the vehicle's entry (copy under the lock).
     T18Dbg t18d; rec::Entry18 t18e{}; bool t18hit = false;
@@ -486,6 +591,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     // Pick the buffer to deliver: the relay's enlarged COPY, the stage-B demo COPY, or the original.
     // Never the caller's buffer when edited; only ever edited when the message fully decoded.
     const uint8_t* outp = b; uint32_t outcub = cub; uint8_t* owned = nullptr;
+    const bool r18ch2Sent = r18ch2 != nullptr;                     // the copy's run state is committed or taken back below
     if (r18ch2) { owned = r18ch2; outp = r18ch2; outcub = r18ch2cub; }   // relay18: rewritten copy of a ch2 frame (never with inj)
     if (nudge.count > 0) {
         uint32_t nc = 0;
@@ -542,9 +648,11 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         LeaveCriticalSection(&g_cs);
     }
     bool r18sent = false;
+    uint32_t relayBaseCub = outcub;
     if (r18type8) {                                                // relay18: one msgType 18 message on this type-8 frame
         uint32_t nc = 0;
         EnterCriticalSection(&g_cs);
+        relayBaseCub = outcub;
         uint64_t r18ent0 = g_r18.cnt.entriesAdded;
         uint8_t* s5 = relay18::apply_type8(g_r18, r18_params(), sid, tick, outp, outcub, nc);
         if (s5) {
@@ -560,6 +668,33 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
                      (unsigned long long)g_r18.cnt.msgs, (unsigned long long)g_r18.cnt.entriesAdded, (unsigned long long)g_r18.cnt.bytesAdded,
                      (unsigned long long)g_r18.cnt.entriesRelayed, (unsigned long long)g_r18.cnt.entriesBridged, relay18::active_pairs(g_r18),
                      (unsigned long long)g_r18.cnt.refusedAppends, (unsigned long long)sid, tick);
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+    if (type8 && full && !appearanceType8Paused) {
+        EnterCriticalSection(&g_cs);
+        const bool hasAppearance = !g_r18.appearances.rules.empty() || appearance::pair_count(g_r18.appearances, true) != 0;
+        {
+            const uint32_t relayBytes = r18sent && outcub > relayBaseCub ? outcub - relayBaseCub : 0;
+            const uint32_t maxAppendBytes = relayBytes >= relay18::kMaxAppendBytes ? 0 : relay18::kMaxAppendBytes - relayBytes;
+            const uint64_t available = hasAppearance ? relay18::append_budget_available(g_r18, r18_params(), sid, tick) : UINT64_MAX;
+            uint32_t nc = 0; appearance::Transaction tx{};
+            uint8_t* s7 = appearance::prepare_type8(g_r18.appearances, sid, tick, outp, outcub,
+                r18sent ? (int)relayBaseCub : -1, kAppearanceGap,
+                maxAppendBytes, available, (uint32_t)config::g_cfg.budgetWindow, n, tx, nc);
+            appearanceTx = std::move(tx);
+            if (s7) {
+                if (appearanceTx.reservedBudget && !relay18::reserve_appearance_budget(g_r18, r18_params(), sid, tick, appearanceTx.reservedBudget)) {
+                    free(s7);
+                    // prepare_type8 reserved the per-peer appearance slot; release it if the
+                    // shared relay budget refuses this reservation.
+                    appearance::commit(g_r18.appearances, appearanceTx, false);
+                    appearanceTx = appearance::Transaction{};
+                } else {
+                    if (owned) free(owned);
+                    owned = s7; outp = s7; outcub = nc;
+                }
+            }
         }
         LeaveCriticalSection(&g_cs);
     }
@@ -598,11 +733,22 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         }
         LeaveCriticalSection(&g_cs);
     }
-    int32_t rc = deliver(self, id, sid, outp, outcub, flags, ch);
+    bool calledSteam = false;
+    int32_t rc = deliver(self, id, sid, outp, outcub, flags, ch, &calledSteam);
     if (owned) free(owned);
     EnterCriticalSection(&g_cs);                                   // what Steam made of it (EResult, 1 = OK)
     stats::RcCount& rcc = stats::g_sendRc[rc]; rcc.calls++; rcc.bytes += cub;
-    if (r18sent && rc != 1) relay18::rollback(g_r18, sid, tick);   // not sent: the start snap / stop must go out again
+    if (r18ch2Sent) {                                              // relay18: a refused ch2 copy takes its run's stop back (it is owed again)
+        relay18::ch2_sent(g_r18, sid, r18ch2Tick, calledSteam, rc);
+    }
+    if (appearanceTx.valid) {
+        const bool accepted = calledSteam && rc == 1;
+        appearance::commit(g_r18.appearances, appearanceTx, accepted);
+        if (!accepted && appearanceTx.reservedBudget)
+            relay18::rollback_appearance_budget(g_r18, r18_params(), sid, tick, appearanceTx.reservedBudget);
+    }
+    if (r18sent && calledSteam && rc == 1) relay18::sent(g_r18, sid, tick, GetTickCount64());
+    else if (r18sent) relay18::rollback(g_r18, sid, tick);          // not sent: the start snap / stop must go out again
     if (rc != 1) {
         auto pit = stats::g_peers.find(sid);
         if (pit != stats::g_peers.end()) { pit->second.sendFail++; pit->second.sendFailBytes += cub; pit->second.lastFailRc = rc; }
@@ -639,6 +785,7 @@ static int32_t Hooked_Recv(void* self, int32_t ch, SteamNetworkingMessage_t** pp
                     if (n > 0 && n <= 64 && 10 + n <= blen) learn_name(sid, ps, clean_name(body + 10, n), "join");
                     tiles::reset(sid, now);                  // new client session: its tile set starts empty
                     relay18::reset_peer(g_r18, sid);         // ... and it has seen no relay18 start snap (timeouts send no ch15 close)
+                    appearance::reset_peer(g_r18.appearances, sid); // ... and no vehicle appearance state from the old session
                     vehs::reset_peer(sid);                   // ... and has no vehicles yet
                 }
                 if (rec::U32(body, blen, 0) == 1 && rec::U32(body, blen, 4) == 3) {
@@ -710,13 +857,24 @@ static uint64_t write_marker() {
     return mid;
 }
 
-// Load swhook.ini from the DLL dir. Missing file = keep defaults. Logs the effective values so a
-// live capture records the config used. Caller must hold g_cs.
-static int load_relay_config() {
-    char ini[kPathMax];
-    int n = config::load_config_file(BasePath(ini, kPathMax, "swhook.ini"));
-    if (n < 0) logf("== config: no swhook.ini, using defaults ==\n");
-    else       logf("== config: swhook.ini loaded (%d keys) ==\n", n);
+// The folder the settings are read from and saved to: swhook.ini and plugins\<id>.ini. It is the DLL's own folder until
+// config.root names another one (the GUI's folder). Logs, captures and the walk-fail files stay in the DLL's folder.
+// Caller must hold g_cs.
+static std::wstring g_configRoot;          // empty: the DLL's folder
+static std::wstring ConfigRootLocked() {
+    if (!g_configRoot.empty()) return g_configRoot;
+    std::wstring dir = BaseDirW();         // ends with a backslash
+    if (!dir.empty() && dir.back() == L'\\') dir.pop_back();
+    return dir;
+}
+// Load swhook.ini from the config folder. Missing file = keep the running values. Logs the effective values so a
+// live capture records the config used. skipStartupOnly: the startup-only keys keep their running values (config.root).
+// Caller must hold g_cs.
+static int load_relay_config(bool skipStartupOnly = false) {
+    const std::string ini = pluginloader::utf8(ConfigRootLocked() + L"\\swhook.ini");
+    int n = config::load_config_file(ini, skipStartupOnly);
+    if (n < 0) logf("== config: %s not found, values kept ==\n", ini.c_str());
+    else       logf("== config: %s loaded (%d keys%s) ==\n", ini.c_str(), n, skipStartupOnly ? ", startup-only keys skipped" : "");
     logf("  ");
     for (const config::CfgField& f : config::kCfgFields) {
         char v[64]; config::fmt_cfg(f, v, sizeof v);
@@ -730,13 +888,20 @@ static int load_relay_config() {
 // ---- IPC command handlers ----
 // Every handler runs on an IPC client thread; anything touching hook state takes g_cs.
 static void write_config(json::JsonW& w) {
-    w.key("config").obj();
-    for (const config::CfgField& f : config::kCfgFields) w.kv(f.name, config::get_cfg(f));
+    if (g_plugins) g_plugins->host.write_config(w);
+    else { w.key("config").obj(); for (const config::CfgField& f : config::kCfgFields) w.kv(f.name, config::get_cfg(f)); w.end(); }
+}
+static void write_config_fields(json::JsonW& w) {
+    if (g_plugins) { g_plugins->host.write_config_fields(w); return; }
+    w.key("fields").arr();
+    for (const config::CfgField& f : config::kCfgFields)
+        w.obj().kv("name", f.name).kv("type", f.isInt ? "int" : "double")
+         .kvb("startupOnly", f.startupOnly).kv("default", config::default_cfg(f)).kv("help", f.helpJa).end();
     w.end();
 }
 static void write_status(json::JsonW& w) {
     uint64_t now = GetTickCount64();
-    w.kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL);
+    w.kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL).kv("instance", g_instance);
     w.kv("pid", (unsigned)GetCurrentProcessId()).kv("uptimeMs", now - g_startMs).kv("nowMs", now);
     w.kvb("hooked", g_hooked).kv("hookError", g_hookError);
     w.kv("host", g_hostKind);
@@ -747,6 +912,8 @@ static void write_status(json::JsonW& w) {
     w.kvb("relay", g_relay).kvb("capturing", g_capturing && g_cap != nullptr);
     w.kv("captureFile", g_capPath).kv("captureBytes", g_capBytes).kv("logFile", g_logPath).kv("walkFailFile", g_wfPath);
     w.kv("ipcPort", ipc::g_port).kv("ipcClients", (int)ipc::g_clients).kv("ipcRequests", (int)ipc::g_requests);
+    // The folder this DLL reads and writes the settings in (swhook.ini, plugins\<id>.ini). config.root sets it (ipc-protocol.md).
+    w.kv("configDir", pluginloader::utf8(ConfigRootLocked()));
     w.kv("serverTick", g_worldTick).kv("serverTickMs", g_worldTickMs);
     w.kv("peerCount", (int)stats::g_peers.size()).kv("vehicleCount", (int)vehs::g_veh.size());
     w.key("walk").obj()
@@ -762,6 +929,16 @@ static void write_status(json::JsonW& w) {
         .kv("refusedAppends", g_r18.cnt.refusedAppends).kv("budgetSkips", g_r18.cnt.budgetSkips).kv("rollbacks", g_r18.cnt.rollbacks)
         .kv("noEntry", g_r18.cnt.noEntry).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
         .kv("idleResets", g_r18.cnt.idleResets).kv("removed", g_r18.cnt.removed).kv("nativeEntries", g_r18.cnt.nativeEntries).end();
+    const appearance::Counters& ac = g_r18.appearances.counters;
+    w.key("appearanceStats").obj()
+        .kv("rules", appearance::rule_count(g_r18.appearances))
+        .kv("appliedPairs", appearance::pair_count(g_r18.appearances, false))
+        .kv("pendingReleasePairs", appearance::pair_count(g_r18.appearances, true))
+        .kv("rewritten", ac.rewritten).kv("appended", ac.appended).kv("snaps", ac.snaps).kv("restored", ac.restored)
+        .kv("expired", ac.expired).kv("skippedNoTemplate", ac.skippedNoTemplate).kv("skippedNotInFrame", ac.skippedNotInFrame).kv("skippedNoTarget", ac.skippedNoTarget)
+        .kv("skippedBudget", ac.skippedBudget).kv("skippedLimit", ac.skippedLimit).kv("sendFailures", ac.sendFailures).end();
+    if (g_plugins) g_plugins->write_status_items(w);
+    else w.key("plugins").arr().end();
     w.kv("seq", g_seq).kv("marks", g_markCount);
 }
 static void write_peers(json::JsonW& w) {
@@ -798,15 +975,318 @@ static void write_vehicles(json::JsonW& w) {
          .kv("srcGap", (unsigned)vehs::src_gap(v));   // finest recent X across peers (0 = idle everywhere / none lately)
         auto grp = vehs::g_group.find(vid);
         if (grp != vehs::g_group.end()) w.kv("group", (unsigned)grp->second);   // absent: spawned before we hooked
+        auto rule = g_r18.appearances.rules.find(vid);
+        if (rule != g_r18.appearances.rules.end()) {
+            const char* mode = rule->second.mode == SWPLUGIN_VIEW_FOLLOW ? "follow" :
+                rule->second.mode == SWPLUGIN_VIEW_WORLD ? "world" : "selfOffset";
+            w.key("appearance").obj().kv("owner", rule->second.ownerId).kv("mode", mode);
+            if (rule->second.mode == SWPLUGIN_VIEW_FOLLOW) w.kv("targetId", rule->second.target);
+            w.kv("expiresTick", rule->second.expiresTick).end();
+        }
         // which recipients have this vehicle, and how coarsely (their last native X; > 720 = idle)
         w.key("feeds").arr();
-        for (auto& [sid, f] : v.feeds)
+        for (auto& [sid, f] : v.feeds) {
+            auto peer = g_r18.appearances.peers.find(sid);
+            const appearance::PairState* pairState = nullptr;
+            if (peer != g_r18.appearances.peers.end()) {
+                auto pair = peer->second.pairs.find(vid);
+                if (pair != peer->second.pairs.end()) pairState = &pair->second;
+            }
+            const bool havePair = pairState != nullptr;
+            const bool activeRule = rule != g_r18.appearances.rules.end();
+            const char* state = nullptr;
+            if (havePair && pairState->releasePending) state = "releasing";
+            else if (activeRule) state = havePair && pairState->applied && pairState->revision == rule->second.revision ? "applied" : "pending";
             w.obj().kv("steamId", sid).kv("gap", (unsigned)f.x).kv("tick", (unsigned)f.tick)
-             .kvb("relayed", relay18::is_active(g_r18, sid, vid)).end();
+             .kvb("relayed", relay18::is_active(g_r18, sid, vid));
+            if (state) w.kv("appearanceState", state);
+            if (havePair && pairState->hasCommitted) w.kv("appearanceTick", pairState->outputTick);
+            w.end();
+        }
         w.end();
         w.end();
     }
     w.end();
+}
+
+// Configuration transactions are entered from IPC only. The lock order is this mutex, then g_cs.
+// Hook callbacks never acquire the transaction mutex.
+static std::mutex g_configTransactionMutex;
+struct PluginConfigSnapshot {
+    pluginloader::Manager* manager = nullptr;
+    pluginhost::Slot* slot = nullptr;
+    std::string id;
+    std::wstring path;
+    uint32_t generation = 0;
+    std::vector<pluginconfig::Field> fields;
+    std::vector<double> values;
+};
+struct PluginReloadPlan {
+    PluginConfigSnapshot snapshot;
+    pluginconfig::Document document;
+    std::vector<double> values;
+    std::string state, error;
+    std::vector<size_t> changed;
+    bool apply = false;
+};
+// Caller holds g_cs while copying the slot and its current settings.
+static PluginConfigSnapshot snapshot_config_locked(pluginloader::Manager* manager, pluginhost::Slot* slot) {
+    PluginConfigSnapshot s;
+    s.manager = manager; s.slot = slot; s.id = slot->meta.id; s.generation = slot->generation;
+    s.path = ConfigRootLocked() + L"\\plugins\\" + pluginloader::utf16(s.id) + L".ini";
+    s.fields = manager->host.config_fields(*slot); s.values = manager->host.config_values(*slot);
+    return s;
+}
+static bool plugin_config_snapshot(const std::string& id, PluginConfigSnapshot& out) {
+    EnterCriticalSection(&g_cs);
+    bool found = false;
+    if (g_plugins) for (auto& p : g_plugins->host.slots) if (p->active && p->meta.id == id) {
+        out = snapshot_config_locked(g_plugins.get(), p.get()); found = true; break;
+    }
+    LeaveCriticalSection(&g_cs); return found;
+}
+static void append_ipc_id(json::JsonW& w, const std::string& line) {
+    std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);
+}
+static void append_ipc_id(json::JsonW& w, const std::string& line, const ipcc::Scope& scope) {
+    if (scope.enabled) w.kv("id", scope.id); else append_ipc_id(w, line);
+}
+static std::string scope_error(const ipcc::Scope& scope, const char* error = "stale_plugin") {
+    json::JsonW w; w.obj().kvb("ok", false);
+    if (!scope.id.empty()) w.kv("id", scope.id);
+    w.kv("instance", g_instance).kv("error", error).end(); return w.out;
+}
+static std::string decorate_gui_reply(const std::string& reply, const ipcc::Scope& scope) {
+    if (!scope.enabled) return reply;
+    std::string out;
+    return ipcc::correlate_reply(reply, scope, out) ? out : scope_error(scope);
+}
+static bool valid_gui_scope(const std::vector<json::ObjectField>& fields, const std::string& command, const ipcc::Scope& scope) {
+    if (!scope.enabled) return true;
+    if (scope.instance != g_instance) return false;
+    const ipcc::Command operation = ipcc::command_for(command);
+    if (operation != ipcc::Command::plugin && operation != ipcc::Command::configSet) return false;
+    pluginhost::Slot* owner = nullptr;
+    EnterCriticalSection(&g_cs);
+    if (g_plugins) {
+        for (auto& candidate : g_plugins->host.slots)
+            if (candidate->active && candidate->meta.id == scope.plugin && candidate->meta.versionText == scope.version) {
+                owner = candidate.get(); break;
+            }
+    }
+    bool valid = false;
+    if (owner && operation == ipcc::Command::configSet) {
+        const ipcc::ConfigSet args = ipcc::ConfigSet::strict(fields, true);
+        if (args.valid && args.form == ipcc::ConfigSet::Form::defaults) valid = args.plugin == scope.plugin;
+        else if (args.valid && args.key.compare(0, scope.plugin.size() + 1, scope.plugin + ".") == 0) {
+            const std::string local = args.key.substr(scope.plugin.size() + 1);
+            for (const auto& cfg : owner->configs) if (cfg.key == local) { valid = true; break; }
+        }
+    } else if (owner) {
+        auto commandOwner = g_plugins->host.commands.find(command);
+        valid = commandOwner != g_plugins->host.commands.end() && commandOwner->second == owner;
+    }
+    LeaveCriticalSection(&g_cs);
+    return valid;
+}
+static std::string config_set_ipc(const std::string& line, const ipcc::Scope& scope) {
+    json::JsonW w; w.obj().kvb("ok", false); append_ipc_id(w, line, scope);
+    ipcc::Request request(line);
+    ipcc::ConfigSet args = ipcc::ConfigSet::parse(request);
+    const bool defaultsForm = args.form == ipcc::ConfigSet::Form::defaults;
+    std::string& plugin = args.plugin;
+    const std::string& key = args.key;
+    const double value = args.value;
+    if (!args.valid) {
+        w.kv("error", "config_invalid").kv("message", defaultsForm ?
+            "既定値への復帰には plugin と defaults:true を指定してください。" : "key と value を指定してください。").end(); return w.out;
+    }
+
+    if (!defaultsForm) {
+        const config::CfgField* baseField = config::find_field(key.c_str());
+        if (baseField) {
+            EnterCriticalSection(&g_cs);
+            bool ok = config::set_cfg(key.c_str(), value);
+            double effective = config::get_cfg(*baseField);
+            LeaveCriticalSection(&g_cs);
+            if (!ok) w.kv("error", "config_invalid").kv("message", "設定値が正しくありません。").end();
+            else {
+                json::JsonW result; result.obj().kvb("ok", true); append_ipc_id(result, line);
+                result.kv("key", key).kv("value", effective).kvb("startupOnly", baseField->startupOnly).end(); return result.out;
+            }
+            return w.out;
+        }
+    }
+
+    PluginConfigSnapshot snapshot;
+    if (!defaultsForm) {
+        size_t dot = key.find('.'); if (dot == std::string::npos) { w.kv("error", "unknown_key").kv("message", "設定項目が見つかりません。").end(); return w.out; }
+        plugin = key.substr(0, dot);
+    }
+    if (!plugin_config_snapshot(plugin, snapshot)) {
+        w.kv("error", "unknown_plugin").kv("message", "有効な連携プラグインが見つかりません。").end(); return w.out;
+    }
+    pluginconfig::Change change;
+    if (!pluginconfig::select_change(snapshot.fields, plugin, defaultsForm, key, value, change)) {
+        w.kv("error", "unknown_key").kv("message", "設定項目が見つかりません。").end(); return w.out;
+    }
+    // Validation, the hand-edit check and the rendered bytes are shared with the GUI (pluginconfig.h).
+    pluginconfig::Plan plan = pluginconfig::plan_change(snapshot.path, snapshot.fields, snapshot.values, change);
+    if (!plan.ok) { w.kv("error", plan.code).kv("message", plan.message).end(); return w.out; }
+    std::wstring tempPath; DWORD error = ERROR_SUCCESS;
+    if (!pluginconfig::write_temp(plan, snapshot.path, tempPath, error)) {
+        const auto e = pluginconfig::commit_error(pluginconfig::Commit::write_failed, error, true);
+        w.kv("error", e.code).kv("message", e.message).end(); return w.out;
+    }
+    EnterCriticalSection(&g_cs);
+    bool current = g_plugins && g_plugins.get() == snapshot.manager;
+    if (current) {
+        current = snapshot.slot->active && snapshot.slot->meta.id == snapshot.id && snapshot.slot->generation == snapshot.generation;
+    }
+    const pluginconfig::Commit commit = pluginconfig::replace_planned(plan, snapshot.path, tempPath, current, error);
+    if (commit != pluginconfig::Commit::ok) {
+        LeaveCriticalSection(&g_cs);
+        const auto e = pluginconfig::commit_error(commit, error, true);
+        w.kv("error", e.code).kv("message", e.message).end(); return w.out;
+    }
+    std::vector<size_t> changed;
+    bool published = g_plugins->host.publish_config_values(*snapshot.slot, plan.values, changed);
+    if (published) {
+        snapshot.slot->configState = "ok"; snapshot.slot->configMessage = pluginconfig::state_message(pluginconfig::State::ok);
+        g_plugins->host.notify_config_changes(*snapshot.slot, changed, SWPLUGIN_CFG_SET);
+    }
+    bool disabled = !snapshot.slot->active;
+    LeaveCriticalSection(&g_cs);
+    logf("== config.set plugin=%s (%s) ==\n", plugin.c_str(), defaultsForm ? "defaults" : key.c_str()); logflush();
+    json::JsonW result; result.obj().kvb("ok", published); append_ipc_id(result, line, scope);
+    pluginconfig::reply_fields(result, plugin, snapshot.fields, change, plan.values);
+    if (disabled) result.kv("pluginState", "disabled");
+    if (!published) result.kv("error", "plugin_disabled");
+    result.end(); return result.out;
+}
+
+// config.reload reads swhook.ini and every active plug-in's ini. With "plugin": only that plug-in's ini is read, and
+// swhook.ini is left alone (its runtime values may differ from the file until the user saves them).
+// sameRoot (config.root with the folder already in use): only the plug-in INI files are read; swhook.ini is not.
+static std::string config_reload_ipc(const std::string& line, bool rootChange = false, bool sameRoot = false) {
+    const bool single = json::find_value(line.c_str(), "plugin") != nullptr;
+    std::string onlyPlugin;
+    if (single && (!json::get_str(line.c_str(), "plugin", onlyPlugin) || onlyPlugin.empty())) {
+        json::JsonW w; w.obj().kvb("ok", false); append_ipc_id(w, line);
+        w.kv("error", "config_invalid").kv("message", "plugin には連携プラグインの ID を指定してください。").end(); return w.out;
+    }
+    std::vector<PluginReloadPlan> plans;
+    EnterCriticalSection(&g_cs);
+    pluginloader::Manager* manager = g_plugins.get();
+    if (manager) for (auto& p : manager->host.slots) if (p->active && (!single || p->meta.id == onlyPlugin)) {
+        PluginReloadPlan plan; plan.snapshot = snapshot_config_locked(manager, p.get());
+        plans.push_back(std::move(plan));
+    }
+    LeaveCriticalSection(&g_cs);
+    for (PluginReloadPlan& plan : plans) {
+        plan.document = pluginconfig::read(plan.snapshot.path, plan.snapshot.fields);
+        plan.state = pluginconfig::state_name(plan.document.state); plan.values = plan.snapshot.values;
+        if (plan.document.state == pluginconfig::State::ok || plan.document.state == pluginconfig::State::missing) {
+            plan.values = pluginconfig::resolved_values(plan.document, plan.snapshot.fields);
+            plan.apply = true;
+        } else plan.error = plan.document.message;
+    }
+    EnterCriticalSection(&g_cs);
+    bool sameManager = manager == g_plugins.get();
+    if (single && plans.empty()) {
+        LeaveCriticalSection(&g_cs);
+        json::JsonW w; w.obj().kvb("ok", false); append_ipc_id(w, line);
+        w.kv("error", "unknown_plugin").kv("message", "有効な連携プラグインが見つかりません。").end(); return w.out;
+    }
+    // A folder without swhook.ini keeps the running values (load_config_file); the reply says so for config.root.
+    int keys = (single || sameRoot) ? 0 : load_relay_config(rootChange);
+    const bool iniMissing = !single && !sameRoot && keys < 0;
+    if (iniMissing) keys = 0;
+    if (sameManager && manager) {
+        for (PluginReloadPlan& plan : plans) {
+            pluginhost::Slot& slot = *plan.snapshot.slot;
+            if (!slot.active || slot.meta.id != plan.snapshot.id || slot.generation != plan.snapshot.generation) {
+                plan.state = "disabled"; plan.error = "連携プラグインの状態が変わりました。"; plan.apply = false; continue;
+            }
+            slot.configState = plan.state; slot.configMessage = plan.error.empty() ? plan.document.message : plan.error;
+            if (plan.apply) {
+                if (!manager->host.publish_config_values(slot, plan.values, plan.changed)) {
+                    plan.state = "invalid"; plan.error = "設定値を反映できません。"; plan.apply = false;
+                } else {
+                    bool changed = !plan.changed.empty();
+                    if (changed) keys += (int)plan.changed.size();
+                }
+            }
+        }
+        for (PluginReloadPlan& plan : plans) if (plan.apply && plan.snapshot.slot->active)
+            manager->host.notify_config_changes(*plan.snapshot.slot, plan.changed, SWPLUGIN_CFG_RELOAD);
+        for (PluginReloadPlan& plan : plans) if (plan.document.state == pluginconfig::State::invalid || plan.document.state == pluginconfig::State::io_error)
+            if (manager->host.logger) manager->host.logger(SWPLUGIN_LOG_WARNING, ("PLUGIN " + plan.snapshot.id + ": " + plan.document.message).c_str());
+    }
+    json::JsonW w; w.obj().kvb("ok", !iniMissing || rootChange); append_ipc_id(w, line); w.kv("keys", keys);
+    if (iniMissing && !rootChange) w.kv("error", "swhook.ini not found");
+    if (rootChange) {
+        // The GUI checks configDir against its own folder, and instance against the status it polled.
+        w.kv("instance", g_instance).kv("configDir", pluginloader::utf8(ConfigRootLocked()))
+         .kv("swhookIni", sameRoot ? "unchanged" : iniMissing ? "missing" : "loaded").kvb("startupApplied", false);
+    }
+    w.key("pluginResults").arr();
+    for (const PluginReloadPlan& plan : plans) {
+        bool changed = !plan.changed.empty();
+        w.obj().kv("id", plan.snapshot.id).kv("state", plan.state).kvb("changed", changed);
+        if (!plan.error.empty()) w.kv("error", plan.error);
+        else if (!plan.document.message.empty() && plan.state != "ok" && plan.state != "missing") w.kv("error", plan.document.message);
+        w.end();
+    }
+    w.end();
+    if (manager && sameManager) manager->host.write_config(w);
+    else { w.key("config").obj(); for (const config::CfgField& f : config::kCfgFields) w.kv(f.name, config::get_cfg(f)); w.end(); }
+    w.end(); LeaveCriticalSection(&g_cs); return w.out;
+}
+
+// config.root {"dir": "<folder>"}: from now on swhook.ini and plugins\<id>.ini are read from and saved to this folder.
+// The GUI sends its own folder once per server connection. A folder that is not an existing absolute directory is
+// refused and the current folder stays. Accepted, the folder is read as config.reload does, except that swhook.ini's
+// startup-only keys keep their running values (they apply at the next start). Caller holds g_configTransactionMutex.
+static std::string config_root_ipc(const std::string& line) {
+    std::string dir;
+    std::wstring full;
+    if (json::get_str(line.c_str(), "dir", dir) && !dir.empty() && dir.size() <= 1024) {
+        const std::wstring wide = pluginloader::utf16(dir);
+        const bool drivePath = wide.size() >= 3 && wide[1] == L':' && (wide[2] == L'\\' || wide[2] == L'/') &&
+            ((wide[0] >= L'A' && wide[0] <= L'Z') || (wide[0] >= L'a' && wide[0] <= L'z'));
+        const bool uncPath = wide.size() >= 3 && wide[0] == L'\\' && wide[1] == L'\\';
+        if (drivePath || uncPath) {
+            DWORD n = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+            if (n) {
+                full.assign(n, L'\0');
+                DWORD got = GetFullPathNameW(wide.c_str(), n, &full[0], nullptr);
+                if (got && got < n) full.resize(got); else full.clear();
+            }
+        }
+        if (full.size() > 3 && full.back() == L'\\') full.pop_back();
+        const DWORD attr = full.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(full.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) full.clear();
+    }
+    if (full.empty()) {
+        EnterCriticalSection(&g_cs); const std::string current = pluginloader::utf8(ConfigRootLocked()); LeaveCriticalSection(&g_cs);
+        json::JsonW w; w.obj().kvb("ok", false);
+        w.kv("error", "config_root_invalid").kv("message", "設定フォルダーは、存在する絶対パスのフォルダーにしてください。")
+         .kv("configDir", current).kv("instance", g_instance).end();
+        return w.out;
+    }
+    // The same folder again (a GUI reconnecting or reopened): swhook.ini is not re-read, so body values applied but not
+    // yet saved (config.set without config.save) stay. The plug-in INI files are read again: a GUI closed before its
+    // unconfirmed save was re-read leaves the file ahead of the running values, and plug-in values are always saved,
+    // so re-reading them loses nothing. A different folder reads everything.
+    EnterCriticalSection(&g_cs);
+    if (_wcsicmp(ConfigRootLocked().c_str(), full.c_str()) == 0) {
+        LeaveCriticalSection(&g_cs);
+        return config_reload_ipc(line, true, true);
+    }
+    g_configRoot = full; LeaveCriticalSection(&g_cs);
+    logf("== config.root -> %s ==\n", pluginloader::utf8(full).c_str()); logflush();
+    return config_reload_ipc(line, true);
 }
 
 static void* swap_slot(int index, void* repl);   // defined with the install code below
@@ -818,8 +1298,36 @@ static void* swap_slot(int index, void* repl);   // defined with the install cod
 // hooks, IPC threads) may exist when FreeLibraryAndExitThread runs. The residual risk — a game
 // thread that read the old slot value and got descheduled for longer than the grace period — is
 // accepted for a development tool; players are not disconnected by this.
+constexpr ULONGLONG kUnloadStopWaitMs = (ULONGLONG)relay18::kMaxNativeGap * 1000 / 60 + 1000;   // 13 s
 static DWORD WINAPI UnloadThread(LPVOID) {
     Sleep(50);                                              // let the "ok" reply leave the socket
+    EnterCriticalSection(&g_cs);
+    appearance::close(g_r18.appearances);
+    // External sources end here, not in shutdown() after the hook is gone: a recipient running on one needs its stop
+    // (flag 1 when far) on its next native entry, or its render delay creeps back from 5 and far vehicles stutter.
+    if (g_plugins) g_plugins->host.close_external();
+    LeaveCriticalSection(&g_cs);
+    ULONGLONG closeStart = GetTickCount64();
+    uint32_t pendingAppearance = 0, pendingStops = 0;
+    do {
+        EnterCriticalSection(&g_cs);
+        pendingAppearance = appearance::pair_count(g_r18.appearances, true) + appearance::outstanding_count(g_r18.appearances);
+        pendingStops = relay18::pending_ext_stops(g_r18);
+        // A send still in flight may carry the last stop and be refused (rollback_ch2 makes it owed again): not done yet.
+        if (!pendingStops && g_inflight > 0) pendingStops = 1;
+        LeaveCriticalSection(&g_cs);
+        // A stop goes out only on the recipient's next native entry, up to kMaxNativeGap (720 ticks, 12 s) away:
+        // wait that long for stops (plus a margin); the appearance restore keeps its 5 s.
+        const ULONGLONG waited = GetTickCount64() - closeStart;
+        if ((!pendingAppearance || waited >= 5000) && (!pendingStops || waited >= kUnloadStopWaitMs)) break;
+        Sleep(10);
+    } while (true);
+    if (pendingAppearance || pendingStops) {
+        EnterCriticalSection(&g_cs);
+        logf("== unload: appearance restore pending=%u, external-source stops pending=%u (gave up) ==\n",
+             pendingAppearance, pendingStops); logflush();
+        LeaveCriticalSection(&g_cs);
+    }
     if (g_hooked && g_vtable) {
         swap_slot(kVT_SendMessageToUser, (void*)g_origSend);
         swap_slot(kVT_ReceiveMessagesOnChannel, (void*)g_origRecv);
@@ -833,6 +1341,8 @@ static DWORD WINAPI UnloadThread(LPVOID) {
     bool workerDone = !g_workerThread || WaitForSingleObject(g_workerThread, 3000) == WAIT_OBJECT_0;
     if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = nullptr; }
     EnterCriticalSection(&g_cs);
+    bool safeToUnload = ipcClean && workerDone && g_inflight == 0;
+    if (safeToUnload && g_plugins) g_plugins->shutdown();   // reverse initialization order; still under g_cs
     logf("== unload: hooks restored, inflight=%ld, ipc %s, worker %s ==\n", g_inflight,
          ipcClean ? "stopped" : "TIMEOUT (leaking DLL)", workerDone ? "exited" : "STUCK (leaking DLL)");
     logflush();
@@ -841,32 +1351,55 @@ static DWORD WINAPI UnloadThread(LPVOID) {
     if (g_log) { fclose(g_log); g_log = nullptr; }
     LeaveCriticalSection(&g_cs);
     if (g_instMutex) { CloseHandle(g_instMutex); g_instMutex = nullptr; }
-    if (!ipcClean || !workerDone || g_inflight > 0) return 0;   // a thread may still run our code: stay mapped
+    if (!safeToUnload) return 0;   // a thread may still run our code: keep the host and plug-in DLLs mapped
+    if (g_plugins) { g_plugins->unload(); g_plugins.reset(); }  // FreeLibrary outside g_cs, reverse initialization order
     DeleteCriticalSection(&g_cs);
     FreeLibraryAndExitThread(g_hmod, 0);
 }
 
 static std::string ipc_handle(const std::string& line) {
-    std::string cmd;
-    json::JsonW w; w.obj();
-    if (!json::get_str(line.c_str(), "cmd", cmd)) {
-        w.kvb("ok", false).kv("error", "missing cmd").end(); return w.out;
+    ipcc::Scope scope;
+    std::vector<json::ObjectField> scopeFields;
+    if (!ipcc::read_scope(line, scope, scopeFields)) return scope_error(scope);
+    ipcc::Request request(line);
+    if (!request.parse_name()) {
+        if (scope.enabled) return scope_error(scope);
+        json::JsonW missing; missing.obj().kvb("ok", false).kv("error", "missing cmd").end(); return missing.out;
     }
+    const std::string& cmd = request.name;
+    if (scope.enabled && !valid_gui_scope(scopeFields, cmd, scope)) return scope_error(scope);
+    if (request.command == ipcc::Command::configSet) {
+        std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
+        return decorate_gui_reply(config_set_ipc(line, scope), scope);
+    }
+    if (request.command == ipcc::Command::configReload) {
+        std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
+        return decorate_gui_reply(config_reload_ipc(line), scope);
+    }
+    if (request.command == ipcc::Command::configRoot) {
+        std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
+        return decorate_gui_reply(config_root_ipc(line), scope);
+    }
+    // config.save writes the INI of the current settings folder: not while config.root/reload/set run (they release
+    // g_cs while reading files), or a save could write the old folder's values into the new folder's INI.
+    std::unique_lock<std::mutex> saveTransaction;
+    if (request.command == ipcc::Command::configSave) saveTransaction = std::unique_lock<std::mutex>(g_configTransactionMutex);
+    json::JsonW w; w.obj();
     std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);   // echoed for clients that pipeline
 
     EnterCriticalSection(&g_cs);
-    if (cmd == "ping" || cmd == "version") {
+    if (request.command == ipcc::Command::ping || request.command == ipcc::Command::version) {
         w.kvb("ok", true).kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL)
          .kv("pid", (unsigned)GetCurrentProcessId()).kvb("hooked", g_hooked);
-    } else if (cmd == "status") {
+    } else if (request.command == ipcc::Command::status) {
         w.kvb("ok", true); write_status(w); write_config(w);
-    } else if (cmd == "stats.get") {
+    } else if (request.command == ipcc::Command::stats) {
         w.kvb("ok", true); write_status(w); write_peers(w);
-    } else if (cmd == "peers.get") {
+    } else if (request.command == ipcc::Command::peers) {
         w.kvb("ok", true).kv("nowMs", GetTickCount64()); write_peers(w);
-    } else if (cmd == "vehicles.get") {
+    } else if (request.command == ipcc::Command::vehicles) {
         w.kvb("ok", true).kv("nowMs", GetTickCount64()); write_vehicles(w);
-    } else if (cmd == "relay.set") {
+    } else if (request.command == ipcc::Command::relay) {
         bool en;
         if (!json::get_bool(line.c_str(), "enabled", en)) { w.kvb("ok", false).kv("error", "missing enabled"); }
         else {
@@ -874,42 +1407,25 @@ static std::string ipc_handle(const std::string& line) {
             logflush();
             w.kvb("ok", true).kvb("relay", g_relay);
         }
-    } else if (cmd == "capture.start") {
+    } else if (request.command == ipcc::Command::captureStart) {
         open_cap(); g_capturing = g_cap != nullptr;
         w.kvb("ok", g_capturing).kv("captureFile", g_capPath);
-    } else if (cmd == "capture.stop") {
+    } else if (request.command == ipcc::Command::captureStop) {
         g_capturing = false; close_cap();
         w.kvb("ok", true);
-    } else if (cmd == "capture.mark") {
+    } else if (request.command == ipcc::Command::captureMark) {
         uint64_t m = write_marker();
         w.kvb("ok", m != 0).kv("mark", m);
         if (!m) w.kv("error", "not capturing");
-    } else if (cmd == "config.get") {
-        w.kvb("ok", true); write_config(w);
-        w.key("fields").arr();
-        for (const config::CfgField& f : config::kCfgFields)
-            w.obj().kv("name", f.name).kv("type", f.isInt ? "int" : "double").kvb("startupOnly", f.startupOnly).kv("default", config::default_cfg(f)).kv("help", f.help).end();
-        w.end();
-    } else if (cmd == "config.set") {
-        std::string key; double val;
-        if (!json::get_str(line.c_str(), "key", key) || !json::get_num(line.c_str(), "value", val))
-            w.kvb("ok", false).kv("error", "need key and value");
-        else if (!config::set_cfg(key.c_str(), val))
-            w.kvb("ok", false).kv("error", "unknown key");
-        else {
-            const config::CfgField* f = config::find_field(key.c_str());
-            double eff = f ? config::get_cfg(*f) : val;
-            logf("== config.set %s=%g (ipc) ==\n", key.c_str(), eff); logflush();
-            w.kvb("ok", true).kv("key", key).kv("value", eff).kvb("startupOnly", f ? f->startupOnly : false);
-        }
-    } else if (cmd == "config.reload") {
-        int n = load_relay_config();
-        w.kvb("ok", n >= 0).kv("keys", n); write_config(w);
-        if (n < 0) w.kv("error", "swhook.ini not found");
-    } else if (cmd == "debug.hold" || cmd == "debug.release") {
+    } else if (request.command == ipcc::Command::configGet) {
+        w.kvb("ok", true).kv("instance", g_instance); write_config(w); write_config_fields(w);
+    } else if (g_plugins && g_plugins->host.has_command(cmd)) {
+        std::string reply = g_plugins->host.ipc_with_id(line.c_str(), scope.enabled ? &scope.id : nullptr);
+        LeaveCriticalSection(&g_cs); return decorate_gui_reply(reply, scope);
+    } else if (request.command == ipcc::Command::hold || request.command == ipcc::Command::release) {
         uint64_t sid = 0; double ms = 5000;
         if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }
-        else if (cmd == "debug.release") {
+        else if (request.command == ipcc::Command::release) {
             auto it = g_hold.find(sid);
             if (it == g_hold.end()) w.kvb("ok", false).kv("error", "no hold on that peer");
             else { w.kvb("ok", true).kv("peer", sid).kv("dropped", it->second.msgs); hold_end(it, "released early"); }
@@ -924,9 +1440,9 @@ static std::string ipc_handle(const std::string& line) {
             logf("== debug.hold: peer=%llu for %.0f ms (%s, sends are dropped) ==\n", (unsigned long long)sid, ms, fresh ? "new" : "extended"); logflush();
             w.kvb("ok", true).kv("peer", sid).kv("ms", ms).kvb("extended", !fresh);
         }
-    } else if (cmd == "say") {   // chat line to one peer (`peer`) or every connected peer (no `peer`), from "[SW_MultiSync]"
+    } else if (request.command == ipcc::Command::say) {   // chat line to one peer (`peer`) or every connected peer (no `peer`), from "[SW_MultiSync]"
         std::string text; uint64_t peer = 0;
-        json::get_str(line.c_str(), "text", text); json::get_u64(line.c_str(), "peer", peer);
+        request.string("text", text); request.id64("peer", peer);
         if (text.empty() || text.size() > 200) w.kvb("ok", false).kv("error", "text must be 1..200 bytes");
         else {
             int n = 0;
@@ -937,7 +1453,7 @@ static std::string ipc_handle(const std::string& line) {
             LeaveCriticalSection(&g_cs);
             w.kvb("ok", n > 0).kv("queued", n);
         }
-    } else if (cmd == "debug.nudge") {
+    } else if (request.command == ipcc::Command::nudge) {
         // kind: "tp" (0x5E fast-travel to x,y,z — default: the player's last pose — + bare 0x09),
         //       "tile" (0x45 load handshake for the tile at x,z — default: the player's own tile),
         //       "unload" (0x46 tile unload for the same tile; the server does NOT know, so nothing reloads it),
@@ -995,10 +1511,10 @@ static std::string ipc_handle(const std::string& line) {
                 if (kind == "tp") w.key("pos").arr().num(x).num(y).num(z).end();
             }
         }
-    } else if (cmd == "debug.t18" || cmd == "debug.t18.clear") {
+    } else if (request.command == ipcc::Command::t18 || request.command == ipcc::Command::t18Clear) {
         uint64_t sid = 0; double veh = 0, val = 0, cnt = 1, ms = 30000; std::string kind;
         if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }
-        else if (cmd == "debug.t18.clear") { g_t18dense.erase(sid); w.kvb("ok", true).kvb("armed", g_t18dbg.erase(sid) > 0); }
+        else if (request.command == ipcc::Command::t18Clear) { g_t18dense.erase(sid); w.kvb("ok", true).kvb("armed", g_t18dbg.erase(sid) > 0); }
         else {
             json::get_str(line.c_str(), "kind", kind); json::get_num(line.c_str(), "vehicle", veh);
             json::get_num(line.c_str(), "value", val); json::get_num(line.c_str(), "count", cnt); json::get_num(line.c_str(), "ms", ms);
@@ -1030,14 +1546,15 @@ static std::string ipc_handle(const std::string& line) {
                 w.kvb("ok", true).kv("peer", sid).kv("vehicle", d.vid).kv("kind", kind).kv("value", val).kv("count", d.remaining).kv("ms", ms);
             }
         }
-    } else if (cmd == "unload") {
+    } else if (request.command == ipcc::Command::unload) {
         HANDLE t = CreateThread(nullptr, 0, UnloadThread, nullptr, 0, nullptr);
         if (t) { CloseHandle(t); w.kvb("ok", true).kvb("hooked", g_hooked); logf("== unload requested (ipc) ==\n"); logflush(); }
         else w.kvb("ok", false).kv("error", "CreateThread failed");
-    } else if (cmd == "config.save") {
-        char ini[kPathMax];
-        bool ok = config::save_config_file(BasePath(ini, kPathMax, "swhook.ini"));
-        logf("== config.save -> %s: %s ==\n", ini, ok ? "ok" : "FAILED"); logflush();
+    } else if (request.command == ipcc::Command::configSave) {
+        // The startup-only lines of the file are kept as they are: they apply at the next start (config.h).
+        const std::string ini = pluginloader::utf8(ConfigRootLocked() + L"\\swhook.ini");
+        bool ok = config::save_config_file(ini, true);
+        logf("== config.save -> %s: %s ==\n", ini.c_str(), ok ? "ok" : "FAILED"); logflush();
         w.kvb("ok", ok).kv("path", ini);
         if (!ok) w.kv("error", "write failed");
     } else {
@@ -1045,7 +1562,7 @@ static std::string ipc_handle(const std::string& line) {
     }
     LeaveCriticalSection(&g_cs);
     w.end();
-    return w.out;
+    return decorate_gui_reply(w.out, scope);
 }
 
 static void* swap_slot(int index, void* repl) {
@@ -1079,6 +1596,7 @@ static DWORD WINAPI Worker(LPVOID) {
 
     InitializeCriticalSection(&g_cs);
     g_startMs = GetTickCount64();
+    g_instance = new_instance_id();
 
     SYSTEMTIME st; GetLocalTime(&st);
     char* stamp = g_stamp;
@@ -1110,6 +1628,17 @@ static DWORD WINAPI Worker(LPVOID) {
     logf("== startup: host=%s relay=%s capture=%s ==\n", g_hostKind,
          g_relay ? "ON" : "OFF", g_capturing ? "ON" : "OFF");
     LeaveCriticalSection(&g_cs);
+
+    // Enumerate and initialize plug-ins after config/log are ready and before IPC starts. All plug-in
+    // callbacks are serialized with game hooks under g_cs; LoadLibrary itself stays out of DllMain.
+    {
+        EnterCriticalSection(&g_cs);
+        g_plugins.reset(new pluginloader::Manager(g_r18, plugin_log));
+        g_plugins->load(BaseDirW(), config::g_cfg.pluginsEnabled != 0);
+        logf("== plugins: %s, loaded=%zu, failed=%zu ==\n", config::g_cfg.pluginsEnabled ? "enabled" : "disabled", g_plugins->modules.size(), g_plugins->failed.size());
+        logflush();
+        LeaveCriticalSection(&g_cs);
+    }
 
     // Control plane up BEFORE the (possibly long) wait for Steam, so a GUI can already see status.
     int ie = ipc::start(config::g_cfg.ipcPort, ipc_handle);
