@@ -425,7 +425,10 @@ inline Plan plan_change(const std::wstring& path, const std::vector<Field>& fiel
     if (!change.defaults) {   // a hand edit of another key not yet reloaded: saving the running values would undo it
         for (size_t i = 0; i < fields.size(); ++i) {
             if (i == change.index) continue;
-            if (resolved_value(d, fields[i]) != running[i]) {
+            // Only a key the file holds can be a hand edit. A missing file or a removed line is not: the save writes
+            // the running value back (as before the shared transaction model).
+            auto fv = d.values.find(fields[i].key);
+            if (fv != d.values.end() && fv->second != running[i]) {
                 p.code = "config_stale"; p.message = "設定ファイルが手で変更されています。config.reload で読み直してから変更してください。"; return p;
             }
         }

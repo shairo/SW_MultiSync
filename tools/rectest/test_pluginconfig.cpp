@@ -49,13 +49,21 @@ int main() {
           !exists(temp), "same metadata content change rejected");
     check(put(path, "one = 1\r\n"), "remove key");
     plan = pluginconfig::plan_change(path, fields, {1, 1}, change);
-    check(!plan.ok && plan.code == "config_stale", "deleted nondefault key rejected");
+    check(plan.ok && plan.bytes.find("two = 1") != std::string::npos,
+          "a removed line is not a hand edit: the save writes the running value back");
     check(put(path, original), "restore");
     plan = pluginconfig::plan_change(path, fields, {1, 1}, change);
     check(plan.ok && pluginconfig::write_temp(plan, path, temp, error), "prepare commit");
     check(pluginconfig::replace_planned(plan, path, temp, true, error) == pluginconfig::Commit::ok, "commit");
     auto result = pluginconfig::read(path, fields);
     check(result.state == pluginconfig::State::ok && result.values["one"] == 2, "read committed");
+    // A missing file is not a hand edit either: running values off their defaults can still be changed.
+    DeleteFileW(path.c_str());
+    pluginconfig::Change other;
+    check(pluginconfig::select_change(fields, "demo", false, "demo.two", 0, other), "select two");
+    plan = pluginconfig::plan_change(path, fields, {2, 1}, other);
+    check(plan.ok && plan.bytes.find("one = 2") != std::string::npos && plan.bytes.find("two = 0") != std::string::npos,
+          "missing file: another key can be changed while one is off its default");
     DeleteFileW(path.c_str()); DeleteFileW((path + L".lock").c_str());
     std::printf("RESULT: %s\n", failures ? "failed" : "ok");
     return failures ? 1 : 0;
