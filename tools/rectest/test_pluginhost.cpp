@@ -315,6 +315,17 @@ void observe_native(relay18::State& relay, uint64_t sid, uint32_t vid, uint32_t 
 
 int main() {
     {
+        // A double written to IPC JSON reads back as the same double (config.get feeds the GUI's stale check).
+        const double vals[] = { 0.123456789, 0.1, 1.0 / 3.0, 2.5e-7, 12345.678901234, -0.000123456789 };
+        bool same = true;
+        for (double v : vals) {
+            json::JsonW w; w.obj().kv("v", v).end(); double back = 0;
+            if (!json::get_num(w.out.c_str(), "v", back) || back != v) { same = false; std::printf("  %.17g -> %s\n", v, w.out.c_str()); }
+        }
+        json::JsonW six; six.obj().kv("v", 0.25).end();
+        check(same && six.out == "{\"v\":0.25}", "IPC JSON doubles round-trip exactly; short values stay short");
+    }
+    {
         relay18::State relay; pluginhost::Host host(relay); host.set_world_tick(10, true, 1);
         Probe legacy; legacy.id = "legacy10"; legacy.setAppearanceOnIpc = true;
         pluginhost::Metadata m10 = metadata("legacy10"); m10.requiredMinor = 0;

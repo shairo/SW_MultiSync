@@ -1450,6 +1450,10 @@ static std::string ipc_handle(const std::string& line) {
         std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
         return decorate_gui_reply(config_root_ipc(line), scope);
     }
+    // config.save writes the INI of the current settings folder: not while config.root/reload/set run (they release
+    // g_cs while reading files), or a save could write the old folder's values into the new folder's INI.
+    std::unique_lock<std::mutex> saveTransaction;
+    if (cmd == "config.save") saveTransaction = std::unique_lock<std::mutex>(g_configTransactionMutex);
     json::JsonW w; w.obj();
     std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);   // echoed for clients that pipeline
 

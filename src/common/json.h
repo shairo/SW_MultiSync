@@ -184,7 +184,13 @@ struct JsonW {
         sep(); char b[64];
         if (std::isnan(v) || std::isinf(v)) strcpy(b, "null");
         else if (v == std::floor(v) && std::fabs(v) < 1e15) snprintf(b, sizeof b, "%.0f", v);
-        else snprintf(b, sizeof b, "%.6g", v);
+        else {
+            // Shortest of 6 / 15 / 17 significant digits that reads back as the same double: a config value written
+            // here and read back (get_num) must compare equal, or an unchanged setting looks hand-edited.
+            snprintf(b, sizeof b, "%.6g", v);
+            if (strtod(b, nullptr) != v) snprintf(b, sizeof b, "%.15g", v);
+            if (strtod(b, nullptr) != v) snprintf(b, sizeof b, "%.17g", v);
+        }
         out += b; return *this;
     }
     JsonW& num(int v)      { sep(); out += std::to_string(v); return *this; }
