@@ -584,6 +584,29 @@ int main() {
               "status rows: key, label and value keep their names");
         check(js.out.find("\"data\":{\"calls\":3}") != std::string::npos, "status data: the written field keeps its name and value");
 
+        // Unload: close_external ends every source while the send hook is still there, so B's stop goes out (flag 1 at
+        // its own X) on its next native entry; new poses are refused meanwhile.
+        observe_native(relay, 555, 88, 330, 294, 0);
+        compat.action = "external"; compat.poseTick = 335; compat.poseX = 30; host.ipc("{\"cmd\":\"compat.run\"}");
+        const bool heldAgain = compat.lastResult == SWPLUGIN_OK && relay.srcs[88].extTick == 335;
+        std::vector<uint8_t> f335 = wire_type8(335);
+        uint8_t* c335 = relay18::apply_type8(relay, rp, 321, 335, f335.data(), (uint32_t)f335.size(), nc); free(c335);
+        const uint32_t runningBefore = relay18::pending_ext_stops(relay);
+        host.close_external();
+        check(heldAgain && runningBefore == 1 && relay.srcs[88].extTick == 0 && relay18::pending_ext_stops(relay) == 1,
+              "close_external: every source ends; the run on B still owes its stop");
+        compat.action = "external"; compat.poseTick = 340; compat.poseX = 30; host.ipc("{\"cmd\":\"compat.run\"}");
+        check(compat.lastResult == SWPLUGIN_E_PHASE && relay.srcs[88].extTick == 0, "close_external: a new pose is refused");
+        std::vector<uint8_t> n345 = wire_ch2(345, wire_entry(88, 294, 0, 0));
+        rec::Entry18 e345[4]; rec::Walk18 w345 = rec::walk18(n345.data() + 8, (int)n345.size() - 8, e345, 4);
+        uint32_t c345n = 0; bool stopOut = false;
+        if (uint8_t* c345 = relay18::on_ch2(relay, rp, 321, n345.data(), (uint32_t)n345.size(), e345, w345.entries, c345n)) {
+            rec::Entry18 e2[4]; rec::Walk18 w2 = rec::walk18(c345 + 8, (int)c345n - 8, e2, 4);
+            stopOut = w2.full && w2.entries == 1 && e2[0].flag == 1 && e2[0].gap == 294; free(c345);
+        }
+        check(stopOut && relay18::pending_ext_stops(relay) == 0,
+              "close_external: B's next native entry carries the stop, and nothing is pending after it");
+
         SwWorldTick tk{}; tk.size = sizeof tk; tk.known = 1; tk.tick = 500; tk.generation = 2;
         host.dispatch_tick(tk);
         check(compat.tickCalls == 1 && compat.tickSeen == 500 && compat.tickGeneration == 2,

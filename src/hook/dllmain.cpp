@@ -1298,23 +1298,34 @@ static void* swap_slot(int index, void* repl);   // defined with the install cod
 // hooks, IPC threads) may exist when FreeLibraryAndExitThread runs. The residual risk — a game
 // thread that read the old slot value and got descheduled for longer than the grace period — is
 // accepted for a development tool; players are not disconnected by this.
+constexpr ULONGLONG kUnloadStopWaitMs = (ULONGLONG)relay18::kMaxNativeGap * 1000 / 60 + 1000;   // 13 s
 static DWORD WINAPI UnloadThread(LPVOID) {
     Sleep(50);                                              // let the "ok" reply leave the socket
     EnterCriticalSection(&g_cs);
     appearance::close(g_r18.appearances);
+    // External sources end here, not in shutdown() after the hook is gone: a recipient running on one needs its stop
+    // (flag 1 when far) on its next native entry, or its render delay creeps back from 5 and far vehicles stutter.
+    if (g_plugins) g_plugins->host.close_external();
     LeaveCriticalSection(&g_cs);
     ULONGLONG closeStart = GetTickCount64();
-    uint32_t pendingAppearance = 0;
+    uint32_t pendingAppearance = 0, pendingStops = 0;
     do {
         EnterCriticalSection(&g_cs);
         pendingAppearance = appearance::pair_count(g_r18.appearances, true) + appearance::outstanding_count(g_r18.appearances);
+        pendingStops = relay18::pending_ext_stops(g_r18);
+        // A send still in flight may carry the last stop and be refused (rollback_ch2 makes it owed again): not done yet.
+        if (!pendingStops && g_inflight > 0) pendingStops = 1;
         LeaveCriticalSection(&g_cs);
-        if (!pendingAppearance || GetTickCount64() - closeStart >= 5000) break;
+        // A stop goes out only on the recipient's next native entry, up to kMaxNativeGap (720 ticks, 12 s) away:
+        // wait that long for stops (plus a margin); the appearance restore keeps its 5 s.
+        const ULONGLONG waited = GetTickCount64() - closeStart;
+        if ((!pendingAppearance || waited >= 5000) && (!pendingStops || waited >= kUnloadStopWaitMs)) break;
         Sleep(10);
     } while (true);
-    if (pendingAppearance) {
+    if (pendingAppearance || pendingStops) {
         EnterCriticalSection(&g_cs);
-        logf("== unload: appearance restore pending=%u after 5s ==\n", pendingAppearance); logflush();
+        logf("== unload: appearance restore pending=%u, external-source stops pending=%u (gave up) ==\n",
+             pendingAppearance, pendingStops); logflush();
         LeaveCriticalSection(&g_cs);
     }
     if (g_hooked && g_vtable) {

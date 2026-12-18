@@ -414,6 +414,17 @@ inline void drop_all_external(State& st, uint32_t owner) {
         ext_ended(st, vid);
     }
 }
+// Unload: every external source ends now, while the send hook is still installed, so each recipient running on one
+// gets its stop (flag 1 when far) on its next native entry of the vehicle.
+inline void drop_every_external(State& st) {
+    for (uint32_t owner = 1; owner <= kMaxExternalOwners; owner++) drop_all_external(st, owner);
+}
+// Recipients still running on an external source: their stop has not gone out yet.
+inline uint32_t pending_ext_stops(const State& st) {
+    uint32_t n = 0;
+    for (const auto& [sid, ps] : st.peers) for (const auto& [vid, pr] : ps.pairs) if (pr.extOn) n++;
+    return n;
+}
 
 // Drops idle pairs and sources once a minute, so the maps do not grow on a server with vehicle / player churn.
 inline void prune(State& st, uint32_t tick) {

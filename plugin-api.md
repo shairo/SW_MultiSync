@@ -102,7 +102,8 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
   持っているサンプルを捨てさせるので、付けるとその瞬間に車両が飛びます（ミサイルの煙の線が分かれます）。この車両には予測を足しません。
 - 源が終わると（`drop_external`、`drop_all_external`、60 tick 位置が届かない、サーバーの位置に戻す、relay OFF、
   プラグインのアンロードなど）、受け手への次の元のエントリの `X` が 10 を超えていれば `flag = 1` を付け、表示の遅れを
-  一度にサーバーの間隔へ戻します。`get_external_counters` の `empty_stops` は、源が終わったために受け手が中継をやめた回数
+  一度にサーバーの間隔へ戻します。本体の DLL を外すとき（`swctl unload`）は、送信のフックを外す前にすべての源を終わらせ、
+  止めが送られるまで最大 13 秒（サーバーの最も長い間隔 720 tick ＋ 余裕）待ちます。その間、新しい外部の位置は `SWPLUGIN_E_PHASE` で断ります。`get_external_counters` の `empty_stops` は、源が終わったために受け手が中継をやめた回数
   （本体全体。受け手と中継の1回ごとに1回）です。relay OFF でやめた分は数えません（源は終わっていないため）。
 - 見え方ルールのある車両は、外部の位置があっても中継しません。
 
@@ -158,6 +159,7 @@ ABI 1.x で項目を追加するときは末尾に追加して GUI ABI minor を
 | `on_config`（初回は各設定の値を受け取る） | `test_pluginhost.cpp` | `on_config: the initial value of each setting reaches the plug-in` |
 | `on_game_pose`（元の msgType 18 の項目。ch2 のフレームからは、中継が書き換える前の X・flag・姿勢・受け手が届く。`dllmain.cpp` は `on_ch2_frame` で、プラグインへ渡してから中継する） | `test_pluginhost.cpp` | `on_game_pose: the plug-in gets the original pose fields`、`on_game_pose from a ch2 frame: the server's own X, flag, pose and recipient, not the relay's copy`、`on_ch2_frame: the copy to B carries the relay's X` |
 | `drop_all_external`（外部の源をすべて消す）、消したあとの `put_external` | `test_pluginhost.cpp` | `drop_all_external: every external source is dropped`、`put_external again after the drop: a new source is accepted` |
+| 本体を外すとき（`close_external`）: 源をすべて終わらせ、新しい `put_external` は `SWPLUGIN_E_PHASE`、受け手の次の元のエントリーに止め | `test_pluginhost.cpp` | `close_external: every source ends; the run on B still owes its stop`、`close_external: a new pose is refused`、`close_external: B's next native entry carries the stop, and nothing is pending after it` |
 | 設定の範囲外の値は拒否し、ファイルと有効値は変えない | `test_plugin_dllload.cpp` | `an out-of-range value is refused and the file and effective value stay unchanged` |
 | GUI の入口 `call_ipc`（応答・重複する項目・未所有のコマンド・同時実行・プラグインが決めた要求 ID） | `test_plugin_gui_host.cpp` | `matching response accepted`、`host attaches instance, id, and version scope`、`duplicate request fields rejected`、`unowned command rejected`、`shared IPC gate rejects a concurrent request`、`plugin supplied request id rejected` |
 | GUI の応答バッファ（`SWPLUGIN_GUI_MAX_REPLY_BYTES` より小さいものは送信前に拒否） | `test_plugin_gui_host.cpp` | `a reply buffer smaller than SWPLUGIN_GUI_MAX_REPLY_BYTES is refused before any request is sent` |

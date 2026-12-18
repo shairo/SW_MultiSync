@@ -86,6 +86,7 @@ namespace pluginhost {
 
 struct Host {
     relay18::State& relay;
+    bool externalClosed = false;        // close_external(): unloading, no new external poses
     SwWorldTick world{};
     SwHostApi api{};
     std::vector<std::unique_ptr<Slot>> slots; // successful initialization order; failed candidates live in Manager
@@ -352,6 +353,10 @@ struct Host {
         w.end();
     }
 
+    // Unload, before the send hook is restored: end every external source and refuse new poses (SWPLUGIN_E_PHASE),
+    // so the recipients' stops go out on their next native entries while the hook can still add the flag.
+    void close_external() { externalClosed = true; relay18::drop_every_external(relay); }
+
     void shutdown_all() {
         for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
             Slot& s = **it;
@@ -401,8 +406,12 @@ private:
         }
         result = SWPLUGIN_OK; return &s->ctx;
     }
-    bool allowed_external_change() const { return current.phase == Phase::game || current.phase == Phase::ipc; }
-    bool allowed_drop() const { return allowed_external_change() || current.phase == Phase::config; }
+    bool allowed_external_change() const {
+        return !externalClosed && (current.phase == Phase::game || current.phase == Phase::ipc);
+    }
+    bool allowed_drop() const {
+        return current.phase == Phase::game || current.phase == Phase::ipc || current.phase == Phase::config;
+    }
 
     void dispatch(const std::function<void(Slot&)>& fn) {
         for (auto& p : slots) if (p->active) fn(*p);
