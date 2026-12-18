@@ -15,8 +15,9 @@
 #include <algorithm>
 #include "../pluginapi/swplugin.h"
 #include "../common/json.h"
+#include "../common/ipc_command.h"
 #include "config.h"
-#include "pluginconfig.h"
+#include "plugindecl.h"
 #include "relay18.h"
 
 namespace pluginhost {
@@ -27,34 +28,17 @@ constexpr SwResult kConfigTableMismatch = -1000;
 struct Slot;
 struct Host;
 struct ApiContext { Host* host = nullptr; Slot* slot = nullptr; };
-struct Version { uint32_t major = 0, minor = 0, patch = 0; };
-struct Dependency {
-    std::string id;
-    Version minimum;
-    bool optional = false, resolved = false;
-    std::string reasonCode, actualVersion;
-};
-struct Metadata {
-    std::string id, name, versionText, file;
-    Version version;
-    uint32_t requiredMajor = 0, requiredMinor = 0;
-    uint64_t requiredCapabilities = 0;
-    std::vector<Dependency> dependencies;
-};
-struct ConfigValue {
-    uint32_t type = 0, flags = 0;
-    std::string key, label, help;
-    double def = 0, min = 0, max = 0, value = 0;
-};
-// The registered settings must equal the table swplugin_config_table exported, item by item and in order.
+using plugindecl::Version;
+using plugindecl::Dependency;
+using plugindecl::Metadata;
+using plugindecl::version_text;
+using plugindecl::compare_version;
+struct ConfigValue : pluginconfig::Spec { double value = 0; };
+// Registered settings must match the exported table, in order.
 inline bool same_table(const std::vector<ConfigValue>& registered, const std::vector<pluginconfig::Spec>& expected) {
     if (registered.size() != expected.size()) return false;
-    for (size_t i = 0; i < registered.size(); ++i) {
-        const ConfigValue& r = registered[i];
-        pluginconfig::Spec s; s.key = r.key; s.label = r.label; s.help = r.help; s.type = r.type; s.flags = r.flags;
-        s.def = r.def; s.min = r.min; s.max = r.max;
-        if (!pluginconfig::same_spec(s, expected[i])) return false;
-    }
+    for (size_t i = 0; i < registered.size(); ++i)
+        if (!pluginconfig::same_spec(registered[i], expected[i])) return false;
     return true;
 }
 struct Interface {
@@ -83,16 +67,6 @@ struct Slot {
     std::vector<Interface> interfaces;
 };
 struct StatusOutput { std::string data = "{}"; std::unordered_map<std::string, std::string> rowValues; bool valid = true; };
-
-inline std::string version_text(const Version& v) {
-    return std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.patch);
-}
-inline int compare_version(const Version& a, const Version& b) {
-    if (a.major != b.major) return a.major < b.major ? -1 : 1;
-    if (a.minor != b.minor) return a.minor < b.minor ? -1 : 1;
-    if (a.patch != b.patch) return a.patch < b.patch ? -1 : 1;
-    return 0;
-}
 
 } // namespace pluginhost
 
@@ -191,10 +165,8 @@ struct Host {
         std::vector<pluginconfig::Field> fields = config_fields(s);
         pluginconfig::Document doc = pluginconfig::read(configPath, fields);
         if (doc.state == pluginconfig::State::ok) {
-            for (ConfigValue& c : s.configs) {
-                auto it = doc.values.find(c.key);
-                if (it != doc.values.end()) c.value = it->second;
-            }
+            const auto values = pluginconfig::resolved_values(doc, fields);
+            for (size_t i = 0; i < values.size(); ++i) s.configs[i].value = values[i];
         } else if (doc.state == pluginconfig::State::invalid || doc.state == pluginconfig::State::io_error) {
             if (logger) logger(SWPLUGIN_LOG_WARNING, ("PLUGIN " + meta.file + ": " + doc.message).c_str());
         }
@@ -238,27 +210,13 @@ struct Host {
         if (index) *index = it->second.second;
         return it->second.first;
     }
-    bool validate_value(const ConfigValue& c, double value, double& normalized) const {
-        if (!std::isfinite(value) || value < c.min || value > c.max) return false;
-        if (c.type == SWPLUGIN_CFG_BOOL) {
-            if (value != 0 && value != 1) return false;
-            normalized = value;
-        } else if (c.type == SWPLUGIN_CFG_I32) {
-            if (std::floor(value) != value || value < INT32_MIN || value > INT32_MAX) return false;
-            normalized = static_cast<double>(static_cast<int32_t>(value));
-        } else if (c.type == SWPLUGIN_CFG_F64) normalized = value;
-        else return false;
-        return true;
-    }
     bool publish_config_values(Slot& s, const std::vector<double>& values, std::vector<size_t>& changed, bool initial = false) {
         if (values.size() != s.configs.size()) return false;
+        for (size_t i = 0; i < values.size(); ++i) if (!pluginconfig::valid_value(s.configs[i], values[i])) return false;
         changed.clear();
         for (size_t i = 0; i < values.size(); ++i) {
-            double v = 0; if (!validate_value(s.configs[i], values[i], v)) return false;
-            if (initial || s.configs[i].value != v) changed.push_back(i);
-        }
-        for (size_t i = 0; i < values.size(); ++i) {
-            double v = 0; validate_value(s.configs[i], values[i], v); s.configs[i].value = v;
+            if (initial || s.configs[i].value != values[i]) changed.push_back(i);
+            s.configs[i].value = values[i];
         }
         if (!changed.empty()) ++s.generation;
         return true;
@@ -279,10 +237,10 @@ struct Host {
     SwResult set_config(const std::string& fullName, double value, uint32_t reason = SWPLUGIN_CFG_SET) {
         size_t index = 0; Slot* s = find_config_slot(fullName, &index);
         if (!s) return SWPLUGIN_E_NOT_FOUND;
-        if (reason != SWPLUGIN_CFG_SET && reason != SWPLUGIN_CFG_RELOAD && reason != SWPLUGIN_CFG_INITIAL) return SWPLUGIN_E_INVALID;
-        double normalized = 0; if (!validate_value(s->configs[index], value, normalized)) return SWPLUGIN_E_INVALID;
-        if (s->configs[index].value == normalized && reason != SWPLUGIN_CFG_INITIAL) return SWPLUGIN_OK;
-        std::vector<double> values = config_values(*s); values[index] = normalized;
+        if ((reason != SWPLUGIN_CFG_SET && reason != SWPLUGIN_CFG_RELOAD && reason != SWPLUGIN_CFG_INITIAL) ||
+            !pluginconfig::valid_value(s->configs[index], value)) return SWPLUGIN_E_INVALID;
+        if (s->configs[index].value == value && reason != SWPLUGIN_CFG_INITIAL) return SWPLUGIN_OK;
+        std::vector<double> values = config_values(*s); values[index] = value;
         return apply_config_values(*s, values, reason) ? SWPLUGIN_OK : SWPLUGIN_E_INTERNAL;
     }
     bool has_command(const std::string& name) const { auto it = commands.find(name); return it != commands.end() && it->second->active; }
@@ -327,8 +285,9 @@ struct Host {
         return SWPLUGIN_OK;
     }
 
-    std::string ipc(const char* line) {
-        std::string requestId; bool haveId = json::get_str(line, "id", requestId);
+    std::string ipc(const char* line) { return ipc_with_id(line, nullptr); }
+    std::string ipc_with_id(const char* line, const std::string* scopedId) {
+        std::string requestId; bool haveId = scopedId ? (requestId = *scopedId, true) : json::get_str(line, "id", requestId);
         auto reply = [&](bool ok, const std::string& fields, const char* error = nullptr) {
             json::JsonW w; w.obj().kvb("ok", ok); if (haveId) w.kv("id", requestId);
             if (error) w.kv("error", error);
@@ -408,11 +367,8 @@ private:
     struct Execution { Host* host = nullptr; Slot* slot = nullptr; Phase phase = Phase::none; };
     inline static thread_local Execution current{};
     static SwText text(const std::string& s) { return SwText{ sizeof(SwText), (uint32_t)s.size(), s.data() }; }
-    static bool valid_utf8(const std::string& s) { return pluginconfig::valid_utf8(s); }
     static bool read_text(const SwText* t, uint32_t maxBytes, std::string& out, bool allowEmpty = false) {
-        if (!t || t->size < sizeof(SwText) || t->bytes > maxBytes || (!allowEmpty && !t->bytes) ||
-            (t->bytes && !t->data) || (t->bytes && memchr(t->data, 0, t->bytes))) return false;
-        out.assign(t->data ? t->data : "", t->bytes); return valid_utf8(out);
+        return pluginconfig::read_sw_text(t, maxBytes, out, allowEmpty);
     }
     static bool valid_id(const std::string& s) { return pluginconfig::valid_id(s); }
     static bool valid_key(const std::string& s) { return pluginconfig::valid_key(s); }
@@ -431,12 +387,7 @@ private:
         out = { s.major, s.minor, s.patch }; return true;
     }
     static bool reserved_command(const std::string& s) {
-        static const char* names[] = { "ping", "version", "status", "stats.get", "peers.get", "vehicles.get",
-            "relay.set", "capture.start", "capture.stop", "capture.mark", "config.get", "config.set",
-            "config.reload", "config.save", "say", "debug.hold", "debug.release", "debug.nudge",
-            "debug.t18", "debug.t18.clear", "unload" };
-        for (const char* n : names) if (s == n) return true;
-        return false;
+        return ipcc::command_for(s) != ipcc::Command::plugin;
     }
     static ApiContext* context(void* p, Phase required, SwResult& result) {
         Host* h = static_cast<Host*>(p);
@@ -504,16 +455,6 @@ private:
         current = previous; s.initialized = false; s.quarantined = false;
     }
 
-    void write_dependencies(json::JsonW& w, const Slot& s) const {
-        w.key("dependencies").arr();
-        for (const Dependency& d : s.dependencies) {
-            w.obj().kv("id", d.id).kv("minimumVersion", version_text(d.minimum)).kvb("optional", d.optional)
-             .kvb("resolved", d.resolved).kv("reasonCode", d.reasonCode);
-            if (!d.actualVersion.empty()) w.kv("actualVersion", d.actualVersion);
-            w.end();
-        }
-        w.end();
-    }
     void write_slot(json::JsonW& w, Slot& s, bool includeData) {
         StatusOutput q; if (includeData) q = status(s);
         w.obj().kv("file", s.meta.file).kv("id", s.meta.id).kv("name", s.meta.name)
@@ -534,7 +475,7 @@ private:
         } else if (!s.configState.empty()) {
             w.key("configFile").obj().kv("state", s.configState).kv("message", s.configMessage).end();
         }
-        write_dependencies(w, s);
+        plugindecl::write_dependencies(w, s.dependencies);
         for (const Dependency& d : s.dependencies) if (!d.reasonCode.empty() && !d.optional) {
             w.kv("reasonDependency", d.id); break;
         }
@@ -556,8 +497,7 @@ private:
         if (c->slot->configs.size() >= SWPLUGIN_MAX_CONFIG_KEYS) { c->slot->registrationError = true; return SWPLUGIN_E_LIMIT; }
         pluginconfig::Spec spec; std::string error;
         if (!pluginconfig::read_spec(d, spec, error)) { c->slot->registrationError = true; return SWPLUGIN_E_INVALID; }
-        ConfigValue v; v.type = spec.type; v.flags = spec.flags; v.def = spec.def; v.min = spec.min; v.max = spec.max;
-        v.key = spec.key; v.label = spec.label; v.help = spec.help;
+        ConfigValue v; static_cast<pluginconfig::Spec&>(v) = std::move(spec);
         for (const ConfigValue& old : c->slot->configs) if (old.key == v.key) {
             c->slot->registrationError = true; return SWPLUGIN_E_CONFLICT;
         }

@@ -2,7 +2,7 @@
 
 #include "../common/ipc_client.h"
 #include "../common/json.h"
-#include "../hook/pluginconfig.h"
+#include "../hook/plugindecl.h"
 #include "../pluginapi/swplugin_gui.h"
 #include <aclapi.h>
 #include <algorithm>
@@ -17,20 +17,11 @@ namespace plugin_gui {
 
 enum class LoadState { ready, no_view, failed };
 
-inline std::wstring from_utf8(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), &out[0], n);
-    return out;
-}
+using plugindecl::from_utf8;
+using plugindecl::to_utf8;
 
 inline bool read_text(const SwText& text, std::string& out, size_t limit = 128) {
-    if (text.size < sizeof(SwText) || text.bytes > limit || (text.bytes && !text.data) ||
-        (text.bytes && memchr(text.data, 0, text.bytes))) return false;
-    out.assign(text.data ? text.data : "", text.bytes);
-    return !from_utf8(out).empty() || out.empty();
+    return pluginconfig::read_sw_text(&text, (uint32_t)limit, out, true);
 }
 
 inline bool parse_version(const std::string& text, uint32_t& major, uint32_t& minor, uint32_t& patch) {
@@ -131,16 +122,16 @@ inline bool make_clone(const std::wstring& source, const std::wstring& requested
     return good;
 }
 
-inline std::string to_utf8(const std::wstring& s) {
-    if (s.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string out((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], n, nullptr, nullptr);
-    return out;
+// Release a private DLL copy only after its module has been unloaded.
+inline void close_clone(HMODULE& module, std::wstring& dir, std::wstring& path) {
+    if (module) { FreeLibrary(module); module = nullptr; }
+    if (!path.empty()) { SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(path.c_str()); }
+    if (!dir.empty()) RemoveDirectoryW(dir.c_str());
+    path.clear(); dir.clear();
 }
+
 inline std::string version_text_of(const SwVersion& v) {
-    return std::to_string(v.major) + "." + std::to_string(v.minor) + "." + std::to_string(v.patch);
+    return plugindecl::version_text({ v.major, v.minor, v.patch });
 }
 // The INI of a plug-in: the same path the DLL reads (plugins\<id>.ini beside it).
 // An invalid ID has no INI: the empty path makes every save refuse (save_config).
@@ -152,7 +143,7 @@ inline std::wstring ini_path(const std::wstring& folder, const std::string& id) 
 // ---- settings without a server ----
 // A plug-in DLL read in a private copy: swplugin_describe (name, version) and swplugin_config_table (settings).
 // swplugin_init never runs, so nothing is registered or started. Both calls are side-effect free by contract.
-using ConfigTableFn = SwResult (SWPLUGIN_CALL *)(SwConfigTable*);
+using ConfigTableFn = plugindecl::ConfigTableFn;
 struct SettingsInfo {
     std::string file, id, name, version;   // version: "major.minor.patch" as swplugin_describe reports it
     std::vector<pluginconfig::Spec> specs;
@@ -170,17 +161,12 @@ inline SettingsInfo read_settings(const std::wstring& folder, const std::string&
     std::wstring cloneDir, clonePath;
     if (!make_clone(source, wideFile, cloneDir, clonePath)) return fail("load_failed", "手元の DLL を保護領域へ複製できません。");
     HMODULE module = LoadLibraryExW(clonePath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto cleanup = [&] {
-        if (module) { FreeLibrary(module); module = nullptr; }
-        SetFileAttributesW(clonePath.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(clonePath.c_str());
-        RemoveDirectoryW(cloneDir.c_str());
-    };
+    auto cleanup = [&] { close_clone(module, cloneDir, clonePath); };
     if (!module) { cleanup(); return fail("load_failed", "複製した DLL を読み込めません。"); }
     auto describe = reinterpret_cast<SwPluginDescribe>(GetProcAddress(module, "swplugin_describe"));
     auto table = reinterpret_cast<ConfigTableFn>(GetProcAddress(module, "swplugin_config_table"));
     if (!describe || !table) { cleanup(); return fail("missing_export", "必須の公開関数がありません（swplugin_describe / swplugin_config_table）。"); }
-    SwPluginInfo info{}; info.size = sizeof info; SwResult rc = SWPLUGIN_E_INTERNAL;
-    try { rc = describe(&info); } catch (...) { rc = SWPLUGIN_E_INTERNAL; }
+    SwPluginInfo info{}; SwResult rc = plugindecl::describe(describe, info);
     if (rc != SWPLUGIN_OK || info.size < sizeof(SwPluginInfo) || !read_text(info.id, out.id, 32) || out.id.empty() ||
         !read_text(info.name, out.name, 128) || out.name.empty()) {
         cleanup(); return fail("invalid_metadata", "プラグインの宣言を読めません。");
@@ -188,15 +174,13 @@ inline SettingsInfo read_settings(const std::wstring& folder, const std::string&
     // The same ID rule the server applies when it loads the DLL (pluginloader.h): without a server nothing is offered for it.
     if (!pluginconfig::valid_id(out.id)) { cleanup(); return fail("invalid_metadata", "プラグイン ID が使えません。"); }
     out.version = version_text_of(info.version);
-    SwConfigTable raw{}; raw.size = sizeof raw; rc = SWPLUGIN_E_INTERNAL;
-    try { rc = table(&raw); } catch (...) { rc = SWPLUGIN_E_INTERNAL; }
     std::string tableError;
-    if (rc != SWPLUGIN_OK || !pluginconfig::read_table(&raw, out.specs, tableError)) {
-        cleanup(); return fail("invalid_metadata", rc != SWPLUGIN_OK ? "設定の表を読めません。" : tableError);
+    auto result = plugindecl::read_config(table, out.id, out.version, out.specs, tableError, false);
+    if (result == plugindecl::TableResult::invalid || result == plugindecl::TableResult::call_failed) {
+        cleanup(); return fail("invalid_metadata", result == plugindecl::TableResult::call_failed ? "設定の表を読めません。" : tableError);
     }
-    std::string tableId;
-    if (!read_text(raw.id, tableId, 32) || tableId != out.id || version_text_of(raw.version) != out.version) {
-        cleanup(); out.specs.clear(); return fail("config_table_mismatch", "設定の表の ID または版がプラグインの宣言と一致しません。");
+    if (result != plugindecl::TableResult::ok) {
+        cleanup(); return fail("config_table_mismatch", "設定の表の ID または版がプラグインの宣言と一致しません。");
     }
     cleanup();
     return out;
@@ -224,16 +208,6 @@ inline std::vector<pluginconfig::Field> fields_of(const std::vector<pluginconfig
     std::vector<pluginconfig::Field> fields; fields.reserve(specs.size());
     for (const pluginconfig::Spec& s : specs) fields.push_back({ s.key, s.type, s.def, s.min, s.max });
     return fields;
-}
-// Values as the server would load them from the INI: the file's values when it reads, the defaults otherwise.
-inline std::vector<double> loaded_values(const pluginconfig::Document& d, const std::vector<pluginconfig::Spec>& specs) {
-    std::vector<double> values; values.reserve(specs.size());
-    for (const pluginconfig::Spec& s : specs) {
-        double v = s.def;
-        if (d.state == pluginconfig::State::ok) { auto it = d.values.find(s.key); if (it != d.values.end()) v = it->second; }
-        values.push_back(v);
-    }
-    return values;
 }
 // The current values of one plug-in in a config snapshot ({"config":{"<id>.<key>":v}}), defaults when absent.
 inline std::vector<double> snapshot_values(const std::string& configJson, const std::string& id,
@@ -264,7 +238,7 @@ inline OfflineView offline_view(const std::wstring& folder, const std::vector<Se
         const std::wstring path = ini_path(folder, s.id);
         const std::vector<pluginconfig::Field> f = fields_of(s.specs);
         pluginconfig::Document d = pluginconfig::read(path, f);
-        const std::vector<double> values = loaded_values(d, s.specs);
+        const std::vector<double> values = pluginconfig::resolved_values(d, f);
         items.obj().kv("id", s.id).kv("file", s.file).kv("name", s.name).kv("version", s.version).kv("state", "offline");
         items.key("configFile").obj().kv("state", pluginconfig::state_name(d.state)).kv("message", d.message).end();
         items.key("rows").arr().end(); items.key("dependencies").arr().end(); items.end();
@@ -387,9 +361,9 @@ inline int retry_connected(PendingStore& store, ipcc::Client& client, const std:
 // or saved as "with a server" before that. The server's reply is the DLL's config.root reply (ok, configDir, instance).
 inline bool teach_config_root(ipcc::Client& client, const std::wstring& folder, const std::string& instance, bool* busy) {
     if (instance.empty() || folder.empty() || !client.connected()) return false;
-    json::JsonW request; request.obj().kv("cmd", "config.root").kv("dir", to_utf8(folder)).end();
+    std::string request = ipcc::config_root_request(to_utf8(folder));
     if (busy) *busy = true;
-    std::string reply = client.call_for(request.out, 200, SWPLUGIN_GUI_MAX_REPLY_BYTES);
+    std::string reply = client.call_for(request, 200, SWPLUGIN_GUI_MAX_REPLY_BYTES);
     if (busy) *busy = false;
     if (reply.empty()) client.close();
     bool ok = false; json::get_bool(reply.c_str(), "ok", ok);
@@ -403,26 +377,29 @@ inline bool teach_config_root(ipcc::Client& client, const std::wstring& folder, 
 // The reply has the DLL's config.set shape.
 inline std::string save_config(ConfigTarget& t, bool defaults, const std::string& key, double value) {
     if (t.iniPath.empty()) return config_error("config_folder_unknown", "設定の保存先を確認できません。");
-    pluginconfig::Change change; change.defaults = defaults;
-    if (!defaults) {
-        const std::string local = key.substr(t.plugin.size() + 1);
-        size_t index = t.fields.size();
-        for (size_t i = 0; i < t.fields.size(); ++i) if (t.fields[i].key == local) { index = i; break; }
-        if (index == t.fields.size()) return config_error("unknown_key", "設定項目が見つかりません。");
-        change.index = index; change.value = value;
-    }
+    pluginconfig::Change change;
+    if (!pluginconfig::select_change(t.fields, t.plugin, defaults, key, value, change))
+        return config_error("unknown_key", "設定項目が見つかりません。");
     pluginconfig::Plan plan = pluginconfig::plan_change(t.iniPath, t.fields, t.running, change);
     if (!plan.ok) return config_error(plan.code, plan.message);
-    std::wstring temp; DWORD error = ERROR_SUCCESS;
-    if (!pluginconfig::write_temp(plan, t.iniPath, temp, error))
-        return config_error("config_write_failed", "設定ファイルの一時保存に失敗しました (" + std::to_string(error) + ")。");
-    const pluginconfig::Commit commit = pluginconfig::replace_planned(plan, t.iniPath, temp, true, error);
-    if (commit == pluginconfig::Commit::replace_failed)
-        return config_error("config_write_failed", "設定ファイルの置換に失敗しました (" + std::to_string(error) + ")。");
-    if (commit != pluginconfig::Commit::ok)
-        return config_error("config_changed", "保存中に設定ファイルが変わりました。再取得してから操作してください。");
-    // A server that is known (instance) gets the re-read; reloaded:false then means "saved, applied at the next connection".
     const bool serverKnown = !t.instance.empty();
+    auto make_reply = [&](bool reloaded) {
+        json::JsonW w; w.obj().kvb("ok", true).kvb("saved", true);
+        if (serverKnown) w.kvb("reloaded", reloaded);
+        pluginconfig::reply_fields(w, t.plugin, t.fields, change, plan.values);
+        w.end(); return w.out;
+    };
+    // Check the longer boolean spelling before writing or sending a reload.
+    if (make_reply(false).size() > SWPLUGIN_GUI_MAX_REPLY_BYTES)
+        return config_error("config_too_large", "設定の応答が大きすぎます。");
+    std::wstring temp; DWORD error = ERROR_SUCCESS;
+    const auto commit = pluginconfig::write_temp(plan, t.iniPath, temp, error)
+        ? pluginconfig::replace_planned(plan, t.iniPath, temp, true, error) : pluginconfig::Commit::write_failed;
+    if (commit != pluginconfig::Commit::ok) {
+        const auto e = pluginconfig::commit_error(commit, error, false);
+        return config_error(e.code, e.message);
+    }
+    // A server that is known (instance) gets the re-read; reloaded:false then means "saved, applied at the next connection".
     bool reloaded = false;
     if (serverKnown && t.client && t.client->connected()) reloaded = reload_plugin(*t.client, t.plugin, t.ipcBusy);
     t.saved = plan.values;
@@ -434,16 +411,7 @@ inline std::string save_config(ConfigTarget& t, bool defaults, const std::string
             for (size_t i = 0; i < t.fields.size(); ++i) p.values[t.fields[i].key] = plan.values[i];
         }
     }
-    json::JsonW w; w.obj().kvb("ok", true).kvb("saved", true);
-    if (serverKnown) w.kvb("reloaded", reloaded);
-    if (defaults) {
-        w.kv("plugin", t.plugin).key("config").obj();
-        for (size_t i = 0; i < t.fields.size(); ++i) w.kv((t.plugin + "." + t.fields[i].key).c_str(), plan.values[i]);
-        w.end();
-    } else {
-        w.kv("key", key).kv("value", plan.values[change.index]).kvb("startupOnly", false);
-    }
-    w.end(); return w.out;
+    return make_reply(reloaded);
 }
 
 // The GUI's own 1-second poll and its refresh message wait while a plug-in's question is open. The dialog runs a nested
@@ -567,9 +535,9 @@ struct PluginView {
             error = "手元の DLL を保護領域へ複製できません。"; return LoadState::failed;
         }
         module = LoadLibraryExW(clonePath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!module) { error = "複製した DLL を読み込めません。"; cleanup_clone(); return LoadState::failed; }
+        if (!module) { return fail_load("複製した DLL を読み込めません。"); }
         auto init = reinterpret_cast<SwPluginGuiInit>(GetProcAddress(module, "swplugin_gui_init"));
-        if (!init) { FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::no_view; }
+        if (!init) { cleanup_clone(); return LoadState::no_view; }
         api = {}; api.size = sizeof api;
         SwResult rc = SWPLUGIN_E_INTERNAL;
         try { rc = init(&api); } catch (...) { rc = SWPLUGIN_E_INTERNAL; }
@@ -577,28 +545,25 @@ struct PluginView {
             api.required_major != SWPLUGIN_GUI_ABI_MAJOR || api.required_minor > SWPLUGIN_GUI_ABI_MINOR ||
             api.plugin_version.size < sizeof(SwVersion) || !api.create || !api.layout || !api.update ||
             !api.set_visible || !api.set_connected || !api.destroy) {
-            error = "画面 ABI が対応していないか、画面の公開情報が不正です。"; FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::failed;
+            return fail_load("画面 ABI が対応していないか、画面の公開情報が不正です。");
         }
         std::string guiId;
         if (!read_text(api.plugin_id, guiId, 32) || guiId != id || api.plugin_version.major == 0) {
-            error = "手元の画面 DLL とサーバー側のプラグイン ID が一致しません。"; FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::failed;
+            return fail_load("手元の画面 DLL とサーバー側のプラグイン ID が一致しません。");
         }
         uint32_t serverMajor = 0, serverMinor = 0, serverPatch = 0;
         // major.minor must match the server's: a patch release keeps the status data, settings and commands the
         // screen reads, so a newer or older patch of the same major.minor still opens the screen.
         if (!parse_version(version, serverMajor, serverMinor, serverPatch) || api.plugin_version.major != serverMajor ||
             api.plugin_version.minor != serverMinor) {
-            error = "手元の画面 DLL とサーバー側の製品版 (major.minor) が一致しません。"; FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::failed;
+            return fail_load("手元の画面 DLL とサーバー側の製品版 (major.minor) が一致しません。");
         }
         // The settings the screen edits come from the same DLL: the table must name this plug-in and the screen's own version.
         auto table = reinterpret_cast<ConfigTableFn>(GetProcAddress(module, "swplugin_config_table"));
-        SwConfigTable raw{}; raw.size = sizeof raw; SwResult trc = SWPLUGIN_E_INTERNAL;
-        if (table) { try { trc = table(&raw); } catch (...) { trc = SWPLUGIN_E_INTERNAL; } }
-        std::string tableId, tableError;
-        if (!table || trc != SWPLUGIN_OK || !pluginconfig::read_table(&raw, specs, tableError) ||
-            !read_text(raw.id, tableId, 32) || tableId != id || version_text_of(raw.version) != version_text_of(api.plugin_version)) {
+        std::string tableError;
+        if (plugindecl::read_config(table, id, version_text_of(api.plugin_version), specs, tableError, false) != plugindecl::TableResult::ok) {
             error = "手元の画面 DLL の設定の表が、画面の宣言と一致しません。";
-            specs.clear(); FreeLibrary(module); module = nullptr; cleanup_clone(); return LoadState::failed;
+            specs.clear(); return fail_load(nullptr);
         }
         iniPath = ini_path(root, id);
         loaded = true;
@@ -676,13 +641,12 @@ struct PluginView {
         safe_destroy_callback();
         if (retainModule) { loaded = false; created = false; module = nullptr; view = {}; return; }
         created = false; view = {};
-        if (module) { FreeLibrary(module); module = nullptr; }
         loaded = false; cleanup_clone();
     }
 
     void shutdown() {
         if (created) close_after_callback();
-        else if (module && !retainModule) { FreeLibrary(module); module = nullptr; cleanup_clone(); loaded = false; }
+        else if (module && !retainModule) { cleanup_clone(); loaded = false; }
     }
 
     bool is_created() const { return created; }
@@ -692,10 +656,10 @@ struct PluginView {
     bool needs_disconnect() const { return transportFailed; }
 
 private:
-    void cleanup_clone() {
-        if (!clonePath.empty()) { SetFileAttributesW(clonePath.c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(clonePath.c_str()); }
-        if (!cloneDir.empty()) RemoveDirectoryW(cloneDir.c_str());
-        clonePath.clear(); cloneDir.clear();
+    void cleanup_clone() { close_clone(module, cloneDir, clonePath); }
+    LoadState fail_load(const char* message) {
+        if (message) error = message;
+        cleanup_clone(); return LoadState::failed;
     }
     void safe_destroy_callback() {
         if (!api.destroy) return;
@@ -720,27 +684,9 @@ private:
         }
         if (!allowed) return {};
         requestId = instance + "-" + std::to_string(++requestNo);
-        std::string escapedId; json::escape_into(escapedId, requestId.c_str());
-        size_t end = request.find_last_not_of(" \t\r\n");
-        if (end == std::string::npos || request[end] != '}') return {};
-        std::string out = request.substr(0, end);
-        if (fields.size() > 0) out += ',';
-        out += "\"id\":\"" + escapedId + "\",\"expectedInstance\":\"";
-        json::escape_into(out, instance.c_str());
-        out += "\",\"expectedPlugin\":\""; json::escape_into(out, id.c_str());
-        out += "\",\"expectedPluginVersion\":\""; json::escape_into(out, version.c_str()); out += "\"}";
-        return out;
+        return ipcc::with_scope(request, fields, { requestId, instance, id, version });
     }
     enum class Local { not_config, rejected, handled };
-    static bool raw_text(const std::string* raw, std::string& out) {
-        return raw && json::get_str((std::string("{\"v\":") + *raw + "}").c_str(), "v", out);
-    }
-    static bool raw_flag(const std::string* raw, bool& out) {
-        return raw && json::get_bool((std::string("{\"v\":") + *raw + "}").c_str(), "v", out);
-    }
-    static bool raw_number(const std::string* raw, double& out) {
-        return raw && json::get_num((std::string("{\"v\":") + *raw + "}").c_str(), "v", out) && std::isfinite(out);
-    }
     // With a server, the screen's settings table must be the server's own: a screen DLL of another patch release
     // that changed a key, type, default or range would write an INI the server reads differently (the server
     // reloads it without complaint). The numbers are compared as the server writes them (json::JsonW::num).
@@ -797,33 +743,25 @@ private:
     // config.set for this plug-in is saved here, the same way the DLL saves it, with or without a server. Any
     // other config.set (another plug-in's key, extra fields) is rejected: it is not this screen's to send.
     Local local_config(const std::vector<json::ObjectField>& fields, std::string& reply) {
+        const auto* cmd = json::object_value(fields, "cmd");
         std::string command;
-        if (!raw_text(json::object_value(fields, "cmd"), command) || command != "config.set") return Local::not_config;
-        for (const json::ObjectField& f : fields)
-            if (f.name != "cmd" && f.name != "key" && f.name != "value" && f.name != "plugin" && f.name != "defaults")
-                return Local::rejected;
-        const std::string* keyRaw = json::object_value(fields, "key"), *valueRaw = json::object_value(fields, "value");
-        const std::string* pluginRaw = json::object_value(fields, "plugin"), *defaultsRaw = json::object_value(fields, "defaults");
-        if (fields.size() == 3 && pluginRaw && defaultsRaw && !keyRaw && !valueRaw) {
-            std::string owner; bool defaults = false;
-            if (!raw_text(pluginRaw, owner) || owner != id || !raw_flag(defaultsRaw, defaults) || !defaults) return Local::rejected;
-            if (!fields_match_server()) { reply = table_mismatch_reply(); return Local::handled; }
-            ConfigTarget target = make_target();
-            reply = save_config(target, true, std::string(), 0); remember(target); return Local::handled;
-        }
-        if (fields.size() == 3 && keyRaw && valueRaw && !pluginRaw && !defaultsRaw) {
-            std::string key; double value = 0;
-            if (!raw_text(keyRaw, key) || !raw_number(valueRaw, value)) return Local::rejected;
+        if (!cmd || !json::get_str((std::string("{\"v\":") + *cmd + "}").c_str(), "v", command) || command != "config.set")
+            return Local::not_config;
+        const ipcc::ConfigSet args = ipcc::ConfigSet::strict(fields, false);
+        if (!args.valid) return Local::rejected;
+        const bool defaults = args.form == ipcc::ConfigSet::Form::defaults;
+        if (defaults) { if (args.plugin != id) return Local::rejected; }
+        else {
             const std::string prefix = id + ".";
-            if (key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0) return Local::rejected;
-            const std::string local = key.substr(prefix.size());
-            bool known = false; for (const pluginconfig::Spec& s : specs) if (s.key == local) known = true;
+            if (args.key.size() <= prefix.size() || args.key.compare(0, prefix.size(), prefix) != 0)
+                return Local::rejected;
+            const std::string local = args.key.substr(prefix.size());
+            bool known = false; for (const auto& spec : specs) if (spec.key == local) known = true;
             if (!known) return Local::rejected;
-            if (!fields_match_server()) { reply = table_mismatch_reply(); return Local::handled; }
-            ConfigTarget target = make_target();
-            reply = save_config(target, false, key, value); remember(target); return Local::handled;
         }
-        return Local::rejected;
+        if (!fields_match_server()) { reply = table_mismatch_reply(); return Local::handled; }
+        ConfigTarget target = make_target();
+        reply = save_config(target, defaults, args.key, args.value); remember(target); return Local::handled;
     }
     // host.confirm: a yes/no question a screen asks from its own button handler, which the player's input started.
     // Only that case gets a dialog: the UI thread, the input gate open, the screen visible, the gate present, and no
@@ -886,10 +824,7 @@ private:
             if (refreshPending && !*refreshPending && topWindow) { *refreshPending = true; PostMessageW(topWindow, refreshMessage, 1, 0); }
             return SWPLUGIN_GUI_E_TRANSPORT;
         }
-        std::vector<json::ObjectField> response;
-        std::string actualId, actualInstance;
-        if (!json::scan_object(result, response) || !json::get_str(result.c_str(), "id", actualId) ||
-            !json::get_str(result.c_str(), "instance", actualInstance) || actualId != requestId || actualInstance != instance) {
+        if (!ipcc::matches_scope_reply(result, requestId, instance)) {
             client->close(); transportFailed = true;
             if (refreshPending && !*refreshPending && topWindow) { *refreshPending = true; PostMessageW(topWindow, refreshMessage, 1, 0); }
             return SWPLUGIN_GUI_E_TRANSPORT;

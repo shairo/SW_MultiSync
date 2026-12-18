@@ -21,6 +21,8 @@ struct Probe {
     uint64_t capabilities = 0;
     bool throwOnPose = false, interfaceAttempt = false, addExternal = false, setAppearanceOnIpc = false;
     bool clearAppearanceOnIpc = false;
+    bool tryReservedRoot = false;
+    SwResult reservedResult = SWPLUGIN_E_INTERNAL;
 };
 struct VisitContext { Probe* probe; };
 Probe provider, dependent, independent, noDependency, optionalMissing, wrongVersion, shortTable;
@@ -131,6 +133,10 @@ SwResult init_provider(const SwHostApi* h, SwPluginApi* out) {
 SwResult init_client(const SwHostApi* h, SwPluginApi* out) {
     if (!h || !out || out->size < sizeof(SwPluginApi) || !g_candidate) return SWPLUGIN_E_ABI;
     Probe& q = *g_candidate; q.host = h; q.capabilities = h->capabilities;
+    if (q.tryReservedRoot) {
+        SwText command = text("config.root");
+        q.reservedResult = h->register_command(h->host_context, &command);
+    }
     if (q.interfaceAttempt) {
         VisitContext user{ &q };
         q.initInterfaceResult = try_interface(h, "provider",
@@ -314,6 +320,13 @@ void observe_native(relay18::State& relay, uint64_t sid, uint32_t vid, uint32_t 
 }
 
 int main() {
+    {
+        relay18::State relay; pluginhost::Host host(relay);
+        Probe probe; probe.id = "reserved"; probe.tryReservedRoot = true;
+        const bool loaded = load(host, metadata("reserved"), probe);
+        check(!loaded && probe.reservedResult == SWPLUGIN_E_CONFLICT,
+              "a plug-in cannot register the host's config.root command");
+    }
     {
         // A double written to IPC JSON reads back as the same double (config.get feeds the GUI's stale check).
         const double vals[] = { 0.123456789, 0.1, 1.0 / 3.0, 2.5e-7, 12345.678901234, -0.000123456789 };

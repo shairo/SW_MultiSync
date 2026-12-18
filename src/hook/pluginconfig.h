@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include "../pluginapi/swplugin.h"
+#include "../common/json.h"
 
 namespace pluginconfig {
 
@@ -24,6 +25,7 @@ struct FileMeta {
     bool exists = false;
     uint64_t size = 0;
     FILETIME writeTime{};
+    DWORD volume = 0, indexHigh = 0, indexLow = 0;
 };
 struct Line {
     std::string text, ending;
@@ -36,6 +38,7 @@ struct Document {
     std::string message;
     bool bom = false;
     FileMeta meta;
+    std::string original;
     std::vector<Line> lines;
     std::map<std::string, double> values;
 };
@@ -142,6 +145,12 @@ inline const Field* find_field(const std::vector<Field>& fields, const std::stri
     for (const Field& f : fields) if (f.key == key) return &f;
     return nullptr;
 }
+template<class T> inline bool valid_value(const T& f, double v) {
+    return std::isfinite(v) && v >= f.min && v <= f.max &&
+        (f.type == SWPLUGIN_CFG_BOOL ? (v == 0 || v == 1) :
+         f.type == SWPLUGIN_CFG_I32 ? (std::floor(v) == v && v >= INT32_MIN && v <= INT32_MAX) :
+         f.type == SWPLUGIN_CFG_F64);
+}
 inline size_t trim_left(const std::string& s, size_t at, size_t end) {
     while (at < end && (s[at] == ' ' || s[at] == '\t')) ++at;
     return at;
@@ -178,7 +187,8 @@ inline std::string format_value(const Field& f, double value) {
     return buf;
 }
 inline bool valid_line(Line& line, const std::vector<Field>& fields,
-                       std::map<std::string, bool>& seen, std::string& error) {
+                       std::map<std::string, bool>& seen, Document& doc) {
+    std::string& error = doc.message;
     const std::string& s = line.text;
     size_t begin = trim_left(s, 0, s.size());
     if (begin == s.size() || s[begin] == '#' || s[begin] == ';') return true;
@@ -201,7 +211,7 @@ inline bool valid_line(Line& line, const std::vector<Field>& fields,
     if (!f) return true; // Unknown values stay opaque and the original line is preserved.
     std::string token(s, vBegin, vEnd - vBegin); double value = 0;
     if (!parse_number(token, *f, value)) { error = "invalid value for " + line.key; return false; }
-    line.key = f->key;
+    doc.values[line.key] = value;
     return true;
 }
 
@@ -230,15 +240,7 @@ inline Document parse(std::string bytes, const std::vector<Field>& fields) {
             d.state = State::invalid; d.message = "設定ファイルの改行が正しくありません。"; return d;
         }
         Line line; line.text.assign(bytes, at, end - at); line.ending = std::move(ending);
-        if (!valid_line(line, fields, seen, d.message)) { d.state = State::invalid; return d; }
-        if (line.setting) {
-            const Field* f = find_field(fields, line.key);
-            if (f) {
-                std::string token(line.text, line.valueBegin, line.valueEnd - line.valueBegin); double v = 0;
-                if (!parse_number(token, *f, v)) { d.state = State::invalid; d.message = "設定値を読み取れません: " + line.key; return d; }
-                d.values[line.key] = v;
-            }
-        }
+        if (!valid_line(line, fields, seen, d)) { d.state = State::invalid; return d; }
         d.lines.push_back(std::move(line));
         if (nl == std::string::npos) { at = bytes.size(); break; }
         at = nl + 1;
@@ -247,27 +249,16 @@ inline Document parse(std::string bytes, const std::vector<Field>& fields) {
     return d;
 }
 
-inline bool file_meta(const std::wstring& path, FileMeta& out, DWORD* error = nullptr) {
-    WIN32_FILE_ATTRIBUTE_DATA a{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) {
-        DWORD e = GetLastError(); if (error) *error = e;
-        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) { out = {}; return true; }
-        return false;
-    }
-    out.exists = true;
-    out.size = (uint64_t(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
-    out.writeTime = a.ftLastWriteTime;
-    if (error) *error = ERROR_SUCCESS;
-    return true;
-}
 inline bool same_meta(const FileMeta& a, const FileMeta& b) {
     return a.exists == b.exists && (!a.exists || (a.size == b.size &&
+        a.volume == b.volume && a.indexHigh == b.indexHigh && a.indexLow == b.indexLow &&
         a.writeTime.dwLowDateTime == b.writeTime.dwLowDateTime && a.writeTime.dwHighDateTime == b.writeTime.dwHighDateTime));
 }
-inline Document read(const std::wstring& path, const std::vector<Field>& fields) {
+// Read bounded bytes and identity without parsing. Used again while the writer lock is held.
+inline Document read_raw(const std::wstring& path) {
     Document d; DWORD e = ERROR_SUCCESS;
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         e = GetLastError();
         if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
@@ -276,13 +267,15 @@ inline Document read(const std::wstring& path, const std::vector<Field>& fields)
         d.state = State::io_error; d.message = "設定ファイルを開けません (" + std::to_string(e) + ")。"; return d;
     }
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(h, &info)) {
-        e = GetLastError(); CloseHandle(h); d.state = State::io_error;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) || info.nNumberOfLinks != 1) {
+        e = ERROR_ACCESS_DENIED; CloseHandle(h); d.state = State::io_error;
         d.message = "設定ファイルを確認できません (" + std::to_string(e) + ")。"; return d;
     }
     d.meta.exists = true;
     d.meta.size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
     d.meta.writeTime = info.ftLastWriteTime;
+    d.meta.volume = info.dwVolumeSerialNumber; d.meta.indexHigh = info.nFileIndexHigh; d.meta.indexLow = info.nFileIndexLow;
     if (d.meta.size > kMaxBytes) {
         CloseHandle(h); d.state = State::invalid; d.message = "設定ファイルが 64 KiB を超えています。"; return d;
     }
@@ -296,8 +289,14 @@ inline Document read(const std::wstring& path, const std::vector<Field>& fields)
         done += n;
     }
     CloseHandle(h);
-    d = parse(std::move(bytes), fields); d.meta.exists = true;
-    d.meta.size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow; d.meta.writeTime = info.ftLastWriteTime;
+    d.state = State::ok; d.original = std::move(bytes); d.message = state_message(d.state);
+    return d;
+}
+inline Document read(const std::wstring& path, const std::vector<Field>& fields) {
+    Document raw = read_raw(path);
+    if (raw.state != State::ok) return raw;
+    Document d = parse(raw.original, fields);
+    d.meta = raw.meta; d.original = std::move(raw.original);
     return d;
 }
 
@@ -356,6 +355,25 @@ inline bool replace(const std::wstring& tempPath, const std::wstring& path, DWOR
 // ---- the one writer of a plug-in's ini: the DLL (config.set / config.reload) and the GUI both use these ----
 // A requested change: one setting to a value (defaults = false), or every setting back to its default.
 struct Change { bool defaults = false; size_t index = 0; double value = 0; };
+inline bool select_change(const std::vector<Field>& fields, const std::string& plugin, bool defaults,
+                          const std::string& key, double value, Change& change) {
+    change = {}; change.defaults = defaults; change.value = value;
+    if (defaults) return true;
+    const std::string prefix = plugin + ".";
+    if (key.compare(0, prefix.size(), prefix) != 0) return false;
+    for (size_t i = 0; i < fields.size(); ++i)
+        if (fields[i].key == key.substr(prefix.size())) { change.index = i; return true; }
+    return false;
+}
+// Append the common config.set fields to an already-open reply object.
+inline void reply_fields(json::JsonW& w, const std::string& plugin, const std::vector<Field>& fields,
+                         const Change& change, const std::vector<double>& values) {
+    if (change.defaults) {
+        w.kv("plugin", plugin).key("config").obj();
+        for (size_t i = 0; i < fields.size(); ++i) w.kv((plugin + "." + fields[i].key).c_str(), values[i]);
+        w.end();
+    } else w.kv("key", plugin + "." + fields[change.index].key).kv("value", values[change.index]).kvb("startupOnly", false);
+}
 // The planned write. ok = false: code and message are the error a config reply reports (same codes as before).
 struct Plan {
     bool ok = false;
@@ -364,7 +382,26 @@ struct Plan {
     Document document;            // the file as read; its metadata is checked again right before the replace
     std::string bytes;            // the complete new ini
 };
-enum class Commit { ok, plugin_changed, config_changed, write_failed, replace_failed };
+enum class Commit { ok, plugin_changed, config_changed, write_failed, lock_failed, replace_failed };
+struct Error { std::string code, message; };
+inline Error commit_error(Commit commit, DWORD error, bool live) {
+    if (commit == Commit::plugin_changed || commit == Commit::config_changed)
+        return { commit == Commit::plugin_changed ? "plugin_changed" : "config_changed",
+            live ? "保存中に対象または設定ファイルが変わりました。再取得してから操作してください。"
+                 : "保存中に設定ファイルが変わりました。再取得してから操作してください。" };
+    const char* action = commit == Commit::write_failed ? "一時保存" :
+                         commit == Commit::lock_failed ? "保存ロックの取得" : "置換";
+    return { "config_write_failed", std::string("設定ファイルの") + action + "に失敗しました (" + std::to_string(error) + ")。" };
+}
+inline double resolved_value(const Document& doc, const Field& field) {
+    auto it = doc.values.find(field.key);
+    return doc.state == State::ok && it != doc.values.end() ? it->second : field.def;
+}
+inline std::vector<double> resolved_values(const Document& doc, const std::vector<Field>& fields) {
+    std::vector<double> values; values.reserve(fields.size());
+    for (const Field& field : fields) values.push_back(resolved_value(doc, field));
+    return values;
+}
 
 // Pure except for reading the file: validates the change, rejects a file that was hand-edited since the running
 // values were loaded (every key but the changed one), and renders the new bytes. running has one value per field.
@@ -377,9 +414,7 @@ inline Plan plan_change(const std::wstring& path, const std::vector<Field>& fiel
     else { p.code = "unknown_key"; p.message = "設定項目が見つかりません。"; return p; }
     for (size_t i = 0; i < fields.size(); ++i) {
         const Field& f = fields[i]; const double v = running[i];
-        if (!std::isfinite(v) || v < f.min || v > f.max ||
-            (f.type == SWPLUGIN_CFG_BOOL && v != 0 && v != 1) ||
-            (f.type == SWPLUGIN_CFG_I32 && (std::floor(v) != v || v < INT32_MIN || v > INT32_MAX))) {
+        if (!valid_value(f, v)) {
             p.code = "config_invalid"; p.message = "設定値が型または範囲に合いません。"; return p;
         }
     }
@@ -390,8 +425,7 @@ inline Plan plan_change(const std::wstring& path, const std::vector<Field>& fiel
     if (!change.defaults) {   // a hand edit of another key not yet reloaded: saving the running values would undo it
         for (size_t i = 0; i < fields.size(); ++i) {
             if (i == change.index) continue;
-            auto fv = d.values.find(fields[i].key);
-            if (fv != d.values.end() && fv->second != running[i]) {
+            if (resolved_value(d, fields[i]) != running[i]) {
                 p.code = "config_stale"; p.message = "設定ファイルが手で変更されています。config.reload で読み直してから変更してください。"; return p;
             }
         }
@@ -407,17 +441,38 @@ inline Plan plan_change(const std::wstring& path, const std::vector<Field>& fiel
 inline bool write_temp(const Plan& plan, const std::wstring& path, std::wstring& tempPath, DWORD& error) {
     return atomic_write(path, plan.bytes, tempPath, error);
 }
-// Step 2, under the caller's lock if it has one: stillCurrent says the values this plan came from are still live
-// (the DLL: the plug-in slot is unchanged). The ini is replaced only when its metadata is still the one read.
-// The temporary file is removed unless the replace succeeds.
+// Persistent adjacent lock file. Opening without sharing serializes cooperating GUI/DLL writers across sessions.
+// Never delete it: deleting a lock file can create two independent locks. Access or sharing failures fail closed.
+// Directory aliases resolve to the same file. Reject reparse points and hard links on the lock itself.
+inline HANDLE open_write_lock(const std::wstring& path, DWORD& error) {
+    const std::wstring lockPath = path + L".lock";
+    HANDLE h = CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { error = GetLastError(); return h; }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) || info.nNumberOfLinks != 1) {
+        CloseHandle(h); error = ERROR_ACCESS_DENIED; return INVALID_HANDLE_VALUE;
+    }
+    error = ERROR_SUCCESS; return h;
+}
+// The caller may hold its own state lock. Never wait for another writer or perform IPC while holding this handle.
+// Re-read under the lock and compare identity, metadata and bytes. External editors do not take this lock and can
+// still race the final rename; Windows provides no conditional replace by file identity and contents.
 inline Commit replace_planned(const Plan& plan, const std::wstring& path, const std::wstring& tempPath,
                               bool stillCurrent, DWORD& error) {
     if (!stillCurrent) { DeleteFileW(tempPath.c_str()); return Commit::plugin_changed; }
-    FileMeta nowMeta{}; DWORD metaError = ERROR_SUCCESS;
-    if (!file_meta(path, nowMeta, &metaError) || !same_meta(plan.document.meta, nowMeta)) {
+    HANDLE lock = open_write_lock(path, error);
+    if (lock == INVALID_HANDLE_VALUE) { DeleteFileW(tempPath.c_str()); return Commit::lock_failed; }
+    Document now = read_raw(path);
+    if ((now.state != State::ok && now.state != State::missing) ||
+        !same_meta(plan.document.meta, now.meta) || plan.document.original != now.original) {
+        CloseHandle(lock);
         DeleteFileW(tempPath.c_str()); return Commit::config_changed;
     }
-    if (!replace(tempPath, path, error)) { DeleteFileW(tempPath.c_str()); return Commit::replace_failed; }
+    bool replaced = replace(tempPath, path, error);
+    CloseHandle(lock);
+    if (!replaced) { DeleteFileW(tempPath.c_str()); return Commit::replace_failed; }
     error = ERROR_SUCCESS; return Commit::ok;
 }
 

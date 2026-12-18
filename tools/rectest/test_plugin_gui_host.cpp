@@ -1,3 +1,5 @@
+#include "test_config_fixture.h"
+#include "test_gui_fixture.h"
 #include "../../src/gui/plugin_gui_host.h"
 #include "../../src/gui/link_state.h"
 #include <algorithm>
@@ -79,6 +81,26 @@ int failures = 0;
 void check(bool ok, const char* name) {
     if (!ok) { ++failures; std::cout << "FAIL: " << name << "\n"; }
 }
+// Keeps the IPC connection and view alive together. Callers retain explicit wait/cancel order.
+struct GuiIpcFixture {
+    FakeIpc server;
+    ipcc::Client client;
+    bool busy = false, userInput = true;
+    plugin_gui::PluginView view;
+    explicit GuiIpcFixture(ReplyMode mode) : server(mode) {}
+    bool start(const char* startLabel, const char* connectLabel) {
+        check(server.start(), startLabel);
+        if (!server.port) return false;
+        bool connected = client.connect(server.port, 300);
+        if (connectLabel) check(connected, connectLabel);
+        if (!connected) { server.cancel(); return false; }
+        return true;
+    }
+    void finish(bool cancel = false) {
+        view.shutdown(); client.close();
+        if (cancel) server.cancel(); else server.wait();
+    }
+};
 std::string item(const char* file, const char* version = "1.2.3") {
     return std::string("{\"file\":\"") + file + "\",\"id\":\"fixture\",\"name\":\"Fixture\",\"version\":\"" +
         version + "\",\"state\":\"active\",\"commands\":[\"fixture.ping\"]}";
@@ -122,174 +144,149 @@ void test_fallbacks(const std::wstring& folder) {
     }
 }
 void test_request(ReplyMode mode, const std::wstring& folder, HWND parent, const char* label) {
-    FakeIpc server(mode); check(server.start(), "fake IPC server starts");
-    if (!server.port) return;
-    ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "GUI host connects to fake IPC");
-    if (!connected) { server.cancel(); return; }
-    bool busy = false, userInput = true;
-    plugin_gui::PluginView view;
-    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "fixture view created for IPC test");
+    GuiIpcFixture fixture(mode);
+    if (!fixture.start("fake IPC server starts", "GUI host connects to fake IPC")) return;
+    check(setup_view(fixture.view, folder, "fixture.dll", &fixture.client, parent, &fixture.busy, &fixture.userInput), "fixture view created for IPC test");
     std::string request = "{\"cmd\":\"fixture.ping\"}";
     char reply[SWPLUGIN_GUI_MAX_REPLY_BYTES]{}; uint32_t replyBytes = 0;
     SwText text{ sizeof(SwText), (uint32_t)request.size(), request.data() };
-    SwResult result = view.host.call_ipc(view.host.gui_context, &text, reply, sizeof reply, &replyBytes);
+    SwResult result = fixture.view.host.call_ipc(fixture.view.host.gui_context, &text, reply, sizeof reply, &replyBytes);
     if (mode == ReplyMode::echo) {
         check(result == SWPLUGIN_OK && replyBytes != 0, "matching response accepted");
-        check(server.request.find("\"expectedInstance\":\"instance-123\"") != std::string::npos &&
-            server.request.find("\"expectedPlugin\":\"fixture\"") != std::string::npos &&
-            server.request.find("\"expectedPluginVersion\":\"1.2.3\"") != std::string::npos,
+        check(fixture.server.request.find("\"expectedInstance\":\"instance-123\"") != std::string::npos &&
+            fixture.server.request.find("\"expectedPlugin\":\"fixture\"") != std::string::npos &&
+            fixture.server.request.find("\"expectedPluginVersion\":\"1.2.3\"") != std::string::npos,
             "host attaches instance, id, and version scope");
-        check(server.requestCount == 1, "valid GUI request sent once");
+        check(fixture.server.requestCount == 1, "valid GUI request sent once");
         char smallReply[16]{}; uint32_t smallBytes = 0;
-        check(view.host.call_ipc(view.host.gui_context, &text, smallReply, sizeof smallReply, &smallBytes) == SWPLUGIN_E_INVALID &&
-            server.requestCount == 1 && smallBytes == 0,
+        check(fixture.view.host.call_ipc(fixture.view.host.gui_context, &text, smallReply, sizeof smallReply, &smallBytes) == SWPLUGIN_E_INVALID &&
+            fixture.server.requestCount == 1 && smallBytes == 0,
             "a reply buffer smaller than SWPLUGIN_GUI_MAX_REPLY_BYTES is refused before any request is sent");
         std::string duplicate = "{\"cmd\":\"fixture.ping\",\"cmd\":\"fixture.ping\"}";
         SwText duplicateText{ sizeof(SwText), (uint32_t)duplicate.size(), duplicate.data() };
-        check(view.host.call_ipc(view.host.gui_context, &duplicateText, reply, sizeof reply, &replyBytes) == SWPLUGIN_E_INVALID,
+        check(fixture.view.host.call_ipc(fixture.view.host.gui_context, &duplicateText, reply, sizeof reply, &replyBytes) == SWPLUGIN_E_INVALID,
             "duplicate request fields rejected");
         std::string unknown = "{\"cmd\":\"fixture.unknown\"}";
         SwText unknownText{ sizeof(SwText), (uint32_t)unknown.size(), unknown.data() };
-        check(view.host.call_ipc(view.host.gui_context, &unknownText, reply, sizeof reply, &replyBytes) == SWPLUGIN_GUI_E_STALE,
+        check(fixture.view.host.call_ipc(fixture.view.host.gui_context, &unknownText, reply, sizeof reply, &replyBytes) == SWPLUGIN_GUI_E_STALE,
             "unowned command rejected");
-        busy = true;
-        check(view.host.call_ipc(view.host.gui_context, &text, reply, sizeof reply, &replyBytes) == SWPLUGIN_GUI_E_BUSY,
+        fixture.busy = true;
+        check(fixture.view.host.call_ipc(fixture.view.host.gui_context, &text, reply, sizeof reply, &replyBytes) == SWPLUGIN_GUI_E_BUSY,
             "shared IPC gate rejects a concurrent request");
-        busy = false;
-        userInput = false;
-        check(view.host.call_ipc(view.host.gui_context, &text, reply, sizeof reply, &replyBytes) == SWPLUGIN_GUI_E_DISCONNECTED,
+        fixture.busy = false;
+        fixture.userInput = false;
+        check(fixture.view.host.call_ipc(fixture.view.host.gui_context, &text, reply, sizeof reply, &replyBytes) == SWPLUGIN_GUI_E_DISCONNECTED,
             "background callback cannot issue a request");
-        userInput = true;
+        fixture.userInput = true;
         std::string forged = "{\"cmd\":\"fixture.ping\",\"id\":\"self\"}";
         SwText forgedText{ sizeof(SwText), (uint32_t)forged.size(), forged.data() };
-        check(view.host.call_ipc(view.host.gui_context, &forgedText, reply, sizeof reply, &replyBytes) == SWPLUGIN_GUI_E_STALE,
+        check(fixture.view.host.call_ipc(fixture.view.host.gui_context, &forgedText, reply, sizeof reply, &replyBytes) == SWPLUGIN_GUI_E_STALE,
             "plugin supplied request id rejected");
-        check(server.requestCount == 1, "rejected request not sent");
+        check(fixture.server.requestCount == 1, "rejected request not sent");
     } else {
-        check(result == SWPLUGIN_GUI_E_TRANSPORT && view.needs_disconnect() && !client.connected(), label);
-        server.wait(); check(server.requestCount == 1, "timeout or wrong response is not resent");
+        check(result == SWPLUGIN_GUI_E_TRANSPORT && fixture.view.needs_disconnect() && !fixture.client.connected(), label);
+        fixture.server.wait(); check(fixture.server.requestCount == 1, "timeout or wrong response is not resent");
     }
-    view.shutdown(); client.close(); server.wait();
+    fixture.finish();
 }
 
 // The plug-in's own INI (plugins\fixture.ini in the test folder). Each config test starts without it.
 std::wstring fixture_ini(const std::wstring& folder) { return folder + L"\\fixture.ini"; }
 void remove_fixture_ini(const std::wstring& folder) { DeleteFileW(fixture_ini(folder).c_str()); }
-std::string read_text_file(const std::wstring& path) {
-    std::ifstream in(path, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+std::string read_text_file(const std::wstring& path) { return test_config::read(path); }
+// Config cases clear the INI only after the IPC connection succeeds.
+bool open_config_view(GuiIpcFixture& f, const std::wstring& folder, HWND parent, const char* file,
+                      const char* start, const char* connect, const char* viewLabel) {
+    if (!f.start(start, connect)) return false;
+    remove_fixture_ini(folder);
+    check(setup_view(f.view, folder, file, &f.client, parent, &f.busy, &f.userInput), viewLabel);
+    return true;
+}
+void finish_config_view(GuiIpcFixture& f, const std::wstring& folder, bool cancel = false) {
+    f.finish(cancel); remove_fixture_ini(folder);
 }
 // One config request through the real GUI path (PluginView::do_call via host.call_ipc).
 std::string send_config(plugin_gui::PluginView& view, const std::string& request, SwResult& result) {
-    std::vector<char> reply(SWPLUGIN_GUI_MAX_REPLY_BYTES); uint32_t replyBytes = 0;
-    SwText text{ sizeof(SwText), (uint32_t)request.size(), request.data() };
-    result = view.host.call_ipc(view.host.gui_context, &text, reply.data(), (uint32_t)reply.size(), &replyBytes);
-    return result == SWPLUGIN_OK ? std::string(reply.data(), replyBytes) : std::string();
+    std::string reply; result = test_config::gui_call(view, request, reply); return reply;
 }
 
 // The screen saves config.set itself: the INI is written and a connected server is asked to re-read it.
 void test_config_request(const std::wstring& folder, HWND parent) {
-    FakeIpc server(ReplyMode::echo); check(server.start(), "config fake IPC server starts");
-    if (!server.port) return;
-    ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "config request connects");
-    if (!connected) { server.cancel(); return; }
-    bool busy = false, userInput = true;
-    plugin_gui::PluginView view;
-    remove_fixture_ini(folder);
-    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "config request view created");
+    GuiIpcFixture fixture(ReplyMode::echo);
+    if (!open_config_view(fixture, folder, parent, "fixture.dll",
+                          "config fake IPC server starts", "config request connects", "config request view created")) return;
     SwResult result = SWPLUGIN_E_INTERNAL;
-    std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+    std::string reply = send_config(fixture.view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
     check(result == SWPLUGIN_OK && reply.find("\"ok\":true") != std::string::npos && reply.find("\"reloaded\":true") != std::string::npos,
         "config.set with a server saves and reports the reload");
-    check(server.request.find("\"cmd\":\"config.reload\"") != std::string::npos && server.request.find("\"plugin\":\"fixture\"") != std::string::npos,
+    check(fixture.server.request.find("\"cmd\":\"config.reload\"") != std::string::npos && fixture.server.request.find("\"plugin\":\"fixture\"") != std::string::npos,
         "server receives config.reload for this plug-in only");
-    check(server.request.find("config.set") == std::string::npos, "config.set is not forwarded to the server");
+    check(fixture.server.request.find("config.set") == std::string::npos, "config.set is not forwarded to the server");
     check(read_text_file(fixture_ini(folder)).find("enabled = 0") != std::string::npos, "the plug-in's INI holds the new value");
-    view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+    finish_config_view(fixture, folder);
 }
 
 // A screen DLL of a newer patch (1.2.4 against the server's 1.2.3) opens the screen. With the same settings table it
 // saves; when the patch changed a default (against the rule), the save is refused and the INI is not written.
 void test_patch_screen_saves(const std::wstring& folder, HWND parent) {
     {
-        FakeIpc server(ReplyMode::echo); check(server.start(), "patch-save IPC server starts");
-        if (!server.port) return;
-        ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "patch-save request connects");
-        if (!connected) { server.cancel(); return; }
-        bool busy = false, userInput = true;
-        plugin_gui::PluginView view;
-        remove_fixture_ini(folder);
-        check(setup_view(view, folder, "newer_patch.dll", &client, parent, &busy, &userInput), "newer patch view created");
+        GuiIpcFixture fixture(ReplyMode::echo);
+            if (!open_config_view(fixture, folder, parent, "newer_patch.dll",
+                              "patch-save IPC server starts", "patch-save request connects", "newer patch view created")) return;
         SwResult result = SWPLUGIN_E_INTERNAL;
-        std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+        std::string reply = send_config(fixture.view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
         check(result == SWPLUGIN_OK && reply.find("\"ok\":true") != std::string::npos, "a newer patch with the same settings table saves");
         check(read_text_file(fixture_ini(folder)).find("enabled = 0") != std::string::npos, "the newer patch's save reaches the INI");
-        view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+        finish_config_view(fixture, folder);
     }
     {
-        FakeIpc server(ReplyMode::echo); check(server.start(), "changed-table IPC server starts");
-        if (!server.port) return;
-        ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "changed-table request connects");
-        if (!connected) { server.cancel(); return; }
-        bool busy = false, userInput = true;
-        plugin_gui::PluginView view;
-        remove_fixture_ini(folder);
-        check(setup_view(view, folder, "patch_changed_table.dll", &client, parent, &busy, &userInput), "changed-table patch view created");
+        GuiIpcFixture fixture(ReplyMode::echo);
+            if (!open_config_view(fixture, folder, parent, "patch_changed_table.dll",
+                              "changed-table IPC server starts", "changed-table request connects", "changed-table patch view created")) return;
         SwResult result = SWPLUGIN_E_INTERNAL;
-        std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+        std::string reply = send_config(fixture.view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
         check(result == SWPLUGIN_OK && reply.find("\"error\":\"config_table_mismatch\"") != std::string::npos,
             "a patch whose settings table differs from the server's is refused");
-        reply = send_config(view, "{\"cmd\":\"config.set\",\"plugin\":\"fixture\",\"defaults\":true}", result);
+        reply = send_config(fixture.view, "{\"cmd\":\"config.set\",\"plugin\":\"fixture\",\"defaults\":true}", result);
         check(result == SWPLUGIN_OK && reply.find("\"error\":\"config_table_mismatch\"") != std::string::npos,
             "its 既定に戻す is refused too");
         check(GetFileAttributesW(fixture_ini(folder).c_str()) == INVALID_FILE_ATTRIBUTES, "the refused saves write no INI");
-        check(server.request.empty(), "the refused saves send nothing to the server");
-        view.shutdown(); client.close(); server.cancel(); remove_fixture_ini(folder);
+        check(fixture.server.request.empty(), "the refused saves send nothing to the server");
+        finish_config_view(fixture, folder, true);
     }
 }
 
 // Two saves in a row before the next poll (the 確定 button sends each unsent setting): the second save must compare the
 // file with the first save's values, not with the snapshot taken before it, or it refuses itself as a hand edit.
 void test_config_two_saves(const std::wstring& folder, HWND parent) {
-    FakeIpc server(ReplyMode::echo); server.expected = 2;
-    check(server.start(), "two-save IPC server starts");
-    if (!server.port) return;
-    ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "two-save request connects");
-    if (!connected) { server.cancel(); return; }
-    bool busy = false, userInput = true;
-    plugin_gui::PluginView view;
-    remove_fixture_ini(folder);
-    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "two-save view created");
+    GuiIpcFixture fixture(ReplyMode::echo); fixture.server.expected = 2;
+    if (!open_config_view(fixture, folder, parent, "fixture.dll",
+                          "two-save IPC server starts", "two-save request connects", "two-save view created")) return;
     SwResult first = SWPLUGIN_E_INTERNAL, second = SWPLUGIN_E_INTERNAL;
-    const std::string a = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", first);
-    const std::string b = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.level\",\"value\":7}", second);
+    const std::string a = send_config(fixture.view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", first);
+    const std::string b = send_config(fixture.view, "{\"cmd\":\"config.set\",\"key\":\"fixture.level\",\"value\":7}", second);
     check(first == SWPLUGIN_OK && a.find("\"reloaded\":true") != std::string::npos, "first of two saves is saved and re-read");
     check(second == SWPLUGIN_OK && b.find("\"ok\":true") != std::string::npos && b.find("\"reloaded\":true") != std::string::npos,
         "second save before the next poll is not refused as a hand edit");
     const std::string text = read_text_file(fixture_ini(folder));
     check(text.find("enabled = 0") != std::string::npos && text.find("level = 7") != std::string::npos,
         "the INI holds both saved values");
-    view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+    finish_config_view(fixture, folder);
 }
 
 // A failed re-read (here: the server answers after the 200 ms limit) does not undo the saved INI: the reply is
 // still ok, with reloaded:false.
 void test_config_reload_failure(const std::wstring& folder, HWND parent) {
-    FakeIpc server(ReplyMode::delay); check(server.start(), "reload-failure IPC server starts");
-    if (!server.port) return;
-    ipcc::Client client; bool connected = client.connect(server.port, 300);
-    if (!connected) { server.cancel(); return; }
-    bool busy = false, userInput = true;
-    plugin_gui::PluginView view;
-    remove_fixture_ini(folder);
-    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "reload-failure view created");
-    view.set_visible(true);
+    GuiIpcFixture fixture(ReplyMode::delay);
+    if (!open_config_view(fixture, folder, parent, "fixture.dll",
+                          "reload-failure IPC server starts", nullptr, "reload-failure view created")) return;
+    fixture.view.set_visible(true);
     SwResult result = SWPLUGIN_E_INTERNAL;
-    std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+    std::string reply = send_config(fixture.view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
     check(result == SWPLUGIN_OK && reply.find("\"reloaded\":false") != std::string::npos,
         "failed re-read after a saved INI still reports ok");
     check(read_text_file(fixture_ini(folder)).find("enabled = 0") != std::string::npos, "INI saved even though the re-read failed");
-    view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+    finish_config_view(fixture, folder);
 }
 
 // Without a server (or with the server stopped) the screen saves the same INI itself; the DLL is not needed.
@@ -403,7 +400,7 @@ void test_invalid_ids(const std::wstring& folder) {
         target.iniPath = plugin_gui::ini_path(folder, c.id);   // empty for an invalid id
         target.plugin = c.id; target.fields = { { "enabled", SWPLUGIN_CFG_BOOL, 1, 0, 1 } }; target.running = { 1 };
         std::string reply = plugin_gui::save_config(target, false, std::string(c.id) + ".enabled", 0);
-        bool saved = false; json::get_bool(reply.c_str(), "ok", saved);
+        bool saved = test_config::ok(reply);
         check(!saved, "saving for an invalid id is refused");
         check(GetFileAttributesW(iniPath.c_str()) == INVALID_FILE_ATTRIBUTES, "no INI is written for an invalid id");
         DeleteFileW(iniPath.c_str());
@@ -455,44 +452,39 @@ void test_retry_backoff() {
 // connection. The round that gets the reload confirmed empties the store. The fake server fails the first 3 reloads on one
 // connection (4 requests in all).
 void test_retry_while_connected(const std::wstring& folder, HWND parent) {
-    FakeIpc server(ReplyMode::fail_reloads); server.failReloads = 3; server.expected = 4;
-    check(server.start(), "retry IPC server starts");
-    if (!server.port) return;
-    ipcc::Client client; bool connected = client.connect(server.port, 300); check(connected, "retry client connects");
-    if (!connected) { server.cancel(); return; }
-    bool busy = false, userInput = true;
-    plugin_gui::PluginView view;
+    GuiIpcFixture fixture(ReplyMode::fail_reloads); fixture.server.failReloads = 3; fixture.server.expected = 4;
+    if (!fixture.start("retry IPC server starts", "retry client connects")) return;
     plugin_gui::PendingStore store;
     plugin_gui::RetryBackoff backoff;
     remove_fixture_ini(folder);
-    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "retry view created");
-    view.set_pending_store(&store);
-    view.set_visible(true);
+    check(setup_view(fixture.view, folder, "fixture.dll", &fixture.client, parent, &fixture.busy, &fixture.userInput), "retry view created");
+    fixture.view.set_pending_store(&store);
+    fixture.view.set_visible(true);
     SwResult result = SWPLUGIN_E_INTERNAL;
-    std::string reply = send_config(view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
+    std::string reply = send_config(fixture.view, "{\"cmd\":\"config.set\",\"key\":\"fixture.enabled\",\"value\":0}", result);
     check(result == SWPLUGIN_OK && reply.find("\"reloaded\":false") != std::string::npos, "failed reload still saves the INI");
-    check(store.count("fixture") == 1 && server.reloadCount == 1, "the failed reload leaves the save unconfirmed");
-    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, false, false, backoff, 0) == 0 &&
-          server.reloadCount == 1, "no retry while the server's folder is not confirmed");
-    busy = true;
-    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 0) == 0 &&
-          server.reloadCount == 1, "no retry while another request is in flight");
-    busy = false;
-    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 0) == 1 &&
-          server.reloadCount == 2 && store.count("fixture") == 1, "the first round re-sends the save (fails again)");
-    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 999) == 0 &&
-          server.reloadCount == 2, "no round before the 1 s wait is over");
-    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, true, backoff, 999) == 1 &&
-          server.reloadCount == 3, "a new connection retries at once, even inside the wait (fails again)");
-    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 1998) == 0 &&
-          server.reloadCount == 3, "the wait after that round is 1 s again, not less");
-    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 1999) == 1 &&
-          server.reloadCount == 4, "the round after the wait is sent");
+    check(store.count("fixture") == 1 && fixture.server.reloadCount == 1, "the failed reload leaves the save unconfirmed");
+    check(plugin_gui::retry_connected(store, fixture.client, "instance-123", folder, &fixture.busy, false, false, backoff, 0) == 0 &&
+          fixture.server.reloadCount == 1, "no retry while the server's folder is not confirmed");
+    fixture.busy = true;
+    check(plugin_gui::retry_connected(store, fixture.client, "instance-123", folder, &fixture.busy, true, false, backoff, 0) == 0 &&
+          fixture.server.reloadCount == 1, "no retry while another request is in flight");
+    fixture.busy = false;
+    check(plugin_gui::retry_connected(store, fixture.client, "instance-123", folder, &fixture.busy, true, false, backoff, 0) == 1 &&
+          fixture.server.reloadCount == 2 && store.count("fixture") == 1, "the first round re-sends the save (fails again)");
+    check(plugin_gui::retry_connected(store, fixture.client, "instance-123", folder, &fixture.busy, true, false, backoff, 999) == 0 &&
+          fixture.server.reloadCount == 2, "no round before the 1 s wait is over");
+    check(plugin_gui::retry_connected(store, fixture.client, "instance-123", folder, &fixture.busy, true, true, backoff, 999) == 1 &&
+          fixture.server.reloadCount == 3, "a new connection retries at once, even inside the wait (fails again)");
+    check(plugin_gui::retry_connected(store, fixture.client, "instance-123", folder, &fixture.busy, true, false, backoff, 1998) == 0 &&
+          fixture.server.reloadCount == 3, "the wait after that round is 1 s again, not less");
+    check(plugin_gui::retry_connected(store, fixture.client, "instance-123", folder, &fixture.busy, true, false, backoff, 1999) == 1 &&
+          fixture.server.reloadCount == 4, "the round after the wait is sent");
     check(store.empty() && backoff.failures == 0, "a confirmed reload empties the store and starts the wait again");
-    check(plugin_gui::retry_connected(store, client, "instance-123", folder, &busy, true, false, backoff, 5000) == 0 &&
-          server.reloadCount == 4, "nothing pending: nothing is sent");
-    check(server.request.find("\"plugin\":\"fixture\"") != std::string::npos, "the retried request names this plug-in");
-    view.shutdown(); client.close(); server.wait(); remove_fixture_ini(folder);
+    check(plugin_gui::retry_connected(store, fixture.client, "instance-123", folder, &fixture.busy, true, false, backoff, 5000) == 0 &&
+          fixture.server.reloadCount == 4, "nothing pending: nothing is sent");
+    check(fixture.server.request.find("\"plugin\":\"fixture\"") != std::string::npos, "the retried request names this plug-in");
+    finish_config_view(fixture, folder);
 }
 
 void test_lifecycle(const std::wstring& folder, HWND parent, const std::string& tracePath, DWORD threadId) {
@@ -550,31 +542,25 @@ bool fake_ask(HWND, const std::wstring& message) {
     return g_askAnswer;
 }
 void test_confirm(const std::wstring& folder, HWND parent) {
-    FakeIpc server(ReplyMode::echo);
-    check(server.start(), "fake IPC server starts for the question test");
-    if (!server.port) return;
-    ipcc::Client client; bool connected = client.connect(server.port, 300);
-    check(connected, "GUI host connects for the question test");
-    if (!connected) { server.cancel(); return; }
-    bool busy = false, userInput = true;
-    plugin_gui::PluginView view;
-    check(setup_view(view, folder, "fixture.dll", &client, parent, &busy, &userInput), "fixture view created for the question test");
+    GuiIpcFixture fixture(ReplyMode::echo);
+    if (!fixture.start("fake IPC server starts for the question test", "GUI host connects for the question test")) return;
+    check(setup_view(fixture.view, folder, "fixture.dll", &fixture.client, parent, &fixture.busy, &fixture.userInput), "fixture view created for the question test");
     plugin_gui::PollGate gate;
     bool refreshFlag = false;
-    view.gate = &gate; view.askUser = fake_ask; g_askGate = &gate; g_askView = &view;
-    view.topWindow = parent; view.refreshPending = &refreshFlag; view.refreshMessage = WM_APP + 73;
+    fixture.view.gate = &gate; fixture.view.askUser = fake_ask; g_askGate = &gate; g_askView = &fixture.view;
+    fixture.view.topWindow = parent; fixture.view.refreshPending = &refreshFlag; fixture.view.refreshMessage = WM_APP + 73;
     const std::string question = u8"すべての設定を既定の値に戻します。よろしいですか？";
     SwText text{ sizeof(SwText), (uint32_t)question.size(), question.c_str() };
     uint32_t accepted = 7;
-    auto ask = [&](const SwText* t) { return view.host.confirm(view.host.gui_context, t, &accepted); };
-    check(view.host.confirm != nullptr && view.host.size == sizeof(SwPluginGuiHost), "the host offers the question at its full size");
+    auto ask = [&](const SwText* t) { return fixture.view.host.confirm(fixture.view.host.gui_context, t, &accepted); };
+    check(fixture.view.host.confirm != nullptr && fixture.view.host.size == sizeof(SwPluginGuiHost), "the host offers the question at its full size");
 
     // はい: the answer comes back; the poll was refused while the question was open; one refresh is posted afterwards.
     g_askCalls = 0; g_askAnswer = true; g_pollHeldInside = false;
     check(ask(&text) == SWPLUGIN_OK && accepted == 1 && g_askCalls == 1, "はい returns 1");
     check(g_question == L"すべての設定を既定の値に戻します。よろしいですか？", "the question text reaches the dialog");
     check(g_pollHeldInside, "the GUI's poll is refused while the question is open");
-    check(g_ipcInside == SWPLUGIN_GUI_E_BUSY && server.requestCount == 0, "the screen's own IPC is refused while the question is open");
+    check(g_ipcInside == SWPLUGIN_GUI_E_BUSY && fixture.server.requestCount == 0, "the screen's own IPC is refused while the question is open");
     check(!gate.confirming && !gate.deferred && gate.allow(), "the gate is open again after the question");
     MSG posted{};
     check(refreshFlag && PeekMessageW(&posted, parent, WM_APP + 73, WM_APP + 73, PM_REMOVE) && !PeekMessageW(&posted, parent, WM_APP + 73, WM_APP + 73, PM_REMOVE),
@@ -597,15 +583,15 @@ void test_confirm(const std::wstring& folder, HWND parent) {
     check(ask(&text) == SWPLUGIN_OK && accepted == 0 && g_askCalls == 1, "いいえ returns 0");
 
     // No question without the player's own input, from a hidden screen, without a gate, or while one is open.
-    g_askCalls = 0; userInput = false; accepted = 7;
+    g_askCalls = 0; fixture.userInput = false; accepted = 7;
     check(ask(&text) == SWPLUGIN_GUI_E_DISCONNECTED && accepted == 0 && g_askCalls == 0, "no question outside the player's input");
-    userInput = true;
-    view.set_visible(false);
+    fixture.userInput = true;
+    fixture.view.set_visible(false);
     check(ask(&text) == SWPLUGIN_GUI_E_DISCONNECTED && g_askCalls == 0, "no question from a hidden screen");
-    view.set_visible(true);
-    view.gate = nullptr;
+    fixture.view.set_visible(true);
+    fixture.view.gate = nullptr;
     check(ask(&text) == SWPLUGIN_GUI_E_DISCONNECTED && g_askCalls == 0, "no question without the GUI's poll gate");
-    view.gate = &gate;
+    fixture.view.gate = &gate;
     gate.confirming = true;
     check(ask(&text) == SWPLUGIN_GUI_E_BUSY && g_askCalls == 0, "a second question while one is open is refused");
     gate.confirming = false;
@@ -618,11 +604,11 @@ void test_confirm(const std::wstring& folder, HWND parent) {
     std::string request = "{\"cmd\":\"fixture.ping\"}";
     char reply[SWPLUGIN_GUI_MAX_REPLY_BYTES]{}; uint32_t replyBytes = 0;
     SwText req{ sizeof(SwText), (uint32_t)request.size(), request.data() };
-    check(view.host.call_ipc(view.host.gui_context, &req, reply, sizeof reply, &replyBytes) == SWPLUGIN_OK && replyBytes != 0,
+    check(fixture.view.host.call_ipc(fixture.view.host.gui_context, &req, reply, sizeof reply, &replyBytes) == SWPLUGIN_OK && replyBytes != 0,
         "the send after はい is accepted by the input gate");
-    check(server.requestCount == 1, "the send after はい reaches the server once");
+    check(fixture.server.requestCount == 1, "the send after はい reaches the server once");
     while (PeekMessageW(&posted, parent, WM_APP + 73, WM_APP + 73, PM_REMOVE)) {}
-    view.shutdown(); client.close(); server.wait();
+    fixture.finish();
 }
 
 int main(int argc, char** argv) {

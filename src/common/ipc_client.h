@@ -7,7 +7,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <string>
-#include "json.h"
+#include "ipc_command.h"
 #pragma comment(lib, "ws2_32.lib")
 
 namespace ipcc {
@@ -107,8 +107,7 @@ struct Client {
     }
     // Convenience: {"cmd":"x"} with optional extra raw fields ("\"key\":\"v\"").
     std::string cmd(const char* name, const std::string& extra = "") {
-        std::string req = std::string("{\"cmd\":\"") + name + "\"" + (extra.empty() ? "" : "," + extra) + "}";
-        return call(req);
+        return call(make_request(name, extra));
     }
 };
 

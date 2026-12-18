@@ -254,8 +254,8 @@ int main(int argc, char** argv) {
         if (v == "set") {
             if (rest < 3) { usage(); return 1; }
             std::string key = arg(1); double val = atof(arg(2));
-            char extra[256]; snprintf(extra, sizeof extra, "\"key\":\"%s\",\"value\":%g", key.c_str(), val);
-            r = run("config.set", extra); if (r.empty() || !ok_of(r)) return 1;
+            r = run(ipcc::command_name(ipcc::Command::configSet), ipcc::config_value_fields(key, val));
+            if (r.empty() || !ok_of(r)) return 1;
             bool so = false; json::get_bool(r.c_str(), "startupOnly", so);
             if (!g_json) printf("%s = %g%s\n", key.c_str(), N(r.c_str(), "value"), so ? "  (startup-only: takes effect after restart; use 'config save')" : "");
             return 0;

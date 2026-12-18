@@ -20,6 +20,7 @@
 #include <vector>
 #include "../common/version.h"
 #include "../common/json.h"
+#include "../common/ipc_command.h"
 #include "../common/u8path.h"
 #include "steam_min.h"
 #include "rec.h"
@@ -1028,89 +1029,43 @@ struct PluginReloadPlan {
     std::vector<size_t> changed;
     bool apply = false;
 };
+// Caller holds g_cs while copying the slot and its current settings.
+static PluginConfigSnapshot snapshot_config_locked(pluginloader::Manager* manager, pluginhost::Slot* slot) {
+    PluginConfigSnapshot s;
+    s.manager = manager; s.slot = slot; s.id = slot->meta.id; s.generation = slot->generation;
+    s.path = ConfigRootLocked() + L"\\plugins\\" + pluginloader::utf16(s.id) + L".ini";
+    s.fields = manager->host.config_fields(*slot); s.values = manager->host.config_values(*slot);
+    return s;
+}
 static bool plugin_config_snapshot(const std::string& id, PluginConfigSnapshot& out) {
     EnterCriticalSection(&g_cs);
-    if (!g_plugins) { LeaveCriticalSection(&g_cs); return false; }
-    pluginhost::Slot* slot = nullptr;
-    for (auto& p : g_plugins->host.slots) if (p->active && p->meta.id == id) { slot = p.get(); break; }
-    if (!slot) { LeaveCriticalSection(&g_cs); return false; }
-    out.manager = g_plugins.get(); out.slot = slot; out.id = id; out.generation = slot->generation;
-    out.path = ConfigRootLocked() + L"\\plugins\\" + pluginloader::utf16(id) + L".ini";
-    out.fields = g_plugins->host.config_fields(*slot); out.values = g_plugins->host.config_values(*slot);
-    LeaveCriticalSection(&g_cs); return true;
+    bool found = false;
+    if (g_plugins) for (auto& p : g_plugins->host.slots) if (p->active && p->meta.id == id) {
+        out = snapshot_config_locked(g_plugins.get(), p.get()); found = true; break;
+    }
+    LeaveCriticalSection(&g_cs); return found;
 }
 static void append_ipc_id(json::JsonW& w, const std::string& line) {
     std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);
 }
-struct GuiScope {
-    bool enabled = false;
-    std::string id, instance, plugin, version;
-};
-static bool mentions_gui_scope(const std::string& line) {
-    return json::find_value(line.c_str(), "expectedInstance") != nullptr ||
-        json::find_value(line.c_str(), "expectedPlugin") != nullptr ||
-        json::find_value(line.c_str(), "expectedPluginVersion") != nullptr;
+static void append_ipc_id(json::JsonW& w, const std::string& line, const ipcc::Scope& scope) {
+    if (scope.enabled) w.kv("id", scope.id); else append_ipc_id(w, line);
 }
-static bool read_gui_scope(const std::string& line, GuiScope& scope) {
-    std::vector<json::ObjectField> fields;
-    if (!json::scan_object(line, fields)) {
-        scope.enabled = mentions_gui_scope(line);
-        return !scope.enabled;
-    }
-    for (const json::ObjectField& field : fields) {
-        if (field.name == "expectedInstance" || field.name == "expectedPlugin" || field.name == "expectedPluginVersion") {
-            scope.enabled = true; break;
-        }
-    }
-    if (!scope.enabled) return true;
-    if (!json::get_str(line.c_str(), "id", scope.id) || scope.id.empty() || scope.id.size() > 128 ||
-        !json::get_str(line.c_str(), "expectedInstance", scope.instance) || scope.instance.empty() ||
-        !json::get_str(line.c_str(), "expectedPlugin", scope.plugin) || scope.plugin.empty() ||
-        !json::get_str(line.c_str(), "expectedPluginVersion", scope.version) || scope.version.empty()) return false;
-    return true;
-}
-static std::string scope_error(const GuiScope& scope, const char* error = "stale_plugin") {
+static std::string scope_error(const ipcc::Scope& scope, const char* error = "stale_plugin") {
     json::JsonW w; w.obj().kvb("ok", false);
     if (!scope.id.empty()) w.kv("id", scope.id);
     w.kv("instance", g_instance).kv("error", error).end(); return w.out;
 }
-static std::string decorate_gui_reply(const std::string& reply, const GuiScope& scope) {
+static std::string decorate_gui_reply(const std::string& reply, const ipcc::Scope& scope) {
     if (!scope.enabled) return reply;
-    std::vector<json::ObjectField> fields;
-    if (!json::scan_object(reply, fields)) return scope_error(scope);
-    std::string replyId, instance;
-    const bool hasId = json::get_str(reply.c_str(), "id", replyId);
-    const bool hasInstance = json::get_str(reply.c_str(), "instance", instance);
-    if ((hasId && replyId != scope.id) || (hasInstance && instance != g_instance)) return scope_error(scope);
-    size_t end = reply.find_last_not_of(" \t\r\n");
-    if (end == std::string::npos || reply[end] != '}') return scope_error(scope);
-    std::string out = reply.substr(0, end);
-    if (!hasId) { std::string escaped; json::escape_into(escaped, scope.id.c_str()); out += ",\"id\":\"" + escaped + "\""; }
-    if (!hasInstance) { std::string escaped; json::escape_into(escaped, g_instance.c_str()); out += ",\"instance\":\"" + escaped + "\""; }
-    out += '}'; return out;
+    std::string out;
+    return ipcc::correlate_reply(reply, scope, out) ? out : scope_error(scope);
 }
-static bool raw_string(const std::string* raw, std::string& value) {
-    if (!raw) return false;
-    std::string wrapped = "{\"v\":" + *raw + "}";
-    return json::get_str(wrapped.c_str(), "v", value);
-}
-static bool raw_bool(const std::string* raw, bool& value) {
-    if (!raw) return false;
-    std::string wrapped = "{\"v\":" + *raw + "}";
-    return json::get_bool(wrapped.c_str(), "v", value);
-}
-static bool raw_number(const std::string* raw) {
-    if (!raw) return false;
-    std::string wrapped = "{\"v\":" + *raw + "}"; double value = 0;
-    return json::get_num(wrapped.c_str(), "v", value) && std::isfinite(value);
-}
-static bool valid_gui_scope(const std::string& line, const std::string& command, const GuiScope& scope) {
+static bool valid_gui_scope(const std::vector<json::ObjectField>& fields, const std::string& command, const ipcc::Scope& scope) {
     if (!scope.enabled) return true;
     if (scope.instance != g_instance) return false;
-    std::vector<json::ObjectField> fields;
-    if (!json::scan_object(line, fields)) return false;
-    auto required = [&](const char* name) { return json::object_value(fields, name) != nullptr; };
-    if (!required("id") || !required("expectedInstance") || !required("expectedPlugin") || !required("expectedPluginVersion")) return false;
+    const ipcc::Command operation = ipcc::command_for(command);
+    if (operation != ipcc::Command::plugin && operation != ipcc::Command::configSet) return false;
     pluginhost::Slot* owner = nullptr;
     EnterCriticalSection(&g_cs);
     if (g_plugins) {
@@ -1120,51 +1075,31 @@ static bool valid_gui_scope(const std::string& line, const std::string& command,
             }
     }
     bool valid = false;
-    if (owner && command == "config.set") {
-        auto cmdRaw = json::object_value(fields, "cmd"); std::string requestCommand;
-        if (raw_string(cmdRaw, requestCommand) && requestCommand == command) {
-            std::string key, plugin; bool defaults = false;
-            const std::string* keyRaw = json::object_value(fields, "key");
-            const std::string* valueRaw = json::object_value(fields, "value");
-            const std::string* pluginRaw = json::object_value(fields, "plugin");
-            const std::string* defaultsRaw = json::object_value(fields, "defaults");
-            if (keyRaw && valueRaw && !pluginRaw && !defaultsRaw && fields.size() == 7 && raw_string(keyRaw, key) && raw_number(valueRaw)) {
-                const std::string prefix = scope.plugin + ".";
-                if (key.compare(0, prefix.size(), prefix) == 0) {
-                    std::string local = key.substr(prefix.size());
-                    for (const pluginhost::ConfigValue& cfg : owner->configs) if (cfg.key == local) { valid = true; break; }
-                }
-            } else if (!keyRaw && !valueRaw && pluginRaw && defaultsRaw && fields.size() == 7 && *defaultsRaw == "true" &&
-                raw_string(pluginRaw, plugin) && plugin == scope.plugin && raw_bool(defaultsRaw, defaults)) valid = defaults;
-            // A scoped config operation may contain only its operation fields and the four host fields.
-            for (const json::ObjectField& f : fields) {
-                if (f.name != "cmd" && f.name != "id" && f.name != "expectedInstance" &&
-                    f.name != "expectedPlugin" && f.name != "expectedPluginVersion" &&
-                    f.name != "key" && f.name != "value" && f.name != "plugin" && f.name != "defaults") valid = false;
-            }
+    if (owner && operation == ipcc::Command::configSet) {
+        const ipcc::ConfigSet args = ipcc::ConfigSet::strict(fields, true);
+        if (args.valid && args.form == ipcc::ConfigSet::Form::defaults) valid = args.plugin == scope.plugin;
+        else if (args.valid && args.key.compare(0, scope.plugin.size() + 1, scope.plugin + ".") == 0) {
+            const std::string local = args.key.substr(scope.plugin.size() + 1);
+            for (const auto& cfg : owner->configs) if (cfg.key == local) { valid = true; break; }
         }
-    } else if (owner && command != "config.set") {
+    } else if (owner) {
         auto commandOwner = g_plugins->host.commands.find(command);
         valid = commandOwner != g_plugins->host.commands.end() && commandOwner->second == owner;
     }
     LeaveCriticalSection(&g_cs);
     return valid;
 }
-static std::string config_set_ipc(const std::string& line) {
-    json::JsonW w; w.obj().kvb("ok", false); append_ipc_id(w, line);
-    const char* pluginArg = json::find_value(line.c_str(), "plugin");
-    const char* defaultsArg = json::find_value(line.c_str(), "defaults");
-    const char* keyArg = json::find_value(line.c_str(), "key");
-    const char* valueArg = json::find_value(line.c_str(), "value");
-    std::string plugin, key; double value = 0; bool defaults = false;
-    bool defaultsForm = pluginArg || defaultsArg;
-    if (defaultsForm) {
-        if (!pluginArg || !defaultsArg || keyArg || valueArg || !json::get_str(line.c_str(), "plugin", plugin) ||
-            !json::get_bool(line.c_str(), "defaults", defaults) || !defaults) {
-            w.kv("error", "config_invalid").kv("message", "既定値への復帰には plugin と defaults:true を指定してください。").end(); return w.out;
-        }
-    } else if (!keyArg || !valueArg || !json::get_str(line.c_str(), "key", key) || !json::get_num(line.c_str(), "value", value)) {
-        w.kv("error", "config_invalid").kv("message", "key と value を指定してください。").end(); return w.out;
+static std::string config_set_ipc(const std::string& line, const ipcc::Scope& scope) {
+    json::JsonW w; w.obj().kvb("ok", false); append_ipc_id(w, line, scope);
+    ipcc::Request request(line);
+    ipcc::ConfigSet args = ipcc::ConfigSet::parse(request);
+    const bool defaultsForm = args.form == ipcc::ConfigSet::Form::defaults;
+    std::string& plugin = args.plugin;
+    const std::string& key = args.key;
+    const double value = args.value;
+    if (!args.valid) {
+        w.kv("error", "config_invalid").kv("message", defaultsForm ?
+            "既定値への復帰には plugin と defaults:true を指定してください。" : "key と value を指定してください。").end(); return w.out;
     }
 
     if (!defaultsForm) {
@@ -1191,20 +1126,17 @@ static std::string config_set_ipc(const std::string& line) {
     if (!plugin_config_snapshot(plugin, snapshot)) {
         w.kv("error", "unknown_plugin").kv("message", "有効な連携プラグインが見つかりません。").end(); return w.out;
     }
-    pluginconfig::Change change; change.defaults = defaultsForm;
-    if (!defaultsForm) {
-        const std::string localKey = key.substr(plugin.size() + 1);
-        size_t selected = (size_t)-1;
-        for (size_t i = 0; i < snapshot.fields.size(); ++i) if (snapshot.fields[i].key == localKey) { selected = i; break; }
-        if (selected == (size_t)-1) { w.kv("error", "unknown_key").kv("message", "設定項目が見つかりません。").end(); return w.out; }
-        change.index = selected; change.value = value;
+    pluginconfig::Change change;
+    if (!pluginconfig::select_change(snapshot.fields, plugin, defaultsForm, key, value, change)) {
+        w.kv("error", "unknown_key").kv("message", "設定項目が見つかりません。").end(); return w.out;
     }
     // Validation, the hand-edit check and the rendered bytes are shared with the GUI (pluginconfig.h).
     pluginconfig::Plan plan = pluginconfig::plan_change(snapshot.path, snapshot.fields, snapshot.values, change);
     if (!plan.ok) { w.kv("error", plan.code).kv("message", plan.message).end(); return w.out; }
     std::wstring tempPath; DWORD error = ERROR_SUCCESS;
     if (!pluginconfig::write_temp(plan, snapshot.path, tempPath, error)) {
-        w.kv("error", "config_write_failed").kv("message", "設定ファイルの一時保存に失敗しました (" + std::to_string(error) + ")。").end(); return w.out;
+        const auto e = pluginconfig::commit_error(pluginconfig::Commit::write_failed, error, true);
+        w.kv("error", e.code).kv("message", e.message).end(); return w.out;
     }
     EnterCriticalSection(&g_cs);
     bool current = g_plugins && g_plugins.get() == snapshot.manager;
@@ -1214,11 +1146,8 @@ static std::string config_set_ipc(const std::string& line) {
     const pluginconfig::Commit commit = pluginconfig::replace_planned(plan, snapshot.path, tempPath, current, error);
     if (commit != pluginconfig::Commit::ok) {
         LeaveCriticalSection(&g_cs);
-        if (commit == pluginconfig::Commit::replace_failed) {
-            w.kv("error", "config_write_failed").kv("message", "設定ファイルの置換に失敗しました (" + std::to_string(error) + ")。").end(); return w.out;
-        }
-        w.kv("error", commit == pluginconfig::Commit::plugin_changed ? "plugin_changed" : "config_changed")
-         .kv("message", "保存中に対象または設定ファイルが変わりました。再取得してから操作してください。").end(); return w.out;
+        const auto e = pluginconfig::commit_error(commit, error, true);
+        w.kv("error", e.code).kv("message", e.message).end(); return w.out;
     }
     std::vector<size_t> changed;
     bool published = g_plugins->host.publish_config_values(*snapshot.slot, plan.values, changed);
@@ -1227,15 +1156,10 @@ static std::string config_set_ipc(const std::string& line) {
         g_plugins->host.notify_config_changes(*snapshot.slot, changed, SWPLUGIN_CFG_SET);
     }
     bool disabled = !snapshot.slot->active;
-    double effective = defaultsForm ? 0 : plan.values[change.index];
     LeaveCriticalSection(&g_cs);
     logf("== config.set plugin=%s (%s) ==\n", plugin.c_str(), defaultsForm ? "defaults" : key.c_str()); logflush();
-    json::JsonW result; result.obj().kvb("ok", published); append_ipc_id(result, line);
-    if (defaultsForm) {
-        result.kv("plugin", plugin).key("config").obj();
-        for (size_t i = 0; i < snapshot.fields.size(); ++i) result.kv((plugin + "." + snapshot.fields[i].key).c_str(), plan.values[i]);
-        result.end();
-    } else result.kv("key", key).kv("value", effective).kvb("startupOnly", false);
+    json::JsonW result; result.obj().kvb("ok", published); append_ipc_id(result, line, scope);
+    pluginconfig::reply_fields(result, plugin, snapshot.fields, change, plan.values);
     if (disabled) result.kv("pluginState", "disabled");
     if (!published) result.kv("error", "plugin_disabled");
     result.end(); return result.out;
@@ -1255,10 +1179,7 @@ static std::string config_reload_ipc(const std::string& line, bool rootChange = 
     EnterCriticalSection(&g_cs);
     pluginloader::Manager* manager = g_plugins.get();
     if (manager) for (auto& p : manager->host.slots) if (p->active && (!single || p->meta.id == onlyPlugin)) {
-        PluginReloadPlan plan; PluginConfigSnapshot& s = plan.snapshot;
-        s.manager = manager; s.slot = p.get(); s.id = p->meta.id; s.generation = p->generation;
-        s.path = ConfigRootLocked() + L"\\plugins\\" + pluginloader::utf16(s.id) + L".ini";
-        s.fields = manager->host.config_fields(*p); s.values = manager->host.config_values(*p);
+        PluginReloadPlan plan; plan.snapshot = snapshot_config_locked(manager, p.get());
         plans.push_back(std::move(plan));
     }
     LeaveCriticalSection(&g_cs);
@@ -1266,11 +1187,7 @@ static std::string config_reload_ipc(const std::string& line, bool rootChange = 
         plan.document = pluginconfig::read(plan.snapshot.path, plan.snapshot.fields);
         plan.state = pluginconfig::state_name(plan.document.state); plan.values = plan.snapshot.values;
         if (plan.document.state == pluginconfig::State::ok || plan.document.state == pluginconfig::State::missing) {
-            for (size_t i = 0; i < plan.values.size(); ++i) {
-                plan.values[i] = plan.snapshot.fields[i].def;
-                auto it = plan.document.values.find(plan.snapshot.fields[i].key);
-                if (it != plan.document.values.end()) plan.values[i] = it->second;
-            }
+            plan.values = pluginconfig::resolved_values(plan.document, plan.snapshot.fields);
             plan.apply = true;
         } else plan.error = plan.document.message;
     }
@@ -1430,46 +1347,48 @@ static DWORD WINAPI UnloadThread(LPVOID) {
 }
 
 static std::string ipc_handle(const std::string& line) {
-    GuiScope scope;
-    if (!read_gui_scope(line, scope)) return scope_error(scope);
-    std::string cmd;
-    if (!json::get_str(line.c_str(), "cmd", cmd)) {
+    ipcc::Scope scope;
+    std::vector<json::ObjectField> scopeFields;
+    if (!ipcc::read_scope(line, scope, scopeFields)) return scope_error(scope);
+    ipcc::Request request(line);
+    if (!request.parse_name()) {
         if (scope.enabled) return scope_error(scope);
         json::JsonW missing; missing.obj().kvb("ok", false).kv("error", "missing cmd").end(); return missing.out;
     }
-    if (scope.enabled && !valid_gui_scope(line, cmd, scope)) return scope_error(scope);
-    if (cmd == "config.set") {
+    const std::string& cmd = request.name;
+    if (scope.enabled && !valid_gui_scope(scopeFields, cmd, scope)) return scope_error(scope);
+    if (request.command == ipcc::Command::configSet) {
         std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
-        return decorate_gui_reply(config_set_ipc(line), scope);
+        return decorate_gui_reply(config_set_ipc(line, scope), scope);
     }
-    if (cmd == "config.reload") {
+    if (request.command == ipcc::Command::configReload) {
         std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
         return decorate_gui_reply(config_reload_ipc(line), scope);
     }
-    if (cmd == "config.root") {
+    if (request.command == ipcc::Command::configRoot) {
         std::lock_guard<std::mutex> transaction(g_configTransactionMutex);
         return decorate_gui_reply(config_root_ipc(line), scope);
     }
     // config.save writes the INI of the current settings folder: not while config.root/reload/set run (they release
     // g_cs while reading files), or a save could write the old folder's values into the new folder's INI.
     std::unique_lock<std::mutex> saveTransaction;
-    if (cmd == "config.save") saveTransaction = std::unique_lock<std::mutex>(g_configTransactionMutex);
+    if (request.command == ipcc::Command::configSave) saveTransaction = std::unique_lock<std::mutex>(g_configTransactionMutex);
     json::JsonW w; w.obj();
     std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);   // echoed for clients that pipeline
 
     EnterCriticalSection(&g_cs);
-    if (cmd == "ping" || cmd == "version") {
+    if (request.command == ipcc::Command::ping || request.command == ipcc::Command::version) {
         w.kvb("ok", true).kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL)
          .kv("pid", (unsigned)GetCurrentProcessId()).kvb("hooked", g_hooked);
-    } else if (cmd == "status") {
+    } else if (request.command == ipcc::Command::status) {
         w.kvb("ok", true); write_status(w); write_config(w);
-    } else if (cmd == "stats.get") {
+    } else if (request.command == ipcc::Command::stats) {
         w.kvb("ok", true); write_status(w); write_peers(w);
-    } else if (cmd == "peers.get") {
+    } else if (request.command == ipcc::Command::peers) {
         w.kvb("ok", true).kv("nowMs", GetTickCount64()); write_peers(w);
-    } else if (cmd == "vehicles.get") {
+    } else if (request.command == ipcc::Command::vehicles) {
         w.kvb("ok", true).kv("nowMs", GetTickCount64()); write_vehicles(w);
-    } else if (cmd == "relay.set") {
+    } else if (request.command == ipcc::Command::relay) {
         bool en;
         if (!json::get_bool(line.c_str(), "enabled", en)) { w.kvb("ok", false).kv("error", "missing enabled"); }
         else {
@@ -1477,25 +1396,25 @@ static std::string ipc_handle(const std::string& line) {
             logflush();
             w.kvb("ok", true).kvb("relay", g_relay);
         }
-    } else if (cmd == "capture.start") {
+    } else if (request.command == ipcc::Command::captureStart) {
         open_cap(); g_capturing = g_cap != nullptr;
         w.kvb("ok", g_capturing).kv("captureFile", g_capPath);
-    } else if (cmd == "capture.stop") {
+    } else if (request.command == ipcc::Command::captureStop) {
         g_capturing = false; close_cap();
         w.kvb("ok", true);
-    } else if (cmd == "capture.mark") {
+    } else if (request.command == ipcc::Command::captureMark) {
         uint64_t m = write_marker();
         w.kvb("ok", m != 0).kv("mark", m);
         if (!m) w.kv("error", "not capturing");
-    } else if (cmd == "config.get") {
+    } else if (request.command == ipcc::Command::configGet) {
         w.kvb("ok", true).kv("instance", g_instance); write_config(w); write_config_fields(w);
     } else if (g_plugins && g_plugins->host.has_command(cmd)) {
-        std::string reply = g_plugins->host.ipc(line.c_str());
+        std::string reply = g_plugins->host.ipc_with_id(line.c_str(), scope.enabled ? &scope.id : nullptr);
         LeaveCriticalSection(&g_cs); return decorate_gui_reply(reply, scope);
-    } else if (cmd == "debug.hold" || cmd == "debug.release") {
+    } else if (request.command == ipcc::Command::hold || request.command == ipcc::Command::release) {
         uint64_t sid = 0; double ms = 5000;
         if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }
-        else if (cmd == "debug.release") {
+        else if (request.command == ipcc::Command::release) {
             auto it = g_hold.find(sid);
             if (it == g_hold.end()) w.kvb("ok", false).kv("error", "no hold on that peer");
             else { w.kvb("ok", true).kv("peer", sid).kv("dropped", it->second.msgs); hold_end(it, "released early"); }
@@ -1510,9 +1429,9 @@ static std::string ipc_handle(const std::string& line) {
             logf("== debug.hold: peer=%llu for %.0f ms (%s, sends are dropped) ==\n", (unsigned long long)sid, ms, fresh ? "new" : "extended"); logflush();
             w.kvb("ok", true).kv("peer", sid).kv("ms", ms).kvb("extended", !fresh);
         }
-    } else if (cmd == "say") {   // chat line to one peer (`peer`) or every connected peer (no `peer`), from "[SW_MultiSync]"
+    } else if (request.command == ipcc::Command::say) {   // chat line to one peer (`peer`) or every connected peer (no `peer`), from "[SW_MultiSync]"
         std::string text; uint64_t peer = 0;
-        json::get_str(line.c_str(), "text", text); json::get_u64(line.c_str(), "peer", peer);
+        request.string("text", text); request.id64("peer", peer);
         if (text.empty() || text.size() > 200) w.kvb("ok", false).kv("error", "text must be 1..200 bytes");
         else {
             int n = 0;
@@ -1523,7 +1442,7 @@ static std::string ipc_handle(const std::string& line) {
             LeaveCriticalSection(&g_cs);
             w.kvb("ok", n > 0).kv("queued", n);
         }
-    } else if (cmd == "debug.nudge") {
+    } else if (request.command == ipcc::Command::nudge) {
         // kind: "tp" (0x5E fast-travel to x,y,z — default: the player's last pose — + bare 0x09),
         //       "tile" (0x45 load handshake for the tile at x,z — default: the player's own tile),
         //       "unload" (0x46 tile unload for the same tile; the server does NOT know, so nothing reloads it),
@@ -1581,10 +1500,10 @@ static std::string ipc_handle(const std::string& line) {
                 if (kind == "tp") w.key("pos").arr().num(x).num(y).num(z).end();
             }
         }
-    } else if (cmd == "debug.t18" || cmd == "debug.t18.clear") {
+    } else if (request.command == ipcc::Command::t18 || request.command == ipcc::Command::t18Clear) {
         uint64_t sid = 0; double veh = 0, val = 0, cnt = 1, ms = 30000; std::string kind;
         if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }
-        else if (cmd == "debug.t18.clear") { g_t18dense.erase(sid); w.kvb("ok", true).kvb("armed", g_t18dbg.erase(sid) > 0); }
+        else if (request.command == ipcc::Command::t18Clear) { g_t18dense.erase(sid); w.kvb("ok", true).kvb("armed", g_t18dbg.erase(sid) > 0); }
         else {
             json::get_str(line.c_str(), "kind", kind); json::get_num(line.c_str(), "vehicle", veh);
             json::get_num(line.c_str(), "value", val); json::get_num(line.c_str(), "count", cnt); json::get_num(line.c_str(), "ms", ms);
@@ -1616,11 +1535,11 @@ static std::string ipc_handle(const std::string& line) {
                 w.kvb("ok", true).kv("peer", sid).kv("vehicle", d.vid).kv("kind", kind).kv("value", val).kv("count", d.remaining).kv("ms", ms);
             }
         }
-    } else if (cmd == "unload") {
+    } else if (request.command == ipcc::Command::unload) {
         HANDLE t = CreateThread(nullptr, 0, UnloadThread, nullptr, 0, nullptr);
         if (t) { CloseHandle(t); w.kvb("ok", true).kvb("hooked", g_hooked); logf("== unload requested (ipc) ==\n"); logflush(); }
         else w.kvb("ok", false).kv("error", "CreateThread failed");
-    } else if (cmd == "config.save") {
+    } else if (request.command == ipcc::Command::configSave) {
         // The startup-only lines of the file are kept as they are: they apply at the next start (config.h).
         const std::string ini = pluginloader::utf8(ConfigRootLocked() + L"\\swhook.ini");
         bool ok = config::save_config_file(ini, true);

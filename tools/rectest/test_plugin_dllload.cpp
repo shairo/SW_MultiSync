@@ -1,3 +1,4 @@
+#include "test_config_fixture.h"
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -34,11 +35,10 @@ std::string call(SOCKET s, const std::string& req) {
     }
     out.resize(out.find('\n')); if (!out.empty() && out.back() == '\r') out.pop_back(); return out;
 }
-bool ok(const std::string& r) { bool v = false; json::get_bool(r.c_str(), "ok", v); return v; }
+using test_config::ok;
+using test_config::number;
 int count(const char* arr) { int n = 0; if (arr) json::for_each_elem(arr, [&](const char*) { ++n; }); return n; }
-double number(const char* obj, const char* key, double fallback = -1) {
-    double v = fallback; if (obj) json::get_num(obj, key, v); return v;
-}
+
 std::vector<Plugin> plugins(const char* array) {
     std::vector<Plugin> out; if (!array) return out;
     json::for_each_elem(array, [&](const char* p) {
@@ -96,12 +96,8 @@ bool stop_host(SOCKET& s, const std::vector<std::string>& modules) {
     bool reply = ok(call(s, "{\"cmd\":\"unload\"}")); closesocket(s); s = INVALID_SOCKET;
     return reply && wait_unmapped(modules);
 }
-std::string read_bytes(const std::string& path) {
-    std::ifstream f(path, std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), {});
-}
-bool write_bytes(const std::string& path, const std::string& bytes) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc); f.write(bytes.data(), (std::streamsize)bytes.size()); return (bool)f;
-}
+std::string read_bytes(const std::string& path) { return test_config::read(path); }
+bool write_bytes(const std::string& path, const std::string& bytes) { return test_config::write(path, bytes); }
 std::string parent_path(std::string path) {
     size_t p = path.find_last_of("\\/"); return p == std::string::npos ? "." : path.substr(0, p);
 }
@@ -120,7 +116,7 @@ int temp_files(const std::string& path) {
     FindClose(h); return n;
 }
 bool get_config_value(const std::string& response, const char* key, double expected) {
-    const char* cfg = json::find_value(response.c_str(), "config"); return number(cfg, key) == expected;
+    return test_config::value(response, key) == expected;
 }
 bool config_has_key(const std::string& response, const char* key) {
     const char* cfg = json::find_value(response.c_str(), "config");
@@ -204,7 +200,6 @@ int run_config_tests(SOCKET s, const std::string& root, const std::string& iniPa
 
     r = call(s, "{\"cmd\":\"config.set\",\"key\":\"configtest.enabled\",\"value\":1}");
     std::string afterSet = read_bytes(configIni);
-    FILETIME baseAfterSet{}, siblingAfterSet{}; get_time(iniPath, baseAfterSet); get_time(siblingIni, siblingAfterSet);
     check(ok(r) && afterSet.rfind("\xEF\xBB\xBF", 0) == 0 && afterSet.find("enabled = 1 ; keep this note") != std::string::npos &&
           afterSet.find("# keep this heading") != std::string::npos && afterSet.find("unknown = keep this value") != std::string::npos,
           "config.set persists immediately and retains BOM, comments, and unknown keys");
@@ -484,6 +479,55 @@ bool stats_reason(SOCKET s, const char* id, const char* reason) {
     return q && q->reason == reason;
 }
 
+// Expected outcomes are independent of the DLL fixture declarations.
+struct ExpectedPlugin { const char* id; const char* reason; const char* state; };
+struct ExpectedCase { const char* name; const char* label; ExpectedPlugin plugins[4]; };
+const ExpectedCase kExpectedCases[] = {
+    {"missing", "missing required dependency fails only its dependent",
+     {{"missingdep", "missing_dependency"}, {"independent", nullptr, "active"}}},
+    {"version", "provider below required product version is reported",
+     {{"lowdep", "dependency_version"}, {"provider", nullptr, "active"}}},
+    {"initfail", "init failure blocks required dependent while independent plugin stays active",
+     {{"initfail", "init_failed"}, {"dependent_on_initfail", "dependency_failed"}, {"independent", nullptr, "active"}}},
+    {"abi", "server ABI mismatch is reported", {{"badabi", "abi_mismatch"}}},
+    {"cycles", "multi-node cycle and its dependent are isolated",
+     {{"cycle_a", "dependency_cycle"}, {"cycle_b", "dependency_cycle"}, {"cycle_tail", "dependency_failed"},
+      {"independent", nullptr, "active"}}}
+};
+const ExpectedCase* expected_case(const std::string& name) {
+    for (const auto& c : kExpectedCases) if (name == c.name) return &c;
+    return nullptr;
+}
+void check_expected(const ExpectedCase& c, const std::vector<Plugin>& plugins) {
+    bool matched = true;
+    for (const auto& e : c.plugins) {
+        if (!e.id) continue;
+        const Plugin* p = by_id(plugins, e.id);
+        matched = matched && p && (!e.reason || p->reason == e.reason) && (!e.state || p->state == e.state);
+    }
+    check(matched, c.label);
+}
+struct TableCase { const char* name; const char* reason; bool resolved; const char* label; };
+const TableCase kTableCases[] = {
+    {"tbl_missing", "missing_dependency", false, "the consumer stays disabled when its required provider is absent"},
+    {"tbl_legacy", "missing_dependency", true, "a provider at the required version without the table fails the consumer's initialization"},
+    {"tbl_mismatch", "abi_mismatch", true, "an incompatible table version is rejected for the consumer"},
+    {"tbl_initfail", "init_failed", true, "consumer initialization failure leaves its resolved provider active"}
+};
+const TableCase* table_case(const std::string& name) {
+    for (const auto& c : kTableCases) if (name == c.name) return &c;
+    return nullptr;
+}
+void check_table_case(const TableCase& c, const std::vector<Plugin>& p, SOCKET s) {
+    const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons"), *independent = by_id(p, "independent");
+    bool resolved = !c.resolved; std::string reason;
+    bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
+    check((!c.resolved || (prov && prov->state == "active")) && cons && cons->reason == c.reason &&
+          dependency && resolved == c.resolved && (c.resolved || reason == "missing_dependency"), c.label);
+    check(independent && independent->state == "active", "an independent plug-in stays active");
+    check(stats_reason(s, "tblcons", c.reason), "stats.get gives the same reason as status");
+}
+
 int main(int argc, char** argv) {
     if (argc != 5) {
         std::puts("usage: test_plugin_dllload <swhook.dll> <port> <case> <swhook.ini>"); return 2;
@@ -524,23 +568,10 @@ int main(int argc, char** argv) {
               "unregistered plug-in command is rejected");
         check(ok(call(s, "{\"cmd\":\"relay.set\",\"enabled\":true}")) &&
               ok(call(s, "{\"cmd\":\"relay.set\",\"enabled\":false}")), "built-in relay IPC remains available");
+    } else if (const ExpectedCase* expected = expected_case(mode)) {
+        check_expected(*expected, p);
     } else if (mode == "order") {
         test_order(p, tracePath);
-    } else if (mode == "missing") {
-        const Plugin* missing = by_id(p, "missingdep");
-        check(missing && missing->reason == "missing_dependency" && by_id(p, "independent") &&
-              by_id(p, "independent")->state == "active", "missing required dependency fails only its dependent");
-    } else if (mode == "version") {
-        const Plugin* low = by_id(p, "lowdep");
-        check(low && low->reason == "dependency_version" && by_id(p, "provider") && by_id(p, "provider")->state == "active",
-              "provider below required product version is reported");
-    } else if (mode == "initfail") {
-        const Plugin* bad = by_id(p, "initfail"), *dependent = by_id(p, "dependent_on_initfail");
-        check(bad && bad->reason == "init_failed" && dependent && dependent->reason == "dependency_failed" &&
-              by_id(p, "independent") && by_id(p, "independent")->state == "active",
-              "init failure blocks required dependent while independent plugin stays active");
-    } else if (mode == "abi") {
-        const Plugin* bad = by_id(p, "badabi"); check(bad && bad->reason == "abi_mismatch", "server ABI mismatch is reported");
     } else if (mode == "exports") {
         const Plugin* noDescribe = by_file(p, "00_no_describe.dll"), *noInit = by_file(p, "01_no_init.dll");
         check(noDescribe && noDescribe->reason == "missing_export" && noDescribe->error.find("swplugin_describe") != std::string::npos &&
@@ -554,11 +585,6 @@ int main(int argc, char** argv) {
         const Plugin* q = by_id(p, "selfcycle");
         check(q && q->reason == "dependency_cycle" && json::find_value(q->raw.c_str(), "cycle") != nullptr,
               "self dependency is reported as a cycle");
-    } else if (mode == "cycles") {
-        const Plugin* a = by_id(p, "cycle_a"), *b = by_id(p, "cycle_b"), *tail = by_id(p, "cycle_tail");
-        check(a && a->reason == "dependency_cycle" && b && b->reason == "dependency_cycle" &&
-              tail && tail->reason == "dependency_failed" && by_id(p, "independent") &&
-              by_id(p, "independent")->state == "active", "multi-node cycle and its dependent are isolated");
     } else if (mode == "optional") {
         const Plugin* a = by_id(p, "optional_a"), *b = by_id(p, "optional_b"), *missing = by_id(p, "optional_missing");
         bool ar = false, br = false, mr = true; std::string ae, be, me;
@@ -576,37 +602,8 @@ int main(int argc, char** argv) {
         run_probe_drone_zero(s, probeIni);
     } else if (mode == "probe_legacy") {
         run_probe_tests(s);
-    } else if (mode == "tbl_missing") {
-        // the consumer's provider is absent: only the consumer fails
-        const Plugin* cons = by_id(p, "tblcons"); bool resolved = true; std::string reason;
-        bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
-        check(cons && cons->reason == "missing_dependency" && dependency && !resolved && reason == "missing_dependency",
-              "the consumer stays disabled when its required provider is absent");
-        check(by_id(p, "independent") && by_id(p, "independent")->state == "active", "an independent plug-in stays active");
-        check(stats_reason(s, "tblcons", "missing_dependency"), "stats.get gives the same reason as status");
-    } else if (mode == "tbl_legacy") {
-        // the provider is at the required version but has no table: the consumer's init gets NOT_FOUND
-        const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons"); bool resolved = false; std::string reason;
-        bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
-        check(prov && prov->state == "active" && cons && cons->reason == "missing_dependency" && dependency && resolved,
-              "a provider at the required version without the table fails the consumer's initialization");
-        check(by_id(p, "independent") && by_id(p, "independent")->state == "active", "an independent plug-in stays active");
-        check(stats_reason(s, "tblcons", "missing_dependency"), "stats.get gives the same reason as status");
-    } else if (mode == "tbl_mismatch") {
-        // the table is offered at 0.9 where the consumer needs 1.0: the host returns ABI
-        const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons"); bool resolved = false; std::string reason;
-        bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
-        check(prov && prov->state == "active" && cons && cons->reason == "abi_mismatch" && dependency && resolved,
-              "an incompatible table version is rejected for the consumer");
-        check(by_id(p, "independent") && by_id(p, "independent")->state == "active", "an independent plug-in stays active");
-        check(stats_reason(s, "tblcons", "abi_mismatch"), "stats.get gives the same reason as status");
-    } else if (mode == "tbl_initfail") {
-        const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons"); bool resolved = false; std::string reason;
-        bool dependency = cons && dependency_state(*cons, "tblprov", resolved, reason);
-        check(prov && prov->state == "active" && cons && cons->reason == "init_failed" && dependency && resolved,
-              "consumer initialization failure leaves its resolved provider active");
-        check(by_id(p, "independent") && by_id(p, "independent")->state == "active", "an independent plug-in stays active");
-        check(stats_reason(s, "tblcons", "init_failed"), "stats.get gives the same reason as status");
+    } else if (const TableCase* table = table_case(mode)) {
+        check_table_case(*table, p, s);
     } else if (mode == "tbl_both" || mode == "tbl_unload") {
         const Plugin* prov = by_id(p, "tblprov"), *cons = by_id(p, "tblcons");
         check(prov && prov->state == "active" && cons && cons->state == "active",

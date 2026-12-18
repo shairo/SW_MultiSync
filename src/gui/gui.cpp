@@ -582,25 +582,16 @@ static std::string scoped_plugin_config(const PluginPage& page, const std::strin
         }
     });
     if (!owned || !std::isfinite(value)) return {};
-    std::string request = "{\"cmd\":\"config.set\",\"key\":\"";
-    json::escape_into(request, key.c_str());
-    char number[64]; snprintf(number, sizeof number, "\",\"value\":%.17g}", value); request += number;
+    std::string request = ipcc::make_request(ipcc::Command::configSet, ipcc::config_value_fields(key, value));
     std::vector<json::ObjectField> fields;
     if (!json::scan_object(request, fields) || fields.size() != 3) return {};
     static uint64_t requestNo = 0;
     const std::string requestId = g_instance + "-gui-" + std::to_string(++requestNo);
-    std::string scoped = request.substr(0, request.size() - 1);
-    scoped += ",\"id\":\""; json::escape_into(scoped, requestId.c_str());
-    scoped += "\",\"expectedInstance\":\""; json::escape_into(scoped, g_instance.c_str());
-    scoped += "\",\"expectedPlugin\":\""; json::escape_into(scoped, page.id.c_str());
-    scoped += "\",\"expectedPluginVersion\":\""; json::escape_into(scoped, page.version.c_str()); scoped += "\"}";
+    std::string scoped = ipcc::with_scope(request, fields, { requestId, g_instance, page.id, page.version });
     g_ipcBusy = true;
     std::string reply = g_c.call_for(scoped, 200, SWPLUGIN_GUI_MAX_REPLY_BYTES);
     g_ipcBusy = false;
-    std::string responseId, responseInstance;
-    std::vector<json::ObjectField> response;
-    if (reply.empty() || !json::scan_object(reply, response) || !json::get_str(reply.c_str(), "id", responseId) ||
-        !json::get_str(reply.c_str(), "instance", responseInstance) || responseId != requestId || responseInstance != g_instance) {
+    if (!ipcc::matches_scope_reply(reply, requestId, g_instance)) {
         g_c.close(); return "transport";
     }
     return reply;

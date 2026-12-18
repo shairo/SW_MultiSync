@@ -10,6 +10,9 @@
 
 namespace pluginloader {
 
+inline std::string utf8(const std::wstring& s) { return plugindecl::to_utf8(s); }
+inline std::wstring utf16(const std::string& s) { return plugindecl::from_utf8(s); }
+
 struct Failed {
     std::string file, id, name, version, reasonCode, error, reasonDependency;
     uint32_t abiMajor = 0, abiMinor = 0;
@@ -29,22 +32,7 @@ struct Candidate {
     std::vector<std::string> cycle;
     std::vector<pluginconfig::Spec> configTable;   // swplugin_config_table, read before any init
 };
-using SwPluginConfigTableFn = SwResult (SWPLUGIN_CALL *)(SwConfigTable*);
 
-inline std::string utf8(const std::wstring& s) {
-    if (s.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
-    std::string out((size_t)n, 0);
-    if (n) WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &out[0], n, nullptr, nullptr);
-    return out;
-}
-inline std::wstring utf16(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out((size_t)n, 0); MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), &out[0], n);
-    return out;
-}
 inline const char* result_reason(SwResult rc) {
     switch (rc) {
     case SWPLUGIN_E_ABI: return "plugin ABI or function table mismatch";
@@ -70,59 +58,25 @@ inline const char* result_code(SwResult rc) {
     default: return "init_failed";
     }
 }
-inline bool read_text(const SwText* t, uint32_t maxBytes, std::string& out, bool allowEmpty = false) {
-    if (!t || t->size < sizeof(SwText) || t->bytes > maxBytes || (!allowEmpty && !t->bytes) ||
-        (t->bytes && !t->data) || (t->bytes && memchr(t->data, 0, t->bytes))) return false;
-    out.assign(t->data ? t->data : "", t->bytes); return pluginconfig::valid_utf8(out);
-}
-inline bool valid_id(const std::string& s) { return pluginconfig::valid_id(s); }
-inline bool read_version(const SwVersion& in, pluginhost::Version& out) {
-    if (in.size < sizeof(SwVersion)) return false;
-    out = { in.major, in.minor, in.patch }; return true;
-}
 inline void copy_failure(Candidate& c, const std::string& code, const std::string& message) {
     c.reasonCode = code; c.error = message;
 }
 inline bool copy_metadata(Candidate& c, const SwPluginInfo& raw, std::string& error) {
-    if (raw.size < sizeof(SwPluginInfo)) { error = "swplugin_describe returned a short SwPluginInfo"; return false; }
-    pluginhost::Metadata m;
-    m.requiredMajor = raw.required_major; m.requiredMinor = raw.required_minor; m.requiredCapabilities = raw.required_capabilities;
-    if (!read_text(&raw.id, 32, m.id) || !valid_id(m.id) || !read_text(&raw.name, 128, m.name) || m.name.empty() ||
-        !read_version(raw.version, m.version) || raw.dependency_count > SWPLUGIN_MAX_DEPENDENCIES ||
-        (raw.dependency_count && !raw.dependencies)) { error = "invalid plug-in ID, name, version, or dependency list"; return false; }
-    m.versionText = pluginhost::version_text(m.version); m.file = c.file;
-    std::unordered_set<std::string> dependencyIds;
-    for (uint32_t i = 0; i < raw.dependency_count; ++i) {
-        const SwPluginDependency& r = raw.dependencies[i]; pluginhost::Dependency d; std::string id;
-        if (r.size < sizeof(SwPluginDependency) || (r.flags & ~SWPLUGIN_DEP_OPTIONAL) || !read_text(&r.id, 32, id) || !valid_id(id) ||
-            !read_version(r.minimum_version, d.minimum) || dependencyIds.count(id)) {
-            error = "invalid or duplicate dependency declaration"; return false;
-        }
-        dependencyIds.insert(id); d.id = id; d.optional = (r.flags & SWPLUGIN_DEP_OPTIONAL) != 0;
-        m.dependencies.push_back(std::move(d));
-    }
-    c.meta = std::move(m); c.haveMetadata = true; return true;
+    if (!plugindecl::read_metadata(raw, c.file, c.meta, error)) return false;
+    c.haveMetadata = true; return true;
 }
-
-// Reads swplugin_config_table without starting the plug-in. Missing, malformed or mismatched tables make the
-// candidate ineligible: a plug-in whose settings the host cannot show is not loaded.
 inline bool read_config_table(Candidate& c) {
-    auto table = reinterpret_cast<SwPluginConfigTableFn>(GetProcAddress(c.module, "swplugin_config_table"));
-    if (!table) { copy_failure(c, "missing_export", "missing swplugin_config_table export"); return false; }
-    SwConfigTable raw{}; raw.size = sizeof raw; SwResult rc = SWPLUGIN_E_INTERNAL;
-    try { rc = table(&raw); } catch (...) { rc = SWPLUGIN_E_INTERNAL; }
+    auto table = reinterpret_cast<plugindecl::ConfigTableFn>(GetProcAddress(c.module, "swplugin_config_table"));
     std::string error;
-    if (rc != SWPLUGIN_OK || !pluginconfig::read_table(&raw, c.configTable, error)) {
-        copy_failure(c, "invalid_metadata", rc != SWPLUGIN_OK ? "swplugin_config_table returned " + std::to_string(rc) : error);
-        return false;
+    auto result = plugindecl::read_config(table, c.meta.id, c.meta.versionText, c.configTable, error, true);
+    switch (result) {
+    case plugindecl::TableResult::ok: return true;
+    case plugindecl::TableResult::missing: copy_failure(c, "missing_export", "missing swplugin_config_table export"); break;
+    case plugindecl::TableResult::call_failed:
+    case plugindecl::TableResult::invalid: copy_failure(c, "invalid_metadata", error); break;
+    case plugindecl::TableResult::mismatch: copy_failure(c, "config_table_mismatch", "swplugin_config_table declares another plug-in ID or version"); break;
     }
-    std::string id; pluginhost::Version version;
-    if (!read_text(&raw.id, 32, id) || id != c.meta.id || !read_version(raw.version, version) ||
-        pluginhost::compare_version(version, c.meta.version) != 0) {
-        copy_failure(c, "config_table_mismatch", "swplugin_config_table declares another plug-in ID or version");
-        return false;
-    }
-    return true;
+    return false;
 }
 
 struct Manager {
@@ -166,7 +120,7 @@ struct Manager {
         });
         candidates.reserve(files.size());
         for (const std::wstring& file : files) {
-            Candidate c; c.fileWide = file; c.file = utf8(file);
+            Candidate c; c.fileWide = file; c.file = plugindecl::to_utf8(file);
             std::wstring full = folder + L"\\" + file;
             c.module = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!c.module) {
@@ -179,8 +133,7 @@ struct Manager {
                 copy_failure(c, "missing_export", std::string("missing ") + (!c.describe ? "swplugin_describe" : "swplugin_init") + " export");
                 FreeLibrary(c.module); c.module = nullptr; candidates.push_back(std::move(c)); continue;
             }
-            SwPluginInfo info{}; info.size = sizeof info; SwResult rc = SWPLUGIN_E_INTERNAL;
-            try { rc = c.describe(&info); } catch (...) { rc = SWPLUGIN_E_INTERNAL; }
+            SwPluginInfo info{}; SwResult rc = plugindecl::describe(c.describe, info);
             if (rc != SWPLUGIN_OK) {
                 copy_failure(c, "invalid_metadata", "swplugin_describe returned " + std::to_string(rc));
             } else {
@@ -340,7 +293,7 @@ struct Manager {
                 c.eligible = false; c.reasonCode = "dependency_failed";
                 c.error = "required dependency " + c.reasonDependency + " failed to initialize"; continue;
             }
-            std::wstring iniPath = dllDirectory + L"\\plugins\\" + utf16(c.meta.id) + L".ini";
+            std::wstring iniPath = dllDirectory + L"\\plugins\\" + plugindecl::from_utf8(c.meta.id) + L".ini";
             SwResult rc = host.load(c.meta, c.init, iniPath, &c.configTable);
             if (rc != SWPLUGIN_OK) {
                 c.eligible = false; c.reasonCode = result_code(rc); c.error = std::string(result_reason(rc)) + " (" + std::to_string(rc) + ")";
@@ -372,14 +325,7 @@ struct Manager {
         if (!f.reasonDependency.empty()) w.kv("reasonDependency", f.reasonDependency);
         if (!f.cycle.empty()) { w.key("cycle").arr(); for (const std::string& id : f.cycle) w.str(id); w.end(); }
         if (f.haveMetadata) {
-            w.key("dependencies").arr();
-            for (const pluginhost::Dependency& d : f.dependencies) {
-                w.obj().kv("id", d.id).kv("minimumVersion", pluginhost::version_text(d.minimum)).kvb("optional", d.optional)
-                 .kvb("resolved", d.resolved).kv("reasonCode", d.reasonCode);
-                if (!d.actualVersion.empty()) w.kv("actualVersion", d.actualVersion);
-                w.end();
-            }
-            w.end();
+            plugindecl::write_dependencies(w, f.dependencies);
         }
         w.end();
     }

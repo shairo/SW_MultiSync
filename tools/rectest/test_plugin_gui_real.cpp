@@ -1,3 +1,5 @@
+#include "test_config_fixture.h"
+#include "test_gui_fixture.h"
 // The settings screen against the real swhook.dll, with the settings folder the GUI teaches it (config.root).
 // The DLL starts from its own folder (the one holding swhook.dll) and reads plugins\cfgscreen.ini there. The GUI's folder
 // (argv[3]) holds its own swhook.ini and plugins\. After the GUI teaches that folder, the DLL reads and writes there.
@@ -22,31 +24,16 @@ int failures = 0;
 void check(bool pass, const char* label) {
     std::printf("CHECK %s %s\n", pass ? "ok" : "FAIL", label); if (!pass) ++failures;
 }
-bool reply_ok(const std::string& r) { bool v = false; json::get_bool(r.c_str(), "ok", v); return v; }
+using test_config::ok;
 bool has(const std::string& r, const char* text) { return r.find(text) != std::string::npos; }
 bool exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
-std::string read_bytes(const std::wstring& path) {
-    std::ifstream f(path.c_str(), std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-}
-void write_bytes(const std::wstring& path, const std::string& bytes) {
-    std::ofstream f(path.c_str(), std::ios::binary | std::ios::trunc); f.write(bytes.data(), (std::streamsize)bytes.size());
-}
+std::string read_bytes(const std::wstring& path) { return test_config::read(path); }
+void write_bytes(const std::wstring& path, const std::string& bytes) { test_config::write(path, bytes); }
 // The server's "plugins" item of one plug-in, as its own JSON text (the same item the GUI shows).
-std::string status_item(const std::string& status, const char* id) {
-    std::string found;
-    json::for_each_elem(json::find_value(status.c_str(), "plugins"), [&](const char* p) {
-        size_t n = 0; if (!json::value_span(p, strlen(p), n)) return;
-        std::string item(p, n), itemId; json::get_str(item.c_str(), "id", itemId);
-        if (itemId == id && found.empty()) found = item;
-    });
-    return found;
-}
+using test_config::plugin_item;
 double dll_value(ipcc::Client& client, const char* key) {
     std::string r = client.cmd("config.get");
-    const char* cfg = json::find_value(r.c_str(), "config");
-    double v = -1; if (cfg) json::get_num(cfg, key, v);
-    return v;
+    return test_config::value(r, key);
 }
 // The settings folder the DLL reports in its status ("configDir").
 std::wstring config_dir(ipcc::Client& client) {
@@ -62,7 +49,7 @@ std::string config_root(ipcc::Client& client, const std::wstring& dir) {
 bool start_server(const std::wstring& dll, int port, ipcc::Client& client) {
     if (!LoadLibraryW(dll.c_str())) return false;
     for (int i = 0; i < 150; ++i) {
-        if (client.connect(port, 300) && reply_ok(client.cmd("ping"))) return true;
+        if (client.connect(port, 300) && ok(client.cmd("ping"))) return true;
         Sleep(100);
     }
     return false;
@@ -78,17 +65,13 @@ SwPluginGuiSnapshot snapshot_of(const std::string& item, const std::string& conf
 // One change made on the screen (PluginView::do_call through the host), as the screen sends it.
 SwResult change(plugin_gui::PluginView& view, const char* key, int value, std::string& reply) {
     std::string request = std::string("{\"cmd\":\"config.set\",\"key\":\"") + key + "\",\"value\":" + std::to_string(value) + "}";
-    std::vector<char> buffer(SWPLUGIN_GUI_MAX_REPLY_BYTES); uint32_t n = 0;
-    SwText text{ sizeof(SwText), (uint32_t)request.size(), request.data() };
-    SwResult rc = view.host.call_ipc(view.host.gui_context, &text, buffer.data(), (uint32_t)buffer.size(), &n);
-    reply.assign(buffer.data(), rc == SWPLUGIN_OK ? n : 0);
-    return rc;
+    return test_config::gui_call(view, request, reply);
 }
 // Gives the screen the server's current item and settings (what the GUI's poll does before every change).
 void refresh(plugin_gui::PluginView& view, ipcc::Client& client, const std::wstring& folder) {
     std::string status = client.cmd("status"), instance;
     json::get_str(status.c_str(), "instance", instance);
-    view.set_snapshot(status_item(status, "cfgscreen"), client.cmd("config.get"), instance, folder);
+    view.set_snapshot(plugin_item(status, "cfgscreen"), client.cmd("config.get"), instance, folder);
 }
 }
 
@@ -116,7 +99,7 @@ int main(int argc, char** argv) {
     if (!start_server(dll, port, client)) { check(false, "the real swhook.dll starts and answers ping"); std::printf("RESULT: FAIL\n"); return 1; }
     const std::string status = client.cmd("status");
     std::string instance; json::get_str(status.c_str(), "instance", instance);
-    const std::string item = status_item(status, "cfgscreen");
+    const std::string item = plugin_item(status, "cfgscreen");
     check(!item.empty() && !instance.empty(), "the server reports cfgscreen in its plug-in list");
     check(_wcsicmp(config_dir(client).c_str(), serverDir.c_str()) == 0, "before any teaching the DLL reads from its own folder");
     check(dll_value(client, "cfgscreen.keyA") == 0, "before any teaching the DLL holds its own folder's value");
@@ -126,7 +109,7 @@ int main(int argc, char** argv) {
     const std::wstring invalid[] = { L"gui", gui + L"\\missing", gui + L"\\swhook.ini" };
     for (const std::wstring& dir : invalid) {
         std::string reply = config_root(client, dir);
-        check(!reply_ok(reply) && has(reply, "config_root_invalid") && _wcsicmp(config_dir(client).c_str(), serverDir.c_str()) == 0,
+        check(!ok(reply) && has(reply, "config_root_invalid") && _wcsicmp(config_dir(client).c_str(), serverDir.c_str()) == 0,
             "an invalid settings folder is refused and the DLL keeps its own folder");
     }
 
@@ -138,7 +121,7 @@ int main(int argc, char** argv) {
     check(dll_value(client, "budgetWindow") == 7, "(a) after the teaching the DLL reads the GUI's swhook.ini body values");
     check(dll_value(client, "ipcPort") != 28499, "(a) the startup-only key of the GUI's swhook.ini applies at the next start, not now");
     std::string refused = config_root(client, gui + L"\\missing");
-    check(!reply_ok(refused) && _wcsicmp(config_dir(client).c_str(), gui.c_str()) == 0,
+    check(!ok(refused) && _wcsicmp(config_dir(client).c_str(), gui.c_str()) == 0,
         "an invalid folder after the teaching is refused and the GUI's folder stays");
 
     // The screen (PluginView::do_call through the host) works on the GUI's folder.
@@ -161,7 +144,7 @@ int main(int argc, char** argv) {
 
     // (b) A change with the server: saved in the GUI's folder, re-read at once; the DLL's own folder is not written.
     std::string reply; SwResult rc = change(view, "cfgscreen.keyC", 1, reply);
-    check(rc == SWPLUGIN_OK && reply_ok(reply) && has(reply, "\"reloaded\":true"), "(b) a change with the server is saved and re-read");
+    check(rc == SWPLUGIN_OK && ok(reply) && has(reply, "\"reloaded\":true"), "(b) a change with the server is saved and re-read");
     check(read_bytes(guiIni).find("keyC = 1") != std::string::npos, "(b) the change lands in the GUI's plugins\\cfgscreen.ini");
     check(dll_value(client, "cfgscreen.keyC") == 1, "(b) the DLL applies the change");
     check(read_bytes(serverIni) == serverIniBefore, "(c) the DLL's own folder's cfgscreen.ini is not written");
@@ -169,7 +152,7 @@ int main(int argc, char** argv) {
     // config.save writes the GUI's folder and keeps the startup-only line of its swhook.ini.
     const std::string saved = client.cmd("config.save");
     const std::string guiSwhookText = read_bytes(guiSwhook);
-    check(reply_ok(saved) && guiSwhookText.find("ipcPort = 28499") != std::string::npos,
+    check(ok(saved) && guiSwhookText.find("ipcPort = 28499") != std::string::npos,
         "config.save keeps the startup-only line of the GUI's swhook.ini");
     check(guiSwhookText.find("budgetWindow = 7") != std::string::npos, "config.save writes the body values into the GUI's swhook.ini");
     check(read_bytes(serverSwhook) == serverSwhookBefore, "config.save does not write the DLL's own swhook.ini");
@@ -179,12 +162,12 @@ int main(int argc, char** argv) {
     plugin_gui::reload_plugin(client, "cfgscreen", nullptr);
     std::string dllReply = client.call_for("{\"cmd\":\"config.set\",\"key\":\"cfgscreen.keyB\",\"value\":0}", 1000, SWPLUGIN_GUI_MAX_REPLY_BYTES);
     const std::string byDll = read_bytes(guiIni);
-    check(reply_ok(dllReply) && !byDll.empty(), "the DLL applies config.set to the GUI's INI");
+    check(ok(dllReply) && !byDll.empty(), "the DLL applies config.set to the GUI's INI");
     write_bytes(guiIni, original);
     plugin_gui::reload_plugin(client, "cfgscreen", nullptr);
     refresh(view, client, guiPlugins);
     rc = change(view, "cfgscreen.keyB", 0, reply);
-    check(rc == SWPLUGIN_OK && reply_ok(reply), "the screen applies the same change");
+    check(rc == SWPLUGIN_OK && ok(reply), "the screen applies the same change");
     check(read_bytes(guiIni) == byDll, "the DLL and the screen write byte-identical INI files");
     write_bytes(guiIni, original);
     plugin_gui::reload_plugin(client, "cfgscreen", nullptr);
@@ -195,14 +178,14 @@ int main(int argc, char** argv) {
     ipcc::Client dead;   // not connected: the save cannot be confirmed now
     view.configure(&dead, parent, &busy, &input, nullptr, 0);
     rc = change(view, "cfgscreen.keyD", 1, reply);
-    check(rc == SWPLUGIN_OK && reply_ok(reply) && has(reply, "\"reloaded\":false"), "an unconfirmed save is reported as not yet re-read");
+    check(rc == SWPLUGIN_OK && ok(reply) && has(reply, "\"reloaded\":false"), "an unconfirmed save is reported as not yet re-read");
     check(read_bytes(guiIni).find("keyD = 1") != std::string::npos, "the unconfirmed save is in the GUI's INI");
     check(dll_value(client, "cfgscreen.keyD") == 0, "the DLL has not applied it yet");
     check(pending.count("cfgscreen") == 1 && pending["cfgscreen"].iniPath == guiIni, "the unconfirmed save is remembered for the GUI's INI");
     view.configure(&client, parent, &busy, &input, nullptr, 0);
     refresh(view, client, guiPlugins);
     rc = change(view, "cfgscreen.keyB", 1, reply);
-    check(rc == SWPLUGIN_OK && reply_ok(reply) && has(reply, "\"reloaded\":true") && !has(reply, "config_stale"),
+    check(rc == SWPLUGIN_OK && ok(reply) && has(reply, "\"reloaded\":true") && !has(reply, "config_stale"),
         "the next change is not refused as a hand edit");
     check(dll_value(client, "cfgscreen.keyD") == 1 && pending.empty(), "that change re-reads the earlier save too; nothing stays pending");
 
@@ -239,7 +222,7 @@ int main(int argc, char** argv) {
     // Without a server the screen saves in the GUI's folder, not re-read.
     view.set_snapshot(item, client.cmd("config.get"), std::string(), std::wstring());   // fresh values: the file changed since
     rc = change(view, "cfgscreen.keyC", 0, reply);
-    check(rc == SWPLUGIN_OK && reply_ok(reply) && !has(reply, "\"reloaded\"") && has(reply, "\"saved\":true"),
+    check(rc == SWPLUGIN_OK && ok(reply) && !has(reply, "\"reloaded\"") && has(reply, "\"saved\":true"),
         "without a server the save is not re-read");
     check(read_bytes(guiIni).find("keyC = 0") != std::string::npos, "without a server the change goes to the GUI's folder");
     pending.clear();
@@ -247,7 +230,7 @@ int main(int argc, char** argv) {
     // (d) The GUI reconnects or is opened again: it teaches the same folder again, and the DLL re-reads nothing, so a
     // body value applied but not saved (config.set without config.save) stays.
     std::string applied = client.cmd("config.set", "\"key\":\"budgetWindow\",\"value\":9");
-    check(reply_ok(applied) && dll_value(client, "budgetWindow") == 9, "(d) a body value is applied without saving");
+    check(ok(applied) && dll_value(client, "budgetWindow") == 9, "(d) a body value is applied without saving");
     // A save the closed GUI never saw re-read: the file is ahead of the DLL's value until the reopened GUI teaches.
     const double shipBefore = dll_value(client, "cfgscreen.keyC");
     write_bytes(guiIni, shipBefore == 0 ? "keyC = 1\r\n" : "keyC = 0\r\n");
